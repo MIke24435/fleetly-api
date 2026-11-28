@@ -890,6 +890,12 @@ function stripeFormEncode(value, prefix, out) {
 // Minimal Stripe API call (form-encoded, secret-key auth). Never throws:
 // callers get { ok, data?, error?, status? } and decide. The secret key
 // is never logged or echoed.
+// The Stripe-Version header is pinned to 2025-07-30.basil, the version
+// that introduced the subscription-schedule phase `duration` field
+// (Stripe changelog, basil 2025-07-30). Without the pin the calls use
+// the account's default version, which may predate `duration` and
+// reject the schedule create as an unknown parameter.
+const STRIPE_API_VERSION = "2025-07-30.basil";
 async function stripeApi(env, testMode, method, path, params) {
   const secret = stripeSecretKey(env, testMode);
   if (!secret) return { ok: false, error: "not_configured" };
@@ -898,6 +904,7 @@ async function stripeApi(env, testMode, method, path, params) {
     headers: {
       "Authorization": "Basic " + btoa(secret + ":"),
       "Content-Type": "application/x-www-form-urlencoded",
+      "Stripe-Version": STRIPE_API_VERSION,
     },
   };
   if (params) init.body = stripeFormEncode(params).join("&");
@@ -919,7 +926,10 @@ async function stripeApi(env, testMode, method, path, params) {
 // Schedule the $8/mo subscription for a $49 buyer. Returns
 // { created, id?, first_bill?, error? }. The key email is sent before
 // this runs, so a schedule failure never blocks the $49 key.
-async function scheduleUpdatesSubscription(env, testMode, customer, paymentIntentId) {
+// sessionCreated is the checkout session's created time (Unix seconds);
+// the first $8 bill is 180 days after the checkout (the 6 included
+// months), not 180 days after the webhook ran.
+async function scheduleUpdatesSubscription(env, testMode, customer, paymentIntentId, sessionCreated) {
   const priceId = stripeUpdatesPriceId(env, testMode);
   if (!priceId) return { created: false, error: "not_configured" };
   if (!customer || !paymentIntentId) return { created: false, error: "missing_customer_or_payment" };
@@ -938,11 +948,16 @@ async function scheduleUpdatesSubscription(env, testMode, customer, paymentInten
       return { created: false, error: attach.error || "payment_method_attach_failed" };
     }
   }
-  const start = Math.floor(Date.now() / 1000) + UPDATES_DELAY_SECONDS;
+  const base = Number(sessionCreated) > 0 ? Number(sessionCreated) : Math.floor(Date.now() / 1000);
+  // First $8 bill is 180 days after the checkout (the 6 included months).
+  const start = base + UPDATES_DELAY_SECONDS;
   const sched = await stripeApi(env, testMode, "POST", "/v1/subscription_schedules", {
     customer: customer,
     start_date: start,
     end_behavior: "release",
+    // One 1-month phase with the $8/mo price. The phase `duration`
+    // field (interval + interval_count) is the account's API version's
+    // way to size a phase; a 1-month duration is one billing cycle.
     phases: [{ items: [{ price: priceId, quantity: 1 }], duration: { interval: "month", interval_count: 1 } }],
     default_settings: { collection_method: "charge_automatically", default_payment_method: pm },
   });
@@ -954,6 +969,17 @@ async function scheduleUpdatesSubscription(env, testMode, customer, paymentInten
     id: sched.data.id,
     first_bill: new Date(start * 1000).toISOString().split("T")[0],
   };
+}
+
+// Cancel a pending $8/mo subscription schedule (full refund or dispute).
+// Best-effort: returns { ok, error? }. Never throws. A schedule that
+// already released (its phase ran) has no schedule left to cancel.
+async function cancelUpdatesSchedule(env, testMode, scheduleId) {
+  if (!scheduleId) return { ok: false, error: "no_schedule" };
+  const res = await stripeApi(env, testMode, "POST",
+    "/v1/subscription_schedules/" + encodeURIComponent(scheduleId) + "/cancel");
+  if (!res.ok) return { ok: false, error: res.error || "schedule_cancel_failed" };
+  return { ok: true };
 }
 
 async function claimStripeEvent(env, eventId, testMode) {
@@ -1069,14 +1095,21 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   }
   // Option 1 (Task #210): a $49 payment-mode checkout also schedules the
   // $8/mo Updates & Support subscription, first bill 180 days out, no
-  // trial. Only for a $49 charge, and only once per key: a second $49
-  // checkout for the same buyer reuses the schedule already on file.
-  // The key email above already went out, so a schedule failure here
-  // never blocks the $49 key; it is recorded for ops instead.
+  // trial. Only for a $49 charge, and only once per Stripe customer: a
+  // second $49 checkout for the same buyer reuses the schedule already
+  // on file, even under a different email (dedupe is by customer id,
+  // not by email). The key email above already went out, so a schedule
+  // failure here never blocks the $49 key; it is recorded for ops and
+  // logged instead.
   let updatesSchedule = { created: false, skipped: true };
+  const customerId = stripeId(obj.customer);
+  const customerScheduleKey = env.LICENSES && customerId
+    ? prefix + "stripe-customer-schedule:" + customerId : "";
+  const existingCustomerSchedule = customerScheduleKey
+    ? await env.LICENSES.get(customerScheduleKey) : "";
   if (mode === "payment" && Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS
-    && !record.stripe_subscription_schedule) {
-    updatesSchedule = await scheduleUpdatesSubscription(env, testMode, stripeId(obj.customer), paymentIntent);
+    && !record.stripe_subscription_schedule && !existingCustomerSchedule) {
+    updatesSchedule = await scheduleUpdatesSubscription(env, testMode, customerId, paymentIntent, obj.created);
     if (updatesSchedule.created) {
       record.stripe_subscription_schedule = updatesSchedule.id;
       record.updates_first_bill = updatesSchedule.first_bill;
@@ -1085,9 +1118,21 @@ async function handleCheckoutCompleted(obj, env, testMode) {
         await env.LICENSES.put(licenseStorageKey(key, testMode), JSON.stringify(record));
         await env.LICENSES.put(prefix + "stripe-schedule:" + updatesSchedule.id,
           JSON.stringify({ key: key, product: "membership" }));
+        if (customerScheduleKey) {
+          await env.LICENSES.put(customerScheduleKey, updatesSchedule.id);
+        }
       }
     } else if (updatesSchedule.error && updatesSchedule.error !== "not_configured") {
       record.updates_schedule_error = updatesSchedule.error;
+      // Log for ops (Cloudflare Worker logs); the key is never logged
+      // in full, only its last five characters.
+      try {
+        console.warn("fleetly: updates schedule failed", {
+          key: String(key).slice(-5),
+          customer: customerId,
+          error: updatesSchedule.error,
+        });
+      } catch (e) { /* logging must never break the webhook */ }
       if (env.LICENSES) {
         await env.LICENSES.put(licenseStorageKey(key, testMode), JSON.stringify(record));
       }
@@ -1121,8 +1166,18 @@ async function handleChargeRefunded(obj, env, testMode) {
     record.status = "revoked";
     record.revoked_at = new Date().toISOString().split("T")[0];
     record.revoke_reason = "full refund of template purchase";
+    // A full refund also cancels the pending $8/mo schedule, so the
+    // buyer is not charged in 180 days. Best-effort: a cancel failure
+    // never blocks the revoke; it is recorded for ops.
+    let scheduleCancelled = false;
+    if (record.stripe_subscription_schedule) {
+      const cancelled = await cancelUpdatesSchedule(env, testMode, record.stripe_subscription_schedule);
+      scheduleCancelled = !!cancelled.ok;
+      if (!cancelled.ok) record.updates_schedule_cancel_error = cancelled.error;
+      else record.updates_schedule_cancelled = true;
+    }
     await env.LICENSES.put(storageKey, JSON.stringify(record));
-    return json({ ok: true, revoked: true, test: !!testMode });
+    return json({ ok: true, revoked: true, schedule_cancelled: scheduleCancelled, test: !!testMode });
   }
   if (decision.action === "drop_membership") {
     record.plan = "template";
@@ -1153,8 +1208,18 @@ async function handleDisputeCreated(obj, env, testMode) {
     const record = await env.LICENSES.get(storageKey, "json");
     if (record) {
       record.status = "disputed";
+      // A dispute also cancels the pending $8/mo schedule, so the buyer
+      // is not charged in 180 days. Best-effort; a cancel failure is
+      // recorded for ops and never blocks the dispute handling.
+      let scheduleCancelled = false;
+      if (record.stripe_subscription_schedule) {
+        const cancelled = await cancelUpdatesSchedule(env, testMode, record.stripe_subscription_schedule);
+        scheduleCancelled = !!cancelled.ok;
+        if (!cancelled.ok) record.updates_schedule_cancel_error = cancelled.error;
+        else record.updates_schedule_cancelled = true;
+      }
       await env.LICENSES.put(storageKey, JSON.stringify(record));
-      return json({ ok: true, revoked: true, test: !!testMode });
+      return json({ ok: true, revoked: true, schedule_cancelled: scheduleCancelled, test: !!testMode });
     }
   }
   return json({ ok: true, revoked: false });
