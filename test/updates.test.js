@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import worker, { REGISTRY_DB_MISMATCH, REGISTRY_QUERY_DB } from "../worker.js";
+import worker from "../worker.js";
 import {
   MEMBERSHIP_REQUIRED_NOTE,
+  REGISTRY_DB_MISMATCH,
+  REGISTRY_QUERY_DB,
   UPDATE_BEGIN,
   UPDATE_END,
   contentVersion,
