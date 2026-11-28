@@ -14,6 +14,7 @@ import {
   ownsTemplateAfterCheckout,
   publicLicenseView,
   stripeId,
+  TEMPLATE_AMOUNT_CENTS,
   timedEqual,
 } from "./licensing.js";
 
@@ -853,6 +854,108 @@ async function sendKeyEmail(env, email, key, plan, isNew, testMode) {
   }
 }
 
+// ---- Stripe API (Option 1, Task #210): schedule the $8/mo Updates &
+// Support subscription after a $49 checkout, first bill 180 days out,
+// with NO trial anywhere the customer can see. A billing_cycle_anchor
+// cannot do this: Stripe puts the first full invoice within one billing
+// period of creation, so a monthly price would bill after ~1 month, not
+// 180 days. A subscription schedule starting 180 days out is the
+// no-trial mechanism: Stripe creates the subscription when that date
+// arrives and bills then. The schedule never trials, so the checkout,
+// receipt, key email and Customer Portal carry no trial wording.
+const UPDATES_DELAY_DAYS = 180;
+const UPDATES_DELAY_SECONDS = UPDATES_DELAY_DAYS * 86400;
+
+function stripeSecretKey(env, testMode) {
+  return testMode ? env.STRIPE_SECRET_KEY_TEST : env.STRIPE_SECRET_KEY;
+}
+
+function stripeUpdatesPriceId(env, testMode) {
+  return testMode ? env.STRIPE_UPDATES_PRICE_ID_TEST : env.STRIPE_UPDATES_PRICE_ID;
+}
+
+function stripeFormEncode(value, prefix, out) {
+  out = out || [];
+  if (value == null) return out;
+  if (typeof value !== "object") {
+    out.push(encodeURIComponent(prefix) + "=" + encodeURIComponent(String(value)));
+    return out;
+  }
+  for (const [k, v] of Object.entries(value)) {
+    stripeFormEncode(v, prefix ? prefix + "[" + k + "]" : k, out);
+  }
+  return out;
+}
+
+// Minimal Stripe API call (form-encoded, secret-key auth). Never throws:
+// callers get { ok, data?, error?, status? } and decide. The secret key
+// is never logged or echoed.
+async function stripeApi(env, testMode, method, path, params) {
+  const secret = stripeSecretKey(env, testMode);
+  if (!secret) return { ok: false, error: "not_configured" };
+  const init = {
+    method: method,
+    headers: {
+      "Authorization": "Basic " + btoa(secret + ":"),
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+  };
+  if (params) init.body = stripeFormEncode(params).join("&");
+  let res;
+  try {
+    res = await http(env)("https://api.stripe.com" + path, init);
+  } catch (e) {
+    return { ok: false, error: "fetch_error" };
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (!res.ok) {
+    const msg = data && data.error && data.error.message ? data.error.message : "stripe_" + res.status;
+    return { ok: false, error: msg, status: res.status };
+  }
+  return { ok: true, data: data };
+}
+
+// Schedule the $8/mo subscription for a $49 buyer. Returns
+// { created, id?, first_bill?, error? }. The key email is sent before
+// this runs, so a schedule failure never blocks the $49 key.
+async function scheduleUpdatesSubscription(env, testMode, customer, paymentIntentId) {
+  const priceId = stripeUpdatesPriceId(env, testMode);
+  if (!priceId) return { created: false, error: "not_configured" };
+  if (!customer || !paymentIntentId) return { created: false, error: "missing_customer_or_payment" };
+  const pi = await stripeApi(env, testMode, "GET", "/v1/payment_intents/" + encodeURIComponent(paymentIntentId));
+  if (!pi.ok) return { created: false, error: pi.error || "payment_intent_lookup_failed" };
+  const pm = pi.data && typeof pi.data.payment_method === "string" ? pi.data.payment_method : "";
+  if (!pm) return { created: false, error: "no_payment_method" };
+  // A payment-mode checkout does not save the card on the customer by
+  // itself, so attach it: the subscription needs it for the off-session
+  // charge in 180 days.
+  const attach = await stripeApi(env, testMode, "POST",
+    "/v1/payment_methods/" + encodeURIComponent(pm) + "/attach", { customer: customer });
+  if (!attach.ok) {
+    const check = await stripeApi(env, testMode, "GET", "/v1/payment_methods/" + encodeURIComponent(pm));
+    if (!check.ok || !check.data || check.data.customer !== customer) {
+      return { created: false, error: attach.error || "payment_method_attach_failed" };
+    }
+  }
+  const start = Math.floor(Date.now() / 1000) + UPDATES_DELAY_SECONDS;
+  const sched = await stripeApi(env, testMode, "POST", "/v1/subscription_schedules", {
+    customer: customer,
+    start_date: start,
+    end_behavior: "release",
+    phases: [{ items: [{ price: priceId, quantity: 1 }], duration: { interval: "month", interval_count: 1 } }],
+    default_settings: { collection_method: "charge_automatically", default_payment_method: pm },
+  });
+  if (!sched.ok || !sched.data || !sched.data.id) {
+    return { created: false, error: (sched && sched.error) || "schedule_create_failed" };
+  }
+  return {
+    created: true,
+    id: sched.data.id,
+    first_bill: new Date(start * 1000).toISOString().split("T")[0],
+  };
+}
+
 async function claimStripeEvent(env, eventId, testMode) {
   if (!env.LICENSES || !eventId) return { duplicate: false };
   const name = nsPrefix(testMode) + "stripe-event:" + eventId;
@@ -905,6 +1008,10 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   const email = ((obj.customer_details && obj.customer_details.email) || obj.customer_email || "").trim();
   const name = (obj.customer_details && obj.customer_details.name) || "";
   const mode = obj.mode === "subscription" ? "subscription" : "payment";
+  // A subscription-mode checkout that charges $49 includes the template:
+  // the $49 one-time price plus the $8/mo updates subscription.
+  // amount_total is the only template signal the webhook carries.
+  const includesTemplate = mode === "payment" || Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS;
   const today = new Date().toISOString().split("T")[0];
   const prefix = nsPrefix(testMode);
   let key = "";
@@ -933,7 +1040,7 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   if (obj.customer) record.stripe_customer = stripeId(obj.customer);
   record.test = !!testMode;
   record.purchased = nextPurchaseDate(record, mode, today, isNew);
-  record.owns_template = ownsTemplateAfterCheckout(record, mode);
+  record.owns_template = ownsTemplateAfterCheckout(record, mode, includesTemplate);
   record.status = "active";
   record.plan = mode === "subscription" ? "membership" : "template";
   record.stripe_session = obj.id || "";
@@ -949,7 +1056,7 @@ async function handleCheckoutCompleted(obj, env, testMode) {
     }
     const mapping = JSON.stringify({
       key: key,
-      product: mode === "subscription" ? "membership" : "template",
+      product: mode === "subscription" && !includesTemplate ? "membership" : "template",
     });
     if (obj.id) await env.LICENSES.put(prefix + "stripe-checkout:" + obj.id, mapping);
     if (paymentIntent) await env.LICENSES.put(prefix + "stripe-payment:" + paymentIntent, mapping);
@@ -960,7 +1067,33 @@ async function handleCheckoutCompleted(obj, env, testMode) {
     await env.LICENSES.put(prefix + "license-email-pending:" + key,
       JSON.stringify({ email: email, reason: mail.reason }));
   }
-  return json({ ok: true, issued: true, email_sent: mail.sent, test: !!testMode });
+  // Option 1 (Task #210): a $49 payment-mode checkout also schedules the
+  // $8/mo Updates & Support subscription, first bill 180 days out, no
+  // trial. Only for a $49 charge, and only once per key: a second $49
+  // checkout for the same buyer reuses the schedule already on file.
+  // The key email above already went out, so a schedule failure here
+  // never blocks the $49 key; it is recorded for ops instead.
+  let updatesSchedule = { created: false, skipped: true };
+  if (mode === "payment" && Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS
+    && !record.stripe_subscription_schedule) {
+    updatesSchedule = await scheduleUpdatesSubscription(env, testMode, stripeId(obj.customer), paymentIntent);
+    if (updatesSchedule.created) {
+      record.stripe_subscription_schedule = updatesSchedule.id;
+      record.updates_first_bill = updatesSchedule.first_bill;
+      record.plan = "membership";
+      if (env.LICENSES) {
+        await env.LICENSES.put(licenseStorageKey(key, testMode), JSON.stringify(record));
+        await env.LICENSES.put(prefix + "stripe-schedule:" + updatesSchedule.id,
+          JSON.stringify({ key: key, product: "membership" }));
+      }
+    } else if (updatesSchedule.error && updatesSchedule.error !== "not_configured") {
+      record.updates_schedule_error = updatesSchedule.error;
+      if (env.LICENSES) {
+        await env.LICENSES.put(licenseStorageKey(key, testMode), JSON.stringify(record));
+      }
+    }
+  }
+  return json({ ok: true, issued: true, email_sent: mail.sent, test: !!testMode, updates_schedule: updatesSchedule });
 }
 
 async function resolveRefundTarget(obj, env, testMode) {

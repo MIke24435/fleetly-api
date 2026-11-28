@@ -6,6 +6,7 @@ import {
   cancellationHtml,
   classifyRefund,
   nextPurchaseDate,
+  ownsTemplateAfterCheckout,
   planForSubscriptionStatus,
   publicLicenseView,
   secretsMatch,
@@ -87,6 +88,44 @@ function checkoutEvent(overrides) {
   }, overrides && overrides.event || {});
 }
 
+function testCheckoutEvent(overrides) {
+  const evt = checkoutEvent(Object.assign({
+    event: { id: "evt_test_sched", livemode: false },
+    id: "cs_test_sched",
+    payment_intent: "pi_test_sched",
+    customer: "cus_test",
+  }, overrides || {}));
+  evt.livemode = false;
+  return evt;
+}
+
+// Mock Stripe API for the Option 1 schedule tests: the payment intent
+// carries a card, attach saves it on the customer, and the schedule
+// create returns a schedule id. Stripe calls are recorded in order.
+function stripeTestEnv(kv, stripeCalls) {
+  return testEnv(kv, {
+    STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+    STRIPE_UPDATES_PRICE_ID_TEST: "price_test_8",
+    fetch: async (url, init) => {
+      const u = String(url);
+      if (u.includes("api.stripe.com")) {
+        stripeCalls.push({ method: (init && init.method) || "GET", url: u, body: init && init.body ? String(init.body) : "" });
+        if (u.includes("/v1/payment_intents/")) {
+          return new Response(JSON.stringify({ id: "pi_test_sched", payment_method: "pm_test_card" }), { status: 200 });
+        }
+        if (u.includes("/attach")) {
+          return new Response(JSON.stringify({ id: "pm_test_card", customer: "cus_test" }), { status: 200 });
+        }
+        if (u.includes("/v1/subscription_schedules")) {
+          return new Response(JSON.stringify({ id: "sub_sched_test_1" }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    },
+  });
+}
+
 function activeRecord(overrides) {
   return Object.assign({
     email: "buyer@example.com",
@@ -132,11 +171,25 @@ describe("licensing hardening", { concurrency: false }, () => {
       { amount: 800, amount_refunded: 800, refunded: true },
       null).action, "drop_membership");
     assert.equal(classifyRefund(
+      { amount: 4900, amount_refunded: 4900, refunded: true, invoice: "in_1" },
+      null).action, "revoke");
+    assert.equal(classifyRefund(
+      { amount: 4900, amount_refunded: 4900, refunded: true, invoice: "in_1" },
+      { product: "template" }).action, "revoke");
+    assert.equal(classifyRefund(
       { amount: 600, amount_refunded: 600, refunded: true },
       null).action, "ignore");
     assert.equal(planForSubscriptionStatus("past_due"), "template");
     assert.equal(planForSubscriptionStatus("unpaid"), "template");
     assert.equal(planForSubscriptionStatus("active"), "membership");
+  });
+
+  it("grants the template when a subscription checkout charges $49", () => {
+    assert.equal(ownsTemplateAfterCheckout(null, "subscription", true), true);
+    assert.equal(ownsTemplateAfterCheckout(null, "subscription", false), false);
+    assert.equal(ownsTemplateAfterCheckout({ owns_template: true }, "subscription", false), true);
+    assert.equal(ownsTemplateAfterCheckout({ plan: "template" }, "subscription", false), true);
+    assert.equal(ownsTemplateAfterCheckout(null, "payment", false), true);
   });
 
   it("redacts the full key from lookups and cancellation mail", () => {
@@ -375,6 +428,168 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(dropped.purchased, "2026-03-03");
   });
 
+  it("grants the template on a subscription-mode $49 checkout and revokes on a full refund", async () => {
+    const kv = memoryKv();
+    const env = testEnv(kv, { fetch: async () => new Response("{}", { status: 200 }) });
+    // Subscription-mode checkout: $49 one-time price + $8/mo updates
+    // subscription, so amount_total is 4900.
+    const sub = await postWebhook(env, checkoutEvent({
+      event: { id: "evt_sub49" },
+      id: "cs_sub_49",
+      mode: "subscription",
+      subscription: "sub_49",
+      payment_intent: "pi_sub_49",
+      amount_total: 4900,
+    }), LIVE_SECRET);
+    assert.equal((await sub.json()).issued, true);
+    const key = await kv.get("license-email:buyer@example.com");
+    const rec = await kv.get("license:" + key, "json");
+    assert.equal(rec.owns_template, true);
+    assert.equal(rec.plan, "membership");
+    assert.equal(rec.status, "active");
+    const mapping = await kv.get("stripe-payment:pi_sub_49", "json");
+    assert.equal(mapping.product, "template");
+
+    // A full refund of that $49 subscription charge revokes the key,
+    // even though the charge carries an invoice.
+    const refund = await postWebhook(env, {
+      id: "evt_sub49_refund",
+      livemode: true,
+      type: "charge.refunded",
+      data: { object: {
+        payment_intent: "pi_sub_49",
+        customer: "cus_live",
+        invoice: "in_sub_49",
+        amount: 4900,
+        amount_refunded: 4900,
+        refunded: true,
+      } },
+    }, LIVE_SECRET);
+    assert.equal((await refund.json()).revoked, true);
+    assert.equal((await kv.get("license:" + key, "json")).status, "revoked");
+  });
+
+  it("schedules the $8/mo subscription 180 days out after a test $49 checkout, with no trial", async () => {
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const env = stripeTestEnv(kv, stripeCalls);
+    const before = Math.floor(Date.now() / 1000);
+    const res = await postWebhook(env, testCheckoutEvent(), TEST_SECRET);
+    const body = await res.json();
+    const after = Math.floor(Date.now() / 1000);
+    assert.equal(res.status, 200);
+    assert.equal(body.issued, true);
+    assert.equal(body.updates_schedule.created, true);
+    assert.equal(body.updates_schedule.id, "sub_sched_test_1");
+    const key = await kv.get("test:license-email:buyer@example.com");
+    const rec = await kv.get("test:license:" + key, "json");
+    assert.equal(rec.plan, "membership");
+    assert.equal(rec.stripe_subscription_schedule, "sub_sched_test_1");
+    // The schedule call: no trial anywhere, start 180 days out, $8 price.
+    const schedCall = stripeCalls.find(c => c.url.includes("/v1/subscription_schedules"));
+    assert.ok(schedCall);
+    assert.equal(schedCall.body.includes("trial"), false);
+    assert.equal(schedCall.body.includes("price_test_8"), true);
+    assert.equal(schedCall.body.includes("pm_test_card"), true);
+    assert.equal(schedCall.body.includes("end_behavior=release"), true);
+    const startMatch = schedCall.body.match(/start_date=(\d+)/);
+    assert.ok(startMatch);
+    const start = Number(startMatch[1]);
+    assert.ok(start >= before + 180 * 86400 && start <= after + 180 * 86400);
+    assert.equal(rec.updates_first_bill, new Date(start * 1000).toISOString().split("T")[0]);
+    // The card was attached to the customer first.
+    const attachCall = stripeCalls.find(c => c.url.includes("/attach"));
+    assert.ok(attachCall);
+    assert.equal(attachCall.body.includes("customer=cus_test"), true);
+    // The schedule id is indexed for ops.
+    assert.equal((await kv.get("test:stripe-schedule:sub_sched_test_1", "json")).product, "membership");
+  });
+
+  it("still issues the $49 key when the schedule is not configured", async () => {
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        if (String(url).includes("api.stripe.com")) stripeCalls.push(String(url));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const res = await postWebhook(env, testCheckoutEvent({ event: { id: "evt_test_nocfg", livemode: false } }), TEST_SECRET);
+    const body = await res.json();
+    assert.equal(body.issued, true);
+    assert.equal(body.updates_schedule.created, false);
+    assert.equal(body.updates_schedule.error, "not_configured");
+    assert.equal(stripeCalls.length, 0);
+    const key = await kv.get("test:license-email:buyer@example.com");
+    const rec = await kv.get("test:license:" + key, "json");
+    assert.equal(rec.plan, "template");
+    assert.equal(rec.stripe_subscription_schedule, undefined);
+  });
+
+  it("issues the $49 key and records the failure when the schedule create fails", async () => {
+    const kv = memoryKv();
+    const env = testEnv(kv, {
+      STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+      STRIPE_UPDATES_PRICE_ID_TEST: "price_test_8",
+      fetch: async (url, init) => {
+        const u = String(url);
+        if (u.includes("/v1/payment_intents/")) {
+          return new Response(JSON.stringify({ id: "pi_test_sched", payment_method: "pm_test_card" }), { status: 200 });
+        }
+        if (u.includes("/attach")) {
+          return new Response(JSON.stringify({ id: "pm_test_card", customer: "cus_test" }), { status: 200 });
+        }
+        if (u.includes("/v1/subscription_schedules")) {
+          return new Response(JSON.stringify({ error: { message: "No such price: 'price_test_8'" } }), { status: 400 });
+        }
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const res = await postWebhook(env, testCheckoutEvent({ event: { id: "evt_test_sched_fail", livemode: false } }), TEST_SECRET);
+    const body = await res.json();
+    assert.equal(body.issued, true);
+    assert.equal(body.updates_schedule.created, false);
+    assert.equal(body.updates_schedule.error, "No such price: 'price_test_8'");
+    const key = await kv.get("test:license-email:buyer@example.com");
+    const rec = await kv.get("test:license:" + key, "json");
+    assert.equal(rec.plan, "template");
+    assert.equal(rec.updates_schedule_error, "No such price: 'price_test_8'");
+  });
+
+  it("does not schedule for a non-$49 checkout or a subscription-mode checkout", async () => {
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const env = stripeTestEnv(kv, stripeCalls);
+    const other = await postWebhook(env, testCheckoutEvent({
+      event: { id: "evt_test_other", livemode: false },
+      amount_total: 800,
+    }), TEST_SECRET);
+    assert.equal((await other.json()).issued, true);
+    const sub = await postWebhook(env, testCheckoutEvent({
+      event: { id: "evt_test_submode", livemode: false },
+      mode: "subscription",
+      subscription: "sub_test_1",
+    }), TEST_SECRET);
+    assert.equal((await sub.json()).issued, true);
+    assert.equal(stripeCalls.length, 0);
+  });
+
+  it("does not create a second schedule when the buyer checks out again", async () => {
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const env = stripeTestEnv(kv, stripeCalls);
+    const first = await postWebhook(env, testCheckoutEvent(), TEST_SECRET);
+    assert.equal((await first.json()).updates_schedule.created, true);
+    const nCalls = stripeCalls.length;
+    const second = await postWebhook(env, testCheckoutEvent({
+      event: { id: "evt_test_second", livemode: false },
+      id: "cs_test_sched_2",
+      payment_intent: "pi_test_sched_2",
+    }), TEST_SECRET);
+    assert.equal((await second.json()).issued, true);
+    assert.equal(stripeCalls.length, nCalls);
+  });
+
   it("drops membership on past_due and unpaid, and cancellation mail hides the key", async () => {
     const kv = memoryKv();
     const key = "FL-SUBSC-RIBE";
@@ -582,6 +797,7 @@ describe("licensing hardening", { concurrency: false }, () => {
       id: "cs_live_renew",
       mode: "subscription",
       subscription: "sub_renew",
+      amount_total: 800,
     });
     renewalEvent.id = "evt_renew";
     assert.equal((await postWebhook(env, renewalEvent, LIVE_SECRET)).status, 200);
