@@ -422,7 +422,7 @@ export function renderUpdateEmail(opts) {
     "Product: Fleetly",
     "Update: " + opts.updateId,
     "Date: " + opts.date,
-    "License ending: " + ending,
+    "Key ending: " + ending,
     "Membership: " + membership,
     "Changes: " + n,
     "Membership-required: " + m,

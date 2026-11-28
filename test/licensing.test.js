@@ -153,7 +153,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(view.note.includes("WXYZ"), true);
     const html = cancellationHtml(key, ["Your Fleetly membership is cancelled — you won't be charged again."]);
     assert.equal(html.includes(key), false);
-    assert.match(html, /License ending <strong>WXYZ<\/strong>/);
+    assert.match(html, /Key ending <strong>WXYZ<\/strong>/);
   });
 
   it("rejects every non-active status on skills, tickets, and KB search", async () => {
@@ -440,7 +440,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(rec.plan, "template");
     assert.equal(rec.status, "active");
     assert.equal(emails[0].html.includes(key), false);
-    assert.match(emails[0].html, /License ending <strong>RIBE<\/strong>/);
+    assert.match(emails[0].html, /Key ending <strong>RIBE<\/strong>/);
 
     await kv.put("license:" + key, JSON.stringify(activeRecord({
       plan: "membership",
@@ -539,7 +539,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     const key = await kv.get("license-email:buyer@example.com");
     assert.equal(emails.length, 1);
     assert.equal(emails[0].from, "Fleetly <hello@fleetlybots.com>");
-    assert.equal(emails[0].subject, "Welcome to Fleetly — your license key");
+    assert.equal(emails[0].subject, "Welcome to Fleetly — the key you received at purchase");
     assert.equal(emails[0].reply_to, "Fleetly Support <support@fleetlybots.com>");
     assert.equal(emails[0].html.includes("{{LICENSE_KEY}}"), false);
     assert.equal(emails[0].html.includes("https://fleetlybots.com/setup"), false);
@@ -558,9 +558,9 @@ describe("licensing hardening", { concurrency: false }, () => {
       "",
       "Fleetly is a Notion workspace that lets you run a team of AIs — Claude, ChatGPT, Muse, and Grok Bot — from one place, with shared memory and clear handoffs.",
       "",
-      "Your license key is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.",
+      "The key you received at purchase is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.",
       "",
-      "Your license key:",
+      "The key you received at purchase:",
       key,
       "",
       "Your Fleetly Notion Template: https://template.fleetlybots.com",
@@ -595,7 +595,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(emails[1].html.includes("template.fleetlybots.com"), false);
     assert.equal(emails[1].html.includes("Start with the onboarding form."), false);
     assert.equal(emails[1].html.includes("<strong>" + key + "</strong>"), true);
-    assert.match(emails[1].html, /Your Fleetly Updates & Support is active — your license now stays current/);
+    assert.match(emails[1].html, /Your Fleetly Updates & Support is active — your right to use now stays current/);
   });
 
   it("serves the setup map PNG", async () => {

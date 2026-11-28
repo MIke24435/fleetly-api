@@ -770,17 +770,17 @@ function newPurchaseLicenseEmail(key) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Welcome to Fleetly — your license key</title>
+<title>Welcome to Fleetly — the key you received at purchase</title>
 </head>
 <body style="margin:0; padding:0; background-color:#f7f8f3;">
-<div style="display:none; max-height:0; overflow:hidden; mso-hide:all;">Your Fleetly license key is ready. Open the onboarding form to get started.</div>
+<div style="display:none; max-height:0; overflow:hidden; mso-hide:all;">The key you received at purchase is ready. Open the onboarding form to get started.</div>
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="background-color:#f7f8f3;"><tr><td align="center" style="padding:32px 16px;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="560" style="width:560px; max-width:560px; background-color:#ffffff; border:1px solid #c9cec3; border-radius:12px;"><tr><td style="padding:36px 36px 32px 36px; font-family:Manrope, Arial, Helvetica, sans-serif; color:#11130f;">
 <p style="margin:0 0 8px 0; font-size:12px; letter-spacing:0.12em; text-transform:uppercase; color:#555d54; font-weight:700;">Fleetly</p>
 <h1 style="margin:0 0 20px 0; font-size:24px; line-height:1.3; font-weight:800; color:#11130f;">Welcome to Fleetly</h1>
 <p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Fleetly is a Notion workspace that lets you run a team of AIs — Claude, ChatGPT, Muse, and Grok Bot — from one place, with shared memory and clear handoffs.</p>
-<p style="margin:0 0 24px 0; font-size:16px; line-height:1.6; color:#11130f;">Your license key is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.</p>
-<p style="margin:0 0 8px 0; font-size:12px; letter-spacing:0.12em; text-transform:uppercase; color:#555d54; font-weight:700;">Your license key</p>
+<p style="margin:0 0 24px 0; font-size:16px; line-height:1.6; color:#11130f;">The key you received at purchase is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.</p>
+<p style="margin:0 0 8px 0; font-size:12px; letter-spacing:0.12em; text-transform:uppercase; color:#555d54; font-weight:700;">The key you received at purchase</p>
 <p style="margin:0 0 16px 0; font-family:'DM Mono', 'Courier New', Courier, monospace; font-size:22px; line-height:1.4; font-weight:700; letter-spacing:2px; color:#11130f;">{{LICENSE_KEY}}</p>
 <p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Your Fleetly Notion Template: <a href="{{NOTION_TEMPLATE_URL}}" target="_blank" style="color:#3f79dc; text-decoration:underline;">{{NOTION_TEMPLATE_URL}}</a></p>
 <p style="margin:0 0 28px 0; font-size:16px; line-height:1.6; color:#11130f;">Start with the onboarding form. It tells you when to duplicate the template.</p>
@@ -797,9 +797,9 @@ function newPurchaseLicenseEmail(key) {
 
 Fleetly is a Notion workspace that lets you run a team of AIs — Claude, ChatGPT, Muse, and Grok Bot — from one place, with shared memory and clear handoffs.
 
-Your license key is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.
+The key you received at purchase is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.
 
-Your license key:
+The key you received at purchase:
 {{LICENSE_KEY}}
 
 Your Fleetly Notion Template: {{NOTION_TEMPLATE_URL}}
@@ -825,11 +825,11 @@ async function sendKeyEmail(env, email, key, plan, isNew, testMode) {
     to: [email],
     subject: (testMode ? "[TEST] " : "") + (isMembershipRenewal
       ? "Your Fleetly Updates & Support is active"
-      : "Welcome to Fleetly — your license key"),
+      : "Welcome to Fleetly — the key you received at purchase"),
   };
   if (isMembershipRenewal) {
     payload.html = `
-    <p>Your Fleetly Updates & Support is active — your license now stays current as long as you're subscribed. No new key needed; keep using <strong>${key}</strong>.</p>
+    <p>Your Fleetly Updates & Support is active — your right to use now stays current as long as you're subscribed. No new key needed; keep using <strong>${key}</strong>.</p>
     <p>— The Fleetly team</p>`;
   } else {
     const welcome = newPurchaseLicenseEmail(key);

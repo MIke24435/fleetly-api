@@ -496,7 +496,7 @@ describe("email rendering", () => {
     assert.match(rendered.text, /Product: Fleetly/);
     assert.match(rendered.text, /Update: FU-20261015-01/);
     assert.match(rendered.text, /Date: 2026-10-15/);
-    assert.match(rendered.text, /License ending: WXYZ/);
+    assert.match(rendered.text, /Key ending: WXYZ/);
     assert.match(rendered.text, /Membership: none/);
     assert.match(rendered.text, /Changes: 3/);
     assert.match(rendered.text, /Membership-required: 1/);
@@ -676,7 +676,7 @@ describe("endpoints", () => {
     const blob = JSON.stringify(body);
     assert.equal(blob.includes(KEY), false);
     assert.equal(blob.includes("FL-HELLO"), false);
-    assert.match(body.emails[0].text, /License ending: WXYZ/);
+    assert.match(body.emails[0].text, /Key ending: WXYZ/);
     assert.match(body.emails[0].text, /my tasks:/);
     assert.equal(body.emails[0].text.includes("my-tasks"), false);
     assert.equal(body.emails[0].text.includes("GATED_SECRET_INSTRUCTIONS"), false);

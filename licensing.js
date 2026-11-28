@@ -121,7 +121,7 @@ export function cancellationHtml(key, lines) {
   const ending = licenseEnding(key);
   const body = (lines || []).map(line => "<p>" + line + "</p>").join("");
   const html = body
-    + "<p>License ending <strong>" + ending + "</strong>.</p>"
+    + "<p>Key ending <strong>" + ending + "</strong>.</p>"
     + "<p>— The Fleetly team</p>";
   if (key && key.length > 4 && html.includes(key)) {
     throw new Error("email leaked a full license key");
