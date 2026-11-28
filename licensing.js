@@ -1,7 +1,7 @@
 // License decisions that do not touch KV or Stripe. The worker applies them.
 
 export const TEMPLATE_AMOUNT_CENTS = 4900;
-export const MEMBERSHIP_AMOUNT_CENTS = 600;
+export const MEMBERSHIP_AMOUNT_CENTS = 800; // $8/mo Updates & Support (was $6/mo membership). Refund classification keys off this amount.
 
 const KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
