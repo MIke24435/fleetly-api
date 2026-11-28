@@ -14,6 +14,7 @@ import {
   ownsTemplateAfterCheckout,
   publicLicenseView,
   stripeId,
+  TEMPLATE_AMOUNT_CENTS,
   timedEqual,
 } from "./licensing.js";
 
@@ -824,12 +825,12 @@ async function sendKeyEmail(env, email, key, plan, isNew, testMode) {
     from: "Fleetly <hello@fleetlybots.com>",
     to: [email],
     subject: (testMode ? "[TEST] " : "") + (isMembershipRenewal
-      ? "Your Fleetly membership is active"
+      ? "Your Fleetly Updates & Support is active"
       : "Welcome to Fleetly — your license key"),
   };
   if (isMembershipRenewal) {
     payload.html = `
-    <p>Your Fleetly membership is active — your license now stays current as long as you're subscribed. No new key needed; keep using <strong>${key}</strong>.</p>
+    <p>Your Fleetly Updates & Support is active — your license now stays current as long as you're subscribed. No new key needed; keep using <strong>${key}</strong>.</p>
     <p>— The Fleetly team</p>`;
   } else {
     const welcome = newPurchaseLicenseEmail(key);
@@ -905,6 +906,10 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   const email = ((obj.customer_details && obj.customer_details.email) || obj.customer_email || "").trim();
   const name = (obj.customer_details && obj.customer_details.name) || "";
   const mode = obj.mode === "subscription" ? "subscription" : "payment";
+  // A subscription-mode checkout that charges $49 includes the template:
+  // the $49 one-time price plus the $8/mo updates subscription (6-month
+  // trial). amount_total is the only template signal the webhook carries.
+  const includesTemplate = mode === "payment" || Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS;
   const today = new Date().toISOString().split("T")[0];
   const prefix = nsPrefix(testMode);
   let key = "";
@@ -933,7 +938,7 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   if (obj.customer) record.stripe_customer = stripeId(obj.customer);
   record.test = !!testMode;
   record.purchased = nextPurchaseDate(record, mode, today, isNew);
-  record.owns_template = ownsTemplateAfterCheckout(record, mode);
+  record.owns_template = ownsTemplateAfterCheckout(record, mode, includesTemplate);
   record.status = "active";
   record.plan = mode === "subscription" ? "membership" : "template";
   record.stripe_session = obj.id || "";
@@ -949,7 +954,7 @@ async function handleCheckoutCompleted(obj, env, testMode) {
     }
     const mapping = JSON.stringify({
       key: key,
-      product: mode === "subscription" ? "membership" : "template",
+      product: mode === "subscription" && !includesTemplate ? "membership" : "template",
     });
     if (obj.id) await env.LICENSES.put(prefix + "stripe-checkout:" + obj.id, mapping);
     if (paymentIntent) await env.LICENSES.put(prefix + "stripe-payment:" + paymentIntent, mapping);
@@ -1034,13 +1039,13 @@ async function handleSubscriptionUpdated(obj, env, testMode) {
       ? new Date(obj.cancel_at * 1000).toISOString().split("T")[0] : "";
     if (loaded && loaded.record.email) {
       const html = cancellationHtml(loaded.key, [
-        "Your Fleetly membership is cancelled — you won't be charged again.",
+        "Your Fleetly Updates & Support is cancelled — you won't be charged again.",
         periodEnd ? "It stays active through <strong>" + periodEnd + "</strong>." : "",
-        "The key keeps working after that: the template and core skills stay, and any refinements to them. Only brand-new skills released after the included period need an active membership.",
+        "The key keeps working after that: the template and core skills stay, and any refinements to them. Only brand-new skills released after the included period need active Updates & Support.",
         "Thanks for trying Fleetly. If you ever want back in, you know where to find us.",
       ].filter(Boolean));
       await sendMembershipEmail(env, loaded.record.email, loaded.key, testMode,
-        "Your Fleetly membership is cancelled", html);
+        "Your Fleetly Updates & Support is cancelled", html);
     }
     return json({ ok: true, cancel_scheduled: true });
   }
@@ -1054,11 +1059,11 @@ async function handleSubscriptionUpdated(obj, env, testMode) {
       await env.LICENSES.put(loaded.storageKey, JSON.stringify(loaded.record));
       if (loaded.record.email) {
         const html = cancellationHtml(loaded.key, [
-          "Your Fleetly membership isn't active while the payment is " + String(obj.status).replace(/_/g, " ") + ".",
-          "The template and the skills from your purchase keep working. A membership is only needed for brand-new skills released after the included period.",
+          "Your Fleetly Updates & Support isn't active while the payment is " + String(obj.status).replace(/_/g, " ") + ".",
+          "The template and the skills from your purchase keep working. Updates & Support is only needed for brand-new skills released after the included period.",
         ]);
         await sendMembershipEmail(env, loaded.record.email, loaded.key, testMode,
-          "Your Fleetly membership payment needs attention", html);
+          "Your Fleetly Updates & Support payment needs attention", html);
       }
     }
     return json({ ok: true, membership_dropped: true, status: obj.status });
@@ -1080,12 +1085,12 @@ async function handleSubscriptionDeleted(obj, env, testMode) {
     await env.LICENSES.put(loaded.storageKey, JSON.stringify(loaded.record));
     if (loaded.record.email) {
       const html = cancellationHtml(loaded.key, [
-        "Your Fleetly membership is cancelled — you won't be charged again.",
-        "The key still works: the template and core skills keep working, and any refinements to them. Only brand-new skills released after the included period need an active membership.",
+        "Your Fleetly Updates & Support is cancelled — you won't be charged again.",
+        "The key still works: the template and core skills keep working, and any refinements to them. Only brand-new skills released after the included period need active Updates & Support.",
         "Thanks for trying Fleetly. If you ever want back in, you know where to find us.",
       ]);
       await sendMembershipEmail(env, loaded.record.email, loaded.key, testMode,
-        "Your Fleetly membership is cancelled", html);
+        "Your Fleetly Updates & Support is cancelled", html);
     }
   }
   return json({ ok: true });
@@ -1716,7 +1721,7 @@ export default {
         created: lic.created,
       })) {
         return json({ ok: false, error: "membership_required",
-          message: "This skill was added after your included update period. Add the Fleetly membership at https://fleetlybots.com/#pricing to unlock it." }, 403);
+          message: "This skill was added after your included update period. Add Fleetly Updates & Support at https://fleetlybots.com/#pricing to unlock it." }, 403);
       }
       // KV-synced skills take priority; hardcoded SKILLS is the fallback.
       let skill = null;

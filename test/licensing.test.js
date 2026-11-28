@@ -6,6 +6,7 @@ import {
   cancellationHtml,
   classifyRefund,
   nextPurchaseDate,
+  ownsTemplateAfterCheckout,
   planForSubscriptionStatus,
   publicLicenseView,
   secretsMatch,
@@ -123,14 +124,28 @@ describe("licensing hardening", { concurrency: false }, () => {
       { amount: 4900, amount_refunded: 500, refunded: false },
       { product: "template" }).action, "ignore");
     assert.equal(classifyRefund(
-      { amount: 600, amount_refunded: 600, refunded: true, invoice: "in_1" },
+      { amount: 800, amount_refunded: 800, refunded: true, invoice: "in_1" },
       { product: "membership" }).action, "drop_membership");
     assert.equal(classifyRefund(
-      { amount: 600, amount_refunded: 600, refunded: true, invoice: "in_1" },
+      { amount: 800, amount_refunded: 800, refunded: true, invoice: "in_1" },
       null).action, "drop_membership");
+    assert.equal(classifyRefund(
+      { amount: 4900, amount_refunded: 4900, refunded: true, invoice: "in_1" },
+      null).action, "revoke");
+    assert.equal(classifyRefund(
+      { amount: 4900, amount_refunded: 4900, refunded: true, invoice: "in_1" },
+      { product: "template" }).action, "revoke");
     assert.equal(planForSubscriptionStatus("past_due"), "template");
     assert.equal(planForSubscriptionStatus("unpaid"), "template");
     assert.equal(planForSubscriptionStatus("active"), "membership");
+  });
+
+  it("grants the template when a subscription checkout charges $49", () => {
+    assert.equal(ownsTemplateAfterCheckout(null, "subscription", true), true);
+    assert.equal(ownsTemplateAfterCheckout(null, "subscription", false), false);
+    assert.equal(ownsTemplateAfterCheckout({ owns_template: true }, "subscription", false), true);
+    assert.equal(ownsTemplateAfterCheckout({ plan: "template" }, "subscription", false), true);
+    assert.equal(ownsTemplateAfterCheckout(null, "payment", false), true);
   });
 
   it("redacts the full key from lookups and cancellation mail", () => {
@@ -145,7 +160,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(view.license_ending, "WXYZ");
     assert.equal(JSON.stringify(view).includes(key), false);
     assert.equal(view.note.includes("WXYZ"), true);
-    const html = cancellationHtml(key, ["Your Fleetly membership is cancelled — you won't be charged again."]);
+    const html = cancellationHtml(key, ["Your Fleetly Updates & Support is cancelled — you won't be charged again."]);
     assert.equal(html.includes(key), false);
     assert.match(html, /License ending <strong>WXYZ<\/strong>/);
   });
@@ -300,7 +315,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(await kv.get("stripe-payment:pi_template_1", "json").then(m => m.key), key);
   });
 
-  it("revokes only a full template refund and drops membership on a $6 refund", async () => {
+  it("revokes only a full template refund and drops membership on an $8 refund", async () => {
     const kv = memoryKv();
     const env = testEnv(kv, { fetch: async () => new Response("{}", { status: 200 }) });
     await postWebhook(env, checkoutEvent(), LIVE_SECRET);
@@ -356,8 +371,8 @@ describe("licensing hardening", { concurrency: false }, () => {
         payment_intent: "pi_membership_9",
         customer: "cus_live",
         invoice: "in_9",
-        amount: 600,
-        amount_refunded: 600,
+        amount: 800,
+        amount_refunded: 800,
         refunded: true,
         receipt_email: "other@example.com",
       } },
@@ -367,6 +382,47 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(dropped.plan, "template");
     assert.equal(dropped.status, "active");
     assert.equal(dropped.purchased, "2026-03-03");
+  });
+
+  it("grants the template on a subscription-mode $49 checkout and revokes on a full refund", async () => {
+    const kv = memoryKv();
+    const env = testEnv(kv, { fetch: async () => new Response("{}", { status: 200 }) });
+    // Subscription-mode checkout: $49 one-time price + $8/mo updates
+    // subscription (6-month trial), so amount_total is 4900.
+    const sub = await postWebhook(env, checkoutEvent({
+      event: { id: "evt_sub49" },
+      id: "cs_sub_49",
+      mode: "subscription",
+      subscription: "sub_49",
+      payment_intent: "pi_sub_49",
+      amount_total: 4900,
+    }), LIVE_SECRET);
+    assert.equal((await sub.json()).issued, true);
+    const key = await kv.get("license-email:buyer@example.com");
+    const rec = await kv.get("license:" + key, "json");
+    assert.equal(rec.owns_template, true);
+    assert.equal(rec.plan, "membership");
+    assert.equal(rec.status, "active");
+    const mapping = await kv.get("stripe-payment:pi_sub_49", "json");
+    assert.equal(mapping.product, "template");
+
+    // A full refund of that $49 subscription charge revokes the key,
+    // even though the charge carries an invoice.
+    const refund = await postWebhook(env, {
+      id: "evt_sub49_refund",
+      livemode: true,
+      type: "charge.refunded",
+      data: { object: {
+        payment_intent: "pi_sub_49",
+        customer: "cus_live",
+        invoice: "in_sub_49",
+        amount: 4900,
+        amount_refunded: 4900,
+        refunded: true,
+      } },
+    }, LIVE_SECRET);
+    assert.equal((await refund.json()).revoked, true);
+    assert.equal((await kv.get("license:" + key, "json")).status, "revoked");
   });
 
   it("drops membership on past_due and unpaid, and cancellation mail hides the key", async () => {
@@ -448,7 +504,7 @@ describe("licensing hardening", { concurrency: false }, () => {
       data: { object: { customer: "cus_sub", status: "active", cancel_at_period_end: true, cancel_at: 1790000000 } },
     }, LIVE_SECRET);
     assert.equal((await kv.get("license:" + key, "json")).plan, "membership");
-    assert.equal(emails[0].subject, "Your Fleetly membership is cancelled");
+    assert.equal(emails[0].subject, "Your Fleetly Updates & Support is cancelled");
     assert.equal(emails[0].html.includes(key), false);
     assert.match(emails[0].html, /RIBE/);
   });
@@ -576,12 +632,13 @@ describe("licensing hardening", { concurrency: false }, () => {
       id: "cs_live_renew",
       mode: "subscription",
       subscription: "sub_renew",
+      amount_total: 800,
     });
     renewalEvent.id = "evt_renew";
     assert.equal((await postWebhook(env, renewalEvent, LIVE_SECRET)).status, 200);
     assert.equal(emails.length, 2);
     assert.equal(emails[1].from, "Fleetly <hello@fleetlybots.com>");
-    assert.equal(emails[1].subject, "Your Fleetly membership is active");
+    assert.equal(emails[1].subject, "Your Fleetly Updates & Support is active");
     assert.equal(emails[1].text, undefined);
     assert.equal(emails[1].reply_to, undefined);
     assert.equal(emails[1].html.includes("onboarding.fleetlybots.com"), false);
@@ -589,7 +646,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(emails[1].html.includes("template.fleetlybots.com"), false);
     assert.equal(emails[1].html.includes("Start with the onboarding form."), false);
     assert.equal(emails[1].html.includes("<strong>" + key + "</strong>"), true);
-    assert.match(emails[1].html, /Your Fleetly membership is active — your license now stays current/);
+    assert.match(emails[1].html, /Your Fleetly Updates & Support is active — your license now stays current/);
   });
 
   it("serves the setup map PNG", async () => {

@@ -1,7 +1,7 @@
 // License decisions that do not touch KV or Stripe. The worker applies them.
 
 export const TEMPLATE_AMOUNT_CENTS = 4900;
-export const MEMBERSHIP_AMOUNT_CENTS = 600;
+export const MEMBERSHIP_AMOUNT_CENTS = 800;
 
 const KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -39,7 +39,8 @@ export function nextPurchaseDate(record, mode, today, isNew) {
   return today;
 }
 
-export function ownsTemplateAfterCheckout(record, mode) {
+export function ownsTemplateAfterCheckout(record, mode, includesTemplate) {
+  if (includesTemplate) return true;
   if (mode !== "subscription") return true;
   if (!record) return false;
   if (record.owns_template === true) return true;
@@ -69,8 +70,10 @@ export function classifyRefund(charge, mapping) {
 
 function inferRefundProduct(charge) {
   if (!charge) return "";
-  if (charge.invoice) return "membership";
+  // A $49 charge is the template even when it arrives on a subscription
+  // invoice (the $49 one-time price plus the $8/mo updates subscription).
   if (Number(charge.amount) === TEMPLATE_AMOUNT_CENTS) return "template";
+  if (charge.invoice) return "membership";
   if (Number(charge.amount) === MEMBERSHIP_AMOUNT_CENTS) return "membership";
   return "";
 }

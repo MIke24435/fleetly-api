@@ -1,7 +1,7 @@
 // Pure OTA update logic. No KV, no fetch, no email delivery.
 // The worker wires this to licenses, the Notion sync, and Resend.
 
-export const MEMBERSHIP_REQUIRED_NOTE = "Available with a Fleetly membership";
+export const MEMBERSHIP_REQUIRED_NOTE = "Available with Fleetly Updates & Support";
 
 export const MEMBERSHIP_WINDOW_DAYS = 182;
 
