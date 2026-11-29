@@ -1,7 +1,13 @@
 // Pure OTA update logic. No KV, no fetch, no email delivery.
 // The worker wires this to licenses, the Notion sync, and Resend.
 
-export const MEMBERSHIP_REQUIRED_NOTE = "Available with a Fleetly membership";
+export const MEMBERSHIP_REQUIRED_NOTE = "Available with Fleetly Updates & Support";
+
+// Registry database ids. These used to be named exports of worker.js;
+// workerd rejects a worker entrypoint that exports non-function values
+// at startup, so they live here and worker.js imports them (bug d).
+export const REGISTRY_QUERY_DB = "4de82984-9fc8-4ee5-b269-4d5d22398504";
+export const REGISTRY_DB_MISMATCH = "4d266c58-4d6d-447f-a72b-0a29d80b3a27";
 
 export const MEMBERSHIP_WINDOW_DAYS = 182;
 
@@ -422,7 +428,7 @@ export function renderUpdateEmail(opts) {
     "Product: Fleetly",
     "Update: " + opts.updateId,
     "Date: " + opts.date,
-    "License ending: " + ending,
+    "Key ending: " + ending,
     "Membership: " + membership,
     "Changes: " + n,
     "Membership-required: " + m,

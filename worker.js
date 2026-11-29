@@ -14,11 +14,14 @@ import {
   ownsTemplateAfterCheckout,
   publicLicenseView,
   stripeId,
+  TEMPLATE_AMOUNT_CENTS,
   timedEqual,
 } from "./licensing.js";
 
 import {
   MEMBERSHIP_REQUIRED_NOTE,
+  REGISTRY_DB_MISMATCH,
+  REGISTRY_QUERY_DB,
   UPDATES_FROM,
   UPDATE_BEGIN,
   diffForLicense,
@@ -34,7 +37,7 @@ import {
   validEmail,
 } from "./updates.js";
 
-import { SETUP_MAP_BYTES } from "./setup-map-bytes.js";
+import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
 
 const SKILLS = {
  "agent": "Dispatch a task. When Mike says 'Agent <name>: <prompt>' (e.g. 'Agent muse: draft the memo', 'Agent Grok Bot: summarize this'): create a row in the AI Task Queue with Task=<about five words from the prompt>, Status=Routed, Assigned AI=<named AI>, Assigned by=<your own name, or Mike if Mike said it>, Priority=Medium (High/Low if he says so), Prompt=<the prompt verbatim>; confirm in one line: 'Sent to <AI>.' Any fleet member can be named, including Grok Bot \u2014 upward delegation works exactly like downward delegation. When he says 'Agent: <prompt>' (no name): recommend the best agent yourself \u2014 strength match from the AI Fleet roster first, then quota headroom vs reset from the Usage Log, then least recently used; never invent quota figures (if stale or missing, decide on strength alone and say so) \u2014 then present your recommendation PLUS the other suitable AIs as tappable choices (only AIs suitable for this task: strength match and quota headroom, no unsuitable options); dispatch to Mike's pick and confirm 'Sent to <AI> \u2014 your pick.' or 'Sent to <AI> \u2014 my recommendation.' Efficiency: prefer free-tier AIs for suitable tasks; reserve Grok for what only it does well (real-time X/news, heavy research, Finance connector). If the request looks wasteful for the remaining quota (oversized job, re-run of settled work), say so briefly and suggest the cheaper path before dispatching.",
@@ -508,8 +511,6 @@ async function handleKBSync(request, env) {
 // The scheduled sync has always queried REGISTRY_QUERY_DB. REGISTRY_DB_MISMATCH
 // was declared beside it and never passed to Notion. They are not the same
 // database. The query stays on the id production already uses.
-const REGISTRY_QUERY_DB = "4de82984-9fc8-4ee5-b269-4d5d22398504";
-const REGISTRY_DB_MISMATCH = "4d266c58-4d6d-447f-a72b-0a29d80b3a27";
 
 async function queryAllDatabase(env, databaseId) {
   const pages = [];
@@ -760,28 +761,30 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
-const SETUP_MAP_URL = "https://api.fleetlybots.com/setup-map.png";
 const NOTION_TEMPLATE_URL = "https://template.fleetlybots.com";
 
-function newPurchaseLicenseEmail(key) {
+function newPurchaseLicenseEmail(key, renewal) {
   const safeKey = escapeHtml(key);
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Welcome to Fleetly — your license key</title>
+<title>Welcome to Fleetly — the key you received at purchase</title>
 </head>
 <body style="margin:0; padding:0; background-color:#f7f8f3;">
-<div style="display:none; max-height:0; overflow:hidden; mso-hide:all;">Your Fleetly license key is ready. Open the onboarding form to get started.</div>
+<div style="display:none; max-height:0; overflow:hidden; mso-hide:all;">The key you received at purchase is ready. Open the onboarding form to get started.</div>
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="background-color:#f7f8f3;"><tr><td align="center" style="padding:32px 16px;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="560" style="width:560px; max-width:560px; background-color:#ffffff; border:1px solid #c9cec3; border-radius:12px;"><tr><td style="padding:36px 36px 32px 36px; font-family:Manrope, Arial, Helvetica, sans-serif; color:#11130f;">
 <p style="margin:0 0 8px 0; font-size:12px; letter-spacing:0.12em; text-transform:uppercase; color:#555d54; font-weight:700;">Fleetly</p>
 <h1 style="margin:0 0 20px 0; font-size:24px; line-height:1.3; font-weight:800; color:#11130f;">Welcome to Fleetly</h1>
 <p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Fleetly is a Notion workspace that lets you run a team of AIs — Claude, ChatGPT, Muse, and Grok Bot — from one place, with shared memory and clear handoffs.</p>
-<p style="margin:0 0 24px 0; font-size:16px; line-height:1.6; color:#11130f;">Your license key is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.</p>
-<p style="margin:0 0 8px 0; font-size:12px; letter-spacing:0.12em; text-transform:uppercase; color:#555d54; font-weight:700;">Your license key</p>
-<p style="margin:0 0 16px 0; font-family:'DM Mono', 'Courier New', Courier, monospace; font-size:22px; line-height:1.4; font-weight:700; letter-spacing:2px; color:#11130f;">{{LICENSE_KEY}}</p>
+<p style="margin:0 0 24px 0; font-size:16px; line-height:1.6; color:#11130f;">The key you received at purchase is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.</p>
+<p style="margin:0 0 8px 0; font-size:12px; letter-spacing:0.12em; text-transform:uppercase; color:#555d54; font-weight:700;">The key you received at purchase</p>
+<p style="margin:0 0 16px 0; font-family:'DM Mono', 'Courier New', Courier, monospace; font-size:22px; line-height:1.4; font-weight:700; letter-spacing:2px; color:#11130f;">{{LICENSE_KEY}}</p>${renewal && renewal.firstBill ? `
+<p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">$49 today includes 6 months of Updates &amp; Support. After 6 months, you will be charged $8/month automatically until you cancel. Cancel anytime.</p>
+<p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Your first $8 charge is on <strong>${escapeHtml(renewal.firstBill)}</strong>. To cancel the scheduled plan before then, use this link: <a href="${escapeHtml(renewal.cancelUrl)}" target="_blank" style="color:#3f79dc; text-decoration:underline;">Cancel the scheduled $8/mo plan</a> &mdash; the key you received at purchase keeps working.</p>` : ""}${renewal && renewal.billingUrl ? `
+<p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Manage your billing in the <a href="${escapeHtml(renewal.billingUrl)}" target="_blank" style="color:#3f79dc; text-decoration:underline;">Customer Portal</a> &mdash; update your card, see payment history, or cancel after the $8 plan starts.</p>` : ""}
 <p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Your Fleetly Notion Template: <a href="{{NOTION_TEMPLATE_URL}}" target="_blank" style="color:#3f79dc; text-decoration:underline;">{{NOTION_TEMPLATE_URL}}</a></p>
 <p style="margin:0 0 28px 0; font-size:16px; line-height:1.6; color:#11130f;">Start with the onboarding form. It tells you when to duplicate the template.</p>
 <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" bgcolor="#ef654c" style="border-radius:8px;"><a href="https://onboarding.fleetlybots.com" target="_blank" style="display:inline-block; padding:14px 28px; font-family:Manrope, Arial, Helvetica, sans-serif; font-size:16px; font-weight:700; color:#ffffff; text-decoration:none;">Start Fleetly</a></td></tr></table>
@@ -797,11 +800,15 @@ function newPurchaseLicenseEmail(key) {
 
 Fleetly is a Notion workspace that lets you run a team of AIs — Claude, ChatGPT, Muse, and Grok Bot — from one place, with shared memory and clear handoffs.
 
-Your license key is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.
+The key you received at purchase is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.
 
-Your license key:
+The key you received at purchase:
 {{LICENSE_KEY}}
-
+${renewal && renewal.firstBill ? `
+$49 today includes 6 months of Updates & Support. After 6 months, you will be charged $8/month automatically until you cancel. Cancel anytime.
+Your first $8 charge is on ${renewal.firstBill}. To cancel the scheduled plan before then, use this link: ${renewal.cancelUrl} — the key you received at purchase keeps working.
+` : ""}${renewal && renewal.billingUrl ? `Manage your billing in the Customer Portal — update your card, see payment history, or cancel after the $8 plan starts: ${renewal.billingUrl}
+` : ""}
 Your Fleetly Notion Template: {{NOTION_TEMPLATE_URL}}
 Start with the onboarding form. It tells you when to duplicate the template.
 
@@ -817,22 +824,22 @@ Questions? Reply to this email.
   return { html, text };
 }
 
-async function sendKeyEmail(env, email, key, plan, isNew, testMode) {
+async function sendKeyEmail(env, email, key, plan, isNew, testMode, renewal) {
   if (!env.RESEND_API_KEY || !email) return { sent: false, reason: "no_api_key_or_email" };
   const isMembershipRenewal = plan === "membership" && !isNew;
   const payload = {
     from: "Fleetly <hello@fleetlybots.com>",
     to: [email],
     subject: (testMode ? "[TEST] " : "") + (isMembershipRenewal
-      ? "Your Fleetly membership is active"
-      : "Welcome to Fleetly — your license key"),
+      ? "Your Fleetly Updates & Support is active"
+      : "Welcome to Fleetly — the key you received at purchase"),
   };
   if (isMembershipRenewal) {
     payload.html = `
-    <p>Your Fleetly membership is active — your license now stays current as long as you're subscribed. No new key needed; keep using <strong>${key}</strong>.</p>
+    <p>Your Fleetly Updates & Support is active — your right to use now stays current as long as you're subscribed. No new key needed; keep using <strong>${key}</strong>.</p>
     <p>— The Fleetly team</p>`;
   } else {
-    const welcome = newPurchaseLicenseEmail(key);
+    const welcome = newPurchaseLicenseEmail(key, renewal);
     payload.html = welcome.html;
     payload.text = welcome.text;
     payload.reply_to = "Fleetly Support <support@fleetlybots.com>";
@@ -853,11 +860,153 @@ async function sendKeyEmail(env, email, key, plan, isNew, testMode) {
   }
 }
 
+// ---- Stripe API (Option 1, Task #210): schedule the $8/mo Updates &
+// Support subscription after a $49 checkout, first bill 180 days out,
+// with NO trial anywhere the customer can see. A billing_cycle_anchor
+// cannot do this: Stripe puts the first full invoice within one billing
+// period of creation, so a monthly price would bill after ~1 month, not
+// 180 days. A subscription schedule starting 180 days out is the
+// no-trial mechanism: Stripe creates the subscription when that date
+// arrives and bills then. The schedule never trials, so the checkout,
+// receipt, key email and Customer Portal carry no trial wording.
+const UPDATES_DELAY_DAYS = 180;
+const UPDATES_DELAY_SECONDS = UPDATES_DELAY_DAYS * 86400;
+
+function stripeSecretKey(env, testMode) {
+  return testMode ? env.STRIPE_SECRET_KEY_TEST : env.STRIPE_SECRET_KEY;
+}
+
+function stripeUpdatesPriceId(env, testMode) {
+  return testMode ? env.STRIPE_UPDATES_PRICE_ID_TEST : env.STRIPE_UPDATES_PRICE_ID;
+}
+
+function stripeFormEncode(value, prefix, out) {
+  out = out || [];
+  if (value == null) return out;
+  if (typeof value !== "object") {
+    out.push(encodeURIComponent(prefix) + "=" + encodeURIComponent(String(value)));
+    return out;
+  }
+  for (const [k, v] of Object.entries(value)) {
+    stripeFormEncode(v, prefix ? prefix + "[" + k + "]" : k, out);
+  }
+  return out;
+}
+
+// Minimal Stripe API call (form-encoded, secret-key auth). Never throws:
+// callers get { ok, data?, error?, status? } and decide. The secret key
+// is never logged or echoed.
+// The Stripe-Version header is pinned to 2025-07-30.basil, the version
+// that introduced the subscription-schedule phase `duration` field
+// (Stripe changelog, basil 2025-07-30). Without the pin the calls use
+// the account's default version, which may predate `duration` and
+// reject the schedule create as an unknown parameter.
+const STRIPE_API_VERSION = "2025-07-30.basil";
+async function stripeApi(env, testMode, method, path, params) {
+  const secret = stripeSecretKey(env, testMode);
+  if (!secret) return { ok: false, error: "not_configured" };
+  const init = {
+    method: method,
+    headers: {
+      "Authorization": "Basic " + btoa(secret + ":"),
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Stripe-Version": STRIPE_API_VERSION,
+    },
+  };
+  if (params) init.body = stripeFormEncode(params).join("&");
+  let res;
+  try {
+    res = await http(env)("https://api.stripe.com" + path, init);
+  } catch (e) {
+    return { ok: false, error: "fetch_error" };
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (!res.ok) {
+    const msg = data && data.error && data.error.message ? data.error.message : "stripe_" + res.status;
+    return { ok: false, error: msg, status: res.status };
+  }
+  return { ok: true, data: data };
+}
+
+// Schedule the $8/mo subscription for a $49 buyer. Returns
+// { created, id?, first_bill?, error? }. The key email is sent before
+// this runs, so a schedule failure never blocks the $49 key.
+// sessionCreated is the checkout session's created time (Unix seconds);
+// the first $8 bill is 180 days after the checkout (the 6 included
+// months), not 180 days after the webhook ran.
+async function scheduleUpdatesSubscription(env, testMode, customer, paymentIntentId, sessionCreated) {
+  const priceId = stripeUpdatesPriceId(env, testMode);
+  if (!priceId) return { created: false, error: "not_configured" };
+  if (!customer || !paymentIntentId) return { created: false, error: "missing_customer_or_payment" };
+  const pi = await stripeApi(env, testMode, "GET", "/v1/payment_intents/" + encodeURIComponent(paymentIntentId));
+  if (!pi.ok) return { created: false, error: pi.error || "payment_intent_lookup_failed" };
+  const pm = pi.data && typeof pi.data.payment_method === "string" ? pi.data.payment_method : "";
+  if (!pm) return { created: false, error: "no_payment_method" };
+  // A payment-mode checkout does not save the card on the customer by
+  // itself, so attach it: the subscription needs it for the off-session
+  // charge in 180 days.
+  const attach = await stripeApi(env, testMode, "POST",
+    "/v1/payment_methods/" + encodeURIComponent(pm) + "/attach", { customer: customer });
+  if (!attach.ok) {
+    const check = await stripeApi(env, testMode, "GET", "/v1/payment_methods/" + encodeURIComponent(pm));
+    if (!check.ok || !check.data || check.data.customer !== customer) {
+      return { created: false, error: attach.error || "payment_method_attach_failed" };
+    }
+  }
+  const base = Number(sessionCreated) > 0 ? Number(sessionCreated) : Math.floor(Date.now() / 1000);
+  // First $8 bill is 180 days after the checkout (the 6 included months).
+  const start = base + UPDATES_DELAY_SECONDS;
+  const sched = await stripeApi(env, testMode, "POST", "/v1/subscription_schedules", {
+    customer: customer,
+    start_date: start,
+    end_behavior: "release",
+    // One 1-month phase with the $8/mo price. The phase `duration`
+    // field (interval + interval_count) is the account's API version's
+    // way to size a phase; a 1-month duration is one billing cycle.
+    phases: [{ items: [{ price: priceId, quantity: 1 }], duration: { interval: "month", interval_count: 1 } }],
+    default_settings: { collection_method: "charge_automatically", default_payment_method: pm },
+  });
+  if (!sched.ok || !sched.data || !sched.data.id) {
+    return { created: false, error: (sched && sched.error) || "schedule_create_failed" };
+  }
+  return {
+    created: true,
+    id: sched.data.id,
+    first_bill: new Date(start * 1000).toISOString().split("T")[0],
+  };
+}
+
+// Cancel a pending $8/mo subscription schedule (full refund or dispute).
+// Best-effort: returns { ok, error? }. Never throws. A schedule that
+// already released (its phase ran) has no schedule left to cancel.
+async function cancelUpdatesSchedule(env, testMode, scheduleId) {
+  if (!scheduleId) return { ok: false, error: "no_schedule" };
+  const res = await stripeApi(env, testMode, "POST",
+    "/v1/subscription_schedules/" + encodeURIComponent(scheduleId) + "/cancel");
+  if (!res.ok) return { ok: false, error: res.error || "schedule_cancel_failed" };
+  return { ok: true };
+}
+
+// Release a subscription schedule so its subscription becomes a
+// standalone subscription the buyer can cancel in the Customer Portal.
+// Best-effort: returns { ok, error? }. Never throws.
+async function releaseUpdatesSchedule(env, testMode, scheduleId) {
+  if (!scheduleId) return { ok: false, error: "no_schedule" };
+  const res = await stripeApi(env, testMode, "POST",
+    "/v1/subscription_schedules/" + encodeURIComponent(scheduleId) + "/release");
+  if (!res.ok) return { ok: false, error: res.error || "schedule_release_failed" };
+  return { ok: true };
+}
+
 async function claimStripeEvent(env, eventId, testMode) {
   if (!env.LICENSES || !eventId) return { duplicate: false };
   const name = nsPrefix(testMode) + "stripe-event:" + eventId;
   const seen = await env.LICENSES.get(name);
-  if (seen) return { duplicate: true };
+  // A "failed" claim means a previous attempt returned non-2xx: Stripe
+  // is retrying, so the event is claimable again (Task #217 items 2-3).
+  // "processing" and "done" still dedupe.
+  if (seen && seen !== "failed") return { duplicate: true };
   // Claim before any license write or email so a fast retry cannot send twice.
   await env.LICENSES.put(name, "processing", { expirationTtl: 86400 * 30 });
   return { duplicate: false };
@@ -867,6 +1016,15 @@ async function finishStripeEvent(env, eventId, testMode) {
   if (!env.LICENSES || !eventId) return;
   const name = nsPrefix(testMode) + "stripe-event:" + eventId;
   await env.LICENSES.put(name, "done", { expirationTtl: 86400 * 30 });
+}
+
+// Release an event's claim after a non-2xx outcome, so Stripe's retry
+// re-processes it instead of being deduped as already seen. The "failed"
+// marker expires with the same 30-day TTL as the other claim states.
+async function releaseStripeEvent(env, eventId, testMode) {
+  if (!env.LICENSES || !eventId) return;
+  const name = nsPrefix(testMode) + "stripe-event:" + eventId;
+  await env.LICENSES.put(name, "failed", { expirationTtl: 86400 * 30 });
 }
 
 async function loadByCustomer(env, customer, testMode) {
@@ -905,12 +1063,26 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   const email = ((obj.customer_details && obj.customer_details.email) || obj.customer_email || "").trim();
   const name = (obj.customer_details && obj.customer_details.name) || "";
   const mode = obj.mode === "subscription" ? "subscription" : "payment";
+  // A subscription-mode checkout that charges $49 includes the template:
+  // the $49 one-time price plus the $8/mo updates subscription.
+  // amount_total is the only template signal the webhook carries.
+  const includesTemplate = mode === "payment" || Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS;
   const today = new Date().toISOString().split("T")[0];
   const prefix = nsPrefix(testMode);
   let key = "";
   let record = null;
   let isNew = false;
-  if (env.LICENSES && email) {
+  // Bug a (Task #215): the same Stripe customer buying under a new email
+  // must keep events tied to the paying key, not a newer key. Look the
+  // customer up first; the email lookup is only a fallback when the
+  // checkout carries no customer id.
+  const customerId = stripeId(obj.customer);
+  const loadedByCustomer = env.LICENSES && customerId
+    ? await loadByCustomer(env, customerId, testMode) : null;
+  if (loadedByCustomer) {
+    key = loadedByCustomer.key;
+    record = loadedByCustomer.record;
+  } else if (env.LICENSES && email) {
     key = await env.LICENSES.get(prefix + "license-email:" + email.toLowerCase());
     if (key) record = await env.LICENSES.get(licenseStorageKey(key, testMode), "json");
   }
@@ -933,7 +1105,7 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   if (obj.customer) record.stripe_customer = stripeId(obj.customer);
   record.test = !!testMode;
   record.purchased = nextPurchaseDate(record, mode, today, isNew);
-  record.owns_template = ownsTemplateAfterCheckout(record, mode);
+  record.owns_template = ownsTemplateAfterCheckout(record, mode, includesTemplate);
   record.status = "active";
   record.plan = mode === "subscription" ? "membership" : "template";
   record.stripe_session = obj.id || "";
@@ -949,18 +1121,101 @@ async function handleCheckoutCompleted(obj, env, testMode) {
     }
     const mapping = JSON.stringify({
       key: key,
-      product: mode === "subscription" ? "membership" : "template",
+      product: mode === "subscription" && !includesTemplate ? "membership" : "template",
     });
     if (obj.id) await env.LICENSES.put(prefix + "stripe-checkout:" + obj.id, mapping);
     if (paymentIntent) await env.LICENSES.put(prefix + "stripe-payment:" + paymentIntent, mapping);
     if (subscriptionId) await env.LICENSES.put(prefix + "stripe-subscription:" + subscriptionId, mapping);
   }
-  const mail = await sendKeyEmail(env, email, key, record.plan, isNew, testMode);
+  // Item 10 (Task #215): the key email repeats the auto-renewal line
+  // with the exact first-charge date and the self-serve cancel link.
+  // The date is the checkout date + 180 days — the same date the
+  // schedule below uses — so the email can go out before the schedule
+  // is created. Only for a $49 payment-mode checkout: a subscription-
+  // mode checkout already has the $8 subscription live.
+  let renewal = mode === "payment" && Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS && customerId
+    ? {
+        firstBill: new Date(((Number(obj.created) > 0 ? Number(obj.created) : Math.floor(Date.now() / 1000)) + UPDATES_DELAY_SECONDS) * 1000).toISOString().split("T")[0],
+        cancelUrl: updatesBase(env) + "/api/cancel-updates?key=" + encodeURIComponent(key) + (testMode ? "&test=1" : ""),
+      }
+    : null;
+  // Item 1 (Task #217): the key email also links the Customer Portal
+  // billing page for every checkout with a Stripe customer, so the buyer
+  // can update the card, see payment history, or cancel after the $8
+  // plan starts. It rides on the renewal object so the email template
+  // renders it whenever a billing URL exists, with or without the
+  // renewal block (a subscription-mode checkout has no renewal block).
+  if (customerId) {
+    const billingUrl = updatesBase(env) + "/api/billing?key=" + encodeURIComponent(key) + (testMode ? "&test=1" : "");
+    if (renewal) renewal.billingUrl = billingUrl;
+    else renewal = { billingUrl: billingUrl };
+  }
+  const mail = await sendKeyEmail(env, email, key, record.plan, isNew, testMode, renewal);
   if (env.LICENSES && !mail.sent) {
     await env.LICENSES.put(prefix + "license-email-pending:" + key,
       JSON.stringify({ email: email, reason: mail.reason }));
   }
-  return json({ ok: true, issued: true, email_sent: mail.sent, test: !!testMode });
+  // Option 1 (Task #210): a $49 payment-mode checkout also schedules the
+  // $8/mo Updates & Support subscription, first bill 180 days out, no
+  // trial. Only for a $49 charge, and only once per Stripe customer: a
+  // second $49 checkout for the same buyer reuses the schedule already
+  // on file, even under a different email (dedupe is by customer id,
+  // not by email). The key email above already went out, so a schedule
+  // failure here never blocks the $49 key; it is recorded for ops and
+  // logged instead.
+  let updatesSchedule = { created: false, skipped: true };
+  const customerScheduleKey = env.LICENSES && customerId
+    ? prefix + "stripe-customer-schedule:" + customerId : "";
+  const existingCustomerSchedule = customerScheduleKey
+    ? await env.LICENSES.get(customerScheduleKey) : "";
+  // A schedule already on file for this customer is adopted onto the
+  // record, so later events find it. A cancelled schedule (full refund)
+  // does not count: a buyer who re-buys after a refund gets a fresh one.
+  if (existingCustomerSchedule && !record.stripe_subscription_schedule && !record.updates_schedule_cancelled) {
+    record.stripe_subscription_schedule = existingCustomerSchedule;
+  }
+  const priorScheduleCancelled = !!record.updates_schedule_cancelled;
+  if (mode === "payment" && Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS
+    && !record.stripe_subscription_schedule && (!existingCustomerSchedule || priorScheduleCancelled)) {
+    updatesSchedule = await scheduleUpdatesSubscription(env, testMode, customerId, paymentIntent, obj.created);
+    if (updatesSchedule.created) {
+      record.stripe_subscription_schedule = updatesSchedule.id;
+      record.updates_first_bill = updatesSchedule.first_bill;
+      record.updates_schedule_cancelled = false;
+      record.updates_schedule_released = false;
+      record.plan = "membership";
+      if (env.LICENSES) {
+        await env.LICENSES.put(licenseStorageKey(key, testMode), JSON.stringify(record));
+        await env.LICENSES.put(prefix + "stripe-schedule:" + updatesSchedule.id,
+          JSON.stringify({ key: key, product: "membership" }));
+        if (customerScheduleKey) {
+          await env.LICENSES.put(customerScheduleKey, updatesSchedule.id);
+        }
+      }
+    } else if (updatesSchedule.error && updatesSchedule.error !== "not_configured") {
+      record.updates_schedule_error = updatesSchedule.error;
+      // Log for ops (Cloudflare Worker logs); the key is never logged
+      // in full, only its last five characters.
+      try {
+        console.warn("fleetly: updates schedule failed", {
+          key: String(key).slice(-5),
+          customer: customerId,
+          error: updatesSchedule.error,
+        });
+      } catch (e) { /* logging must never break the webhook */ }
+      if (env.LICENSES) {
+        await env.LICENSES.put(licenseStorageKey(key, testMode), JSON.stringify(record));
+      }
+    }
+  }
+  // Bug b (Task #215): a repeat $49 checkout must not reset the plan to
+  // "template" while the $8 schedule is live. The schedule-created path
+  // above already sets membership; this covers the already-scheduled case.
+  if (record.plan === "template" && record.stripe_subscription_schedule && !record.updates_schedule_cancelled) {
+    record.plan = "membership";
+    if (env.LICENSES) await env.LICENSES.put(licenseStorageKey(key, testMode), JSON.stringify(record));
+  }
+  return json({ ok: true, issued: true, email_sent: mail.sent, test: !!testMode, updates_schedule: updatesSchedule });
 }
 
 async function resolveRefundTarget(obj, env, testMode) {
@@ -988,8 +1243,18 @@ async function handleChargeRefunded(obj, env, testMode) {
     record.status = "revoked";
     record.revoked_at = new Date().toISOString().split("T")[0];
     record.revoke_reason = "full refund of template purchase";
+    // A full refund also cancels the pending $8/mo schedule, so the
+    // buyer is not charged in 180 days. Best-effort: a cancel failure
+    // never blocks the revoke; it is recorded for ops.
+    let scheduleCancelled = false;
+    if (record.stripe_subscription_schedule) {
+      const cancelled = await cancelUpdatesSchedule(env, testMode, record.stripe_subscription_schedule);
+      scheduleCancelled = !!cancelled.ok;
+      if (!cancelled.ok) record.updates_schedule_cancel_error = cancelled.error;
+      else record.updates_schedule_cancelled = true;
+    }
     await env.LICENSES.put(storageKey, JSON.stringify(record));
-    return json({ ok: true, revoked: true, test: !!testMode });
+    return json({ ok: true, revoked: true, schedule_cancelled: scheduleCancelled, test: !!testMode });
   }
   if (decision.action === "drop_membership") {
     record.plan = "template";
@@ -1020,11 +1285,72 @@ async function handleDisputeCreated(obj, env, testMode) {
     const record = await env.LICENSES.get(storageKey, "json");
     if (record) {
       record.status = "disputed";
+      // A dispute also cancels the pending $8/mo schedule, so the buyer
+      // is not charged in 180 days. Best-effort; a cancel failure is
+      // recorded for ops and never blocks the dispute handling.
+      let scheduleCancelled = false;
+      if (record.stripe_subscription_schedule) {
+        const cancelled = await cancelUpdatesSchedule(env, testMode, record.stripe_subscription_schedule);
+        scheduleCancelled = !!cancelled.ok;
+        if (!cancelled.ok) record.updates_schedule_cancel_error = cancelled.error;
+        else record.updates_schedule_cancelled = true;
+      }
       await env.LICENSES.put(storageKey, JSON.stringify(record));
-      return json({ ok: true, revoked: true, test: !!testMode });
+      return json({ ok: true, revoked: true, schedule_cancelled: scheduleCancelled, test: !!testMode });
     }
   }
-  return json({ ok: true, revoked: false });
+  // Item 3 (Task #217): a dispute that arrives before the checkout
+  // record exists returns non-2xx so Stripe retries it — the checkout
+  // webhook may not have landed yet. Once the record exists, the retry
+  // revokes it. A dispute for a charge that never gets a record is
+  // retried by Stripe for a few days, then dropped; there is nothing
+  // to revoke.
+  return json({ ok: false, error: "dispute_no_license_yet" }, 500);
+}
+
+// Bug c (Task #215): handle customer.subscription.created. The $8
+// subscription is created by the schedule 180 days after checkout.
+// Item 2: release the schedule once the first $8 phase starts, so the
+// subscription is a standalone subscription the buyer can cancel in the
+// Customer Portal from the first $8 month. end_behavior=release only
+// fires when the schedule ends, so the release call does it at start.
+async function handleSubscriptionCreated(obj, env, testMode) {
+  const prefix = nsPrefix(testMode);
+  const scheduleId = stripeId(obj.schedule);
+  const customerId = stripeId(obj.customer);
+  let loaded = null;
+  if (env.LICENSES && scheduleId) {
+    const mapping = parseJson(await env.LICENSES.get(prefix + "stripe-schedule:" + scheduleId), null);
+    if (mapping && mapping.key) {
+      const storageKey = licenseStorageKey(mapping.key, testMode);
+      const record = await env.LICENSES.get(storageKey, "json");
+      if (record) loaded = { key: mapping.key, record: record, storageKey: storageKey, test: !!testMode };
+    }
+  }
+  if (!loaded) loaded = await loadByCustomer(env, customerId, testMode);
+  if (!loaded) return json({ ok: true, ignored: "subscription.created_no_license" });
+  const record = loaded.record;
+  if (obj.id) record.stripe_subscription = stripeId(obj.id);
+  record.plan = "membership";
+  record.status = "active";
+  if (scheduleId && record.stripe_subscription_schedule === scheduleId && !record.updates_schedule_released) {
+    const released = await releaseUpdatesSchedule(env, testMode, scheduleId);
+    if (released.ok) {
+      record.updates_schedule_released = true;
+    } else {
+      // Item 2 (Task #217): a failed release returns non-2xx so Stripe
+      // retries the event — the old code recorded the error and returned
+      // 200, so a release that failed during a test-clock advance was
+      // never retried. The record is saved first so the error is kept
+      // for ops; the webhook releases the event claim on non-2xx, so
+      // the retry is processed instead of being deduped.
+      record.updates_schedule_release_error = released.error;
+      if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+      return json({ ok: false, error: "schedule_release_failed", detail: released.error }, 500);
+    }
+  }
+  if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+  return json({ ok: true, subscription_created: true, schedule_released: !!record.updates_schedule_released });
 }
 
 async function handleSubscriptionUpdated(obj, env, testMode) {
@@ -1034,13 +1360,13 @@ async function handleSubscriptionUpdated(obj, env, testMode) {
       ? new Date(obj.cancel_at * 1000).toISOString().split("T")[0] : "";
     if (loaded && loaded.record.email) {
       const html = cancellationHtml(loaded.key, [
-        "Your Fleetly membership is cancelled — you won't be charged again.",
+        "Your Fleetly Updates & Support is cancelled — you won't be charged again.",
         periodEnd ? "It stays active through <strong>" + periodEnd + "</strong>." : "",
-        "The key keeps working after that: the template and core skills stay, and any refinements to them. Only brand-new skills released after the included period need an active membership.",
+        "The key keeps working after that: the template and core skills stay, and any refinements to them. Only brand-new skills released after the included period need active Updates & Support.",
         "Thanks for trying Fleetly. If you ever want back in, you know where to find us.",
       ].filter(Boolean));
       await sendMembershipEmail(env, loaded.record.email, loaded.key, testMode,
-        "Your Fleetly membership is cancelled", html);
+        "Your Fleetly Updates & Support is cancelled", html);
     }
     return json({ ok: true, cancel_scheduled: true });
   }
@@ -1054,11 +1380,11 @@ async function handleSubscriptionUpdated(obj, env, testMode) {
       await env.LICENSES.put(loaded.storageKey, JSON.stringify(loaded.record));
       if (loaded.record.email) {
         const html = cancellationHtml(loaded.key, [
-          "Your Fleetly membership isn't active while the payment is " + String(obj.status).replace(/_/g, " ") + ".",
-          "The template and the skills from your purchase keep working. A membership is only needed for brand-new skills released after the included period.",
+          "Your Fleetly Updates & Support isn't active while the payment is " + String(obj.status).replace(/_/g, " ") + ".",
+          "The template and the skills from your purchase keep working. Updates & Support is only needed for brand-new skills released after the included period.",
         ]);
         await sendMembershipEmail(env, loaded.record.email, loaded.key, testMode,
-          "Your Fleetly membership payment needs attention", html);
+          "Your Fleetly Updates & Support payment needs attention", html);
       }
     }
     return json({ ok: true, membership_dropped: true, status: obj.status });
@@ -1075,17 +1401,21 @@ async function handleSubscriptionUpdated(obj, env, testMode) {
 async function handleSubscriptionDeleted(obj, env, testMode) {
   const loaded = await loadByCustomer(env, stripeId(obj.customer), testMode);
   if (loaded) {
+    if (obj.id && loaded.record.stripe_subscription === stripeId(obj.id)) {
+      loaded.record.stripe_subscription = "";
+      loaded.record.stripe_subscription_schedule = "";
+    }
     loaded.record.plan = "template";
     loaded.record.status = "active";
     await env.LICENSES.put(loaded.storageKey, JSON.stringify(loaded.record));
     if (loaded.record.email) {
       const html = cancellationHtml(loaded.key, [
-        "Your Fleetly membership is cancelled — you won't be charged again.",
-        "The key still works: the template and core skills keep working, and any refinements to them. Only brand-new skills released after the included period need an active membership.",
+        "Your Fleetly Updates & Support is cancelled — you won't be charged again.",
+        "The key still works: the template and core skills keep working, and any refinements to them. Only brand-new skills released after the included period need active Updates & Support.",
         "Thanks for trying Fleetly. If you ever want back in, you know where to find us.",
       ]);
       await sendMembershipEmail(env, loaded.record.email, loaded.key, testMode,
-        "Your Fleetly membership is cancelled", html);
+        "Your Fleetly Updates & Support is cancelled", html);
     }
   }
   return json({ ok: true });
@@ -1097,6 +1427,7 @@ async function dispatchStripeEvent(event, env, testMode) {
   if (type === "checkout.session.completed") return handleCheckoutCompleted(obj, env, testMode);
   if (type === "charge.refunded") return handleChargeRefunded(obj, env, testMode);
   if (type === "charge.dispute.created") return handleDisputeCreated(obj, env, testMode);
+  if (type === "customer.subscription.created") return handleSubscriptionCreated(obj, env, testMode);
   if (type === "customer.subscription.updated") return handleSubscriptionUpdated(obj, env, testMode);
   if (type === "customer.subscription.deleted") return handleSubscriptionDeleted(obj, env, testMode);
   return json({ ok: true, ignored: type });
@@ -1116,11 +1447,25 @@ async function handleStripeWebhook(request, env) {
   if (!event.id) return json({ ok: false, error: "missing_event_id" }, 400);
   const claim = await claimStripeEvent(env, event.id, testMode);
   if (claim.duplicate) return json({ ok: true, deduped: true });
+  let res;
   try {
-    return await dispatchStripeEvent(event, env, testMode);
-  } finally {
-    await finishStripeEvent(env, event.id, testMode);
+    res = await dispatchStripeEvent(event, env, testMode);
+  } catch (e) {
+    // A handler throw is a retryable failure, not a completed event.
+    await releaseStripeEvent(env, event.id, testMode);
+    return json({ ok: false, error: "handler_error" }, 500);
   }
+  // Only a 2xx outcome marks the event done. A non-2xx outcome (the
+  // retryable failures from Task #217 items 2-3) releases the claim, so
+  // Stripe's retry is processed instead of being deduped. Without this,
+  // the old finally-block marked failed events done and every retry came
+  // back { deduped: true } — the retry never ran.
+  if (res.status >= 200 && res.status < 300) {
+    await finishStripeEvent(env, event.id, testMode);
+  } else {
+    await releaseStripeEvent(env, event.id, testMode);
+  }
+  return res;
 }
 
 async function handleCreateKey(request, env) {
@@ -1427,6 +1772,122 @@ async function handleCoordinator(request, env) {
   return json(resp);
 }
 
+// Item 8 (Task #215): self-serve cancel of the scheduled $8/mo plan
+// before it starts. GET shows a confirm page; POST cancels the schedule.
+// The key keeps working either way — only the schedule is cancelled.
+// After the $8 plan has started, the Customer Portal handles it.
+function cancelUpdatesPage(title, body) {
+  return new Response(
+    "<!doctype html><meta charset=\"utf-8\"><title>" + escapeHtml(title) + "</title>"
+    + "<body style=\"font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;color:#11130f;\">"
+    + "<h1 style=\"font-size:22px;\">" + escapeHtml(title) + "</h1>" + body
+    + "</body>",
+    { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+}
+
+async function loadRecordByKey(env, key, testMode) {
+  if (!env.LICENSES) return null;
+  const order = testMode ? [true, false] : [false, true];
+  for (const mode of order) {
+    const storageKey = licenseStorageKey(key, mode);
+    const record = await env.LICENSES.get(storageKey, "json");
+    if (record) return { key: key, record: record, storageKey: storageKey, test: mode };
+  }
+  return null;
+}
+
+// Item 1 (Task #217): Customer Portal billing link. GET /api/billing?key=...
+// creates a Stripe Billing Portal session for the key's customer and
+// redirects the buyer to billing.stripe.com, where they can update the
+// card, see payment history, or cancel after the $8 plan starts. The
+// portal sends them back to the cancel page for this key.
+async function handleBilling(request, env) {
+  if (request.method !== "GET") return json({ ok: false, error: "method" }, 405);
+  const url = new URL(request.url);
+  const key = (url.searchParams.get("key") || "").trim();
+  const testMode = url.searchParams.get("test") === "1";
+  if (!key || !/^FL-[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$/.test(key)) {
+    return cancelUpdatesPage("Manage billing",
+      "<p>That billing link doesn't look right. Use the link from your Fleetly welcome email.</p>");
+  }
+  if (!env.LICENSES) return json({ ok: false, error: "not_configured" }, 503);
+  const loaded = await loadRecordByKey(env, key, testMode);
+  if (!loaded) {
+    return cancelUpdatesPage("Manage billing",
+      "<p>No Fleetly purchase was found for this key.</p>");
+  }
+  const record = loaded.record;
+  if (!record.stripe_customer) {
+    return cancelUpdatesPage("Manage billing",
+      "<p>There's no billing record on this key yet. Reply to your welcome email and the Fleetly team will help.</p>");
+  }
+  const session = await stripeApi(env, loaded.test, "POST", "/v1/billing_portal/sessions", {
+    customer: record.stripe_customer,
+    return_url: updatesBase(env) + "/api/cancel-updates?key=" + encodeURIComponent(key) + (loaded.test ? "&test=1" : ""),
+  });
+  if (!session.ok || !session.data || !session.data.url) {
+    return cancelUpdatesPage("Manage billing",
+      "<p>The billing portal isn't available right now" + (session.error ? " (" + escapeHtml(session.error) + ")" : "") + ". Reply to your welcome email and the Fleetly team will help.</p>");
+  }
+  return Response.redirect(session.data.url, 302);
+}
+
+async function handleCancelUpdates(request, env) {
+  if (request.method !== "GET" && request.method !== "POST") {
+    return json({ ok: false, error: "method" }, 405);
+  }
+  const url = new URL(request.url);
+  const key = (url.searchParams.get("key") || "").trim();
+  const testMode = url.searchParams.get("test") === "1";
+  if (!key || !/^FL-[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$/.test(key)) {
+    return cancelUpdatesPage("Cancel Updates & Support",
+      "<p>That cancel link doesn't look right. Use the link from your Fleetly welcome email.</p>");
+  }
+  if (!env.LICENSES) return json({ ok: false, error: "not_configured" }, 503);
+  const loaded = await loadRecordByKey(env, key, testMode);
+  if (!loaded) {
+    return cancelUpdatesPage("Cancel Updates & Support",
+      "<p>No Fleetly purchase was found for this key.</p>");
+  }
+  const record = loaded.record;
+  const firstBill = record.updates_first_bill || "";
+  if (!record.stripe_subscription_schedule || record.updates_schedule_cancelled) {
+    return cancelUpdatesPage("Cancel Updates & Support",
+      "<p>There's no scheduled $8/mo plan on this key, so nothing to cancel. The key you received at purchase keeps working.</p>");
+  }
+  if (record.stripe_subscription || record.updates_schedule_released) {
+    const billingUrl = updatesBase(env) + "/api/billing?key=" + encodeURIComponent(key) + (testMode ? "&test=1" : "");
+    return cancelUpdatesPage("Cancel Updates & Support",
+      "<p>Your $8/mo Updates & Support has already started. Manage it in the <a href=\"" + escapeHtml(billingUrl) + "\">Customer Portal</a> — update your card, see payment history, or cancel.</p>");
+  }
+  if (request.method === "GET") {
+    const when = firstBill
+      ? " Your first $8 charge would be on <strong>" + escapeHtml(firstBill) + "</strong>."
+      : "";
+    const billingUrl = updatesBase(env) + "/api/billing?key=" + encodeURIComponent(key) + (testMode ? "&test=1" : "");
+    return cancelUpdatesPage("Cancel Updates & Support",
+      "<p>Cancel your scheduled $8/mo Updates &amp; Support?" + when
+      + " The key you received at purchase keeps working — the template and core skills stay.</p>"
+      + "<form method=\"post\" action=\"" + escapeHtml(url.pathname + url.search) + "\">"
+      + "<button type=\"submit\" style=\"padding:12px 24px;font-size:16px;background:#ef654c;color:#fff;border:0;border-radius:8px;cursor:pointer;\">Cancel the scheduled $8/mo plan</button></form>"
+      + "<p>You can also <a href=\"" + escapeHtml(billingUrl) + "\">manage your billing in the Customer Portal</a> — update the card that will be charged.</p>");
+  }
+  const cancelled = await cancelUpdatesSchedule(env, loaded.test, record.stripe_subscription_schedule);
+  if (!cancelled.ok) {
+    record.updates_schedule_cancel_error = cancelled.error;
+    await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+    return cancelUpdatesPage("Cancel Updates & Support",
+      "<p>That didn't go through (" + escapeHtml(cancelled.error) + "). Reply to your welcome email and the Fleetly team will cancel it for you.</p>");
+  }
+  record.updates_schedule_cancelled = true;
+  // No future Updates & Support: the buyer keeps the template (the
+  // included 6 months still apply through the purchased-date gate).
+  record.plan = "template";
+  await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+  return cancelUpdatesPage("Updates & Support cancelled",
+    "<p>Done — you won't be charged the $8/mo. The key you received at purchase keeps working.</p>");
+}
+
 async function handleUnsubscribe(request, env) {
   if (request.method !== "GET" && request.method !== "POST") {
     return json({ ok: false, error: "method" }, 405);
@@ -1678,6 +2139,14 @@ export default {
       return handleUnsubscribe(request, env);
     }
 
+    if (path === "/api/cancel-updates") {
+      return handleCancelUpdates(request, env);
+    }
+
+    if (path === "/api/billing") {
+      return handleBilling(request, env);
+    }
+
     if (path === "/api/admin/send-updates") {
       return handleSendUpdates(request, env);
     }
@@ -1716,7 +2185,7 @@ export default {
         created: lic.created,
       })) {
         return json({ ok: false, error: "membership_required",
-          message: "This skill was added after your included update period. Add the Fleetly membership at https://fleetlybots.com/#pricing to unlock it." }, 403);
+          message: "This skill was added after your included update period. Add Fleetly Updates & Support at https://fleetlybots.com/#pricing to unlock it." }, 403);
       }
       // KV-synced skills take priority; hardcoded SKILLS is the fallback.
       let skill = null;
@@ -1748,4 +2217,9 @@ export default {
   },
 };
 
-export { REGISTRY_QUERY_DB, REGISTRY_DB_MISMATCH, MEMBERSHIP_REQUIRED_NOTE, UPDATE_BEGIN, newPurchaseLicenseEmail, SETUP_MAP_URL };
+// Only a function may be a named export: workerd (wrangler 4.169) rejects
+// a worker whose entrypoint exports a non-function value at startup
+// ("Incorrect type for map entry ... not of type 'function or
+// ExportedHandler'"). The string constants the tests need live in their
+// source modules (updates.js, setup-map-bytes.js) instead.
+export { newPurchaseLicenseEmail };
