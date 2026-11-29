@@ -781,9 +781,10 @@ function newPurchaseLicenseEmail(key, renewal) {
 <p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Fleetly is a Notion workspace that lets you run a team of AIs — Claude, ChatGPT, Muse, and Grok Bot — from one place, with shared memory and clear handoffs.</p>
 <p style="margin:0 0 24px 0; font-size:16px; line-height:1.6; color:#11130f;">The key you received at purchase is below. Next, open the onboarding form. It includes the Fleetly Notion template and Fleetly bot links, and it will walk you through setup.</p>
 <p style="margin:0 0 8px 0; font-size:12px; letter-spacing:0.12em; text-transform:uppercase; color:#555d54; font-weight:700;">The key you received at purchase</p>
-<p style="margin:0 0 16px 0; font-family:'DM Mono', 'Courier New', Courier, monospace; font-size:22px; line-height:1.4; font-weight:700; letter-spacing:2px; color:#11130f;">{{LICENSE_KEY}}</p>${renewal ? `
+<p style="margin:0 0 16px 0; font-family:'DM Mono', 'Courier New', Courier, monospace; font-size:22px; line-height:1.4; font-weight:700; letter-spacing:2px; color:#11130f;">{{LICENSE_KEY}}</p>${renewal && renewal.firstBill ? `
 <p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">$49 today includes 6 months of Updates &amp; Support. After 6 months, you will be charged $8/month automatically until you cancel. Cancel anytime.</p>
-<p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Your first $8 charge is on <strong>${escapeHtml(renewal.firstBill)}</strong>. To cancel the scheduled plan before then, use this link: <a href="${escapeHtml(renewal.cancelUrl)}" target="_blank" style="color:#3f79dc; text-decoration:underline;">Cancel the scheduled $8/mo plan</a> &mdash; the key you received at purchase keeps working.</p>` : ""}
+<p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Your first $8 charge is on <strong>${escapeHtml(renewal.firstBill)}</strong>. To cancel the scheduled plan before then, use this link: <a href="${escapeHtml(renewal.cancelUrl)}" target="_blank" style="color:#3f79dc; text-decoration:underline;">Cancel the scheduled $8/mo plan</a> &mdash; the key you received at purchase keeps working.</p>` : ""}${renewal && renewal.billingUrl ? `
+<p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Manage your billing in the <a href="${escapeHtml(renewal.billingUrl)}" target="_blank" style="color:#3f79dc; text-decoration:underline;">Customer Portal</a> &mdash; update your card, see payment history, or cancel after the $8 plan starts.</p>` : ""}
 <p style="margin:0 0 14px 0; font-size:16px; line-height:1.6; color:#11130f;">Your Fleetly Notion Template: <a href="{{NOTION_TEMPLATE_URL}}" target="_blank" style="color:#3f79dc; text-decoration:underline;">{{NOTION_TEMPLATE_URL}}</a></p>
 <p style="margin:0 0 28px 0; font-size:16px; line-height:1.6; color:#11130f;">Start with the onboarding form. It tells you when to duplicate the template.</p>
 <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" bgcolor="#ef654c" style="border-radius:8px;"><a href="https://onboarding.fleetlybots.com" target="_blank" style="display:inline-block; padding:14px 28px; font-family:Manrope, Arial, Helvetica, sans-serif; font-size:16px; font-weight:700; color:#ffffff; text-decoration:none;">Start Fleetly</a></td></tr></table>
@@ -803,9 +804,10 @@ The key you received at purchase is below. Next, open the onboarding form. It in
 
 The key you received at purchase:
 {{LICENSE_KEY}}
-${renewal ? `
+${renewal && renewal.firstBill ? `
 $49 today includes 6 months of Updates & Support. After 6 months, you will be charged $8/month automatically until you cancel. Cancel anytime.
 Your first $8 charge is on ${renewal.firstBill}. To cancel the scheduled plan before then, use this link: ${renewal.cancelUrl} — the key you received at purchase keeps working.
+` : ""}${renewal && renewal.billingUrl ? `Manage your billing in the Customer Portal — update your card, see payment history, or cancel after the $8 plan starts: ${renewal.billingUrl}
 ` : ""}
 Your Fleetly Notion Template: {{NOTION_TEMPLATE_URL}}
 Start with the onboarding form. It tells you when to duplicate the template.
@@ -1001,7 +1003,10 @@ async function claimStripeEvent(env, eventId, testMode) {
   if (!env.LICENSES || !eventId) return { duplicate: false };
   const name = nsPrefix(testMode) + "stripe-event:" + eventId;
   const seen = await env.LICENSES.get(name);
-  if (seen) return { duplicate: true };
+  // A "failed" claim means a previous attempt returned non-2xx: Stripe
+  // is retrying, so the event is claimable again (Task #217 items 2-3).
+  // "processing" and "done" still dedupe.
+  if (seen && seen !== "failed") return { duplicate: true };
   // Claim before any license write or email so a fast retry cannot send twice.
   await env.LICENSES.put(name, "processing", { expirationTtl: 86400 * 30 });
   return { duplicate: false };
@@ -1011,6 +1016,15 @@ async function finishStripeEvent(env, eventId, testMode) {
   if (!env.LICENSES || !eventId) return;
   const name = nsPrefix(testMode) + "stripe-event:" + eventId;
   await env.LICENSES.put(name, "done", { expirationTtl: 86400 * 30 });
+}
+
+// Release an event's claim after a non-2xx outcome, so Stripe's retry
+// re-processes it instead of being deduped as already seen. The "failed"
+// marker expires with the same 30-day TTL as the other claim states.
+async function releaseStripeEvent(env, eventId, testMode) {
+  if (!env.LICENSES || !eventId) return;
+  const name = nsPrefix(testMode) + "stripe-event:" + eventId;
+  await env.LICENSES.put(name, "failed", { expirationTtl: 86400 * 30 });
 }
 
 async function loadByCustomer(env, customer, testMode) {
@@ -1119,12 +1133,23 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   // schedule below uses — so the email can go out before the schedule
   // is created. Only for a $49 payment-mode checkout: a subscription-
   // mode checkout already has the $8 subscription live.
-  const renewal = mode === "payment" && Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS && customerId
+  let renewal = mode === "payment" && Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS && customerId
     ? {
         firstBill: new Date(((Number(obj.created) > 0 ? Number(obj.created) : Math.floor(Date.now() / 1000)) + UPDATES_DELAY_SECONDS) * 1000).toISOString().split("T")[0],
         cancelUrl: updatesBase(env) + "/api/cancel-updates?key=" + encodeURIComponent(key) + (testMode ? "&test=1" : ""),
       }
     : null;
+  // Item 1 (Task #217): the key email also links the Customer Portal
+  // billing page for every checkout with a Stripe customer, so the buyer
+  // can update the card, see payment history, or cancel after the $8
+  // plan starts. It rides on the renewal object so the email template
+  // renders it whenever a billing URL exists, with or without the
+  // renewal block (a subscription-mode checkout has no renewal block).
+  if (customerId) {
+    const billingUrl = updatesBase(env) + "/api/billing?key=" + encodeURIComponent(key) + (testMode ? "&test=1" : "");
+    if (renewal) renewal.billingUrl = billingUrl;
+    else renewal = { billingUrl: billingUrl };
+  }
   const mail = await sendKeyEmail(env, email, key, record.plan, isNew, testMode, renewal);
   if (env.LICENSES && !mail.sent) {
     await env.LICENSES.put(prefix + "license-email-pending:" + key,
@@ -1274,7 +1299,13 @@ async function handleDisputeCreated(obj, env, testMode) {
       return json({ ok: true, revoked: true, schedule_cancelled: scheduleCancelled, test: !!testMode });
     }
   }
-  return json({ ok: true, revoked: false });
+  // Item 3 (Task #217): a dispute that arrives before the checkout
+  // record exists returns non-2xx so Stripe retries it — the checkout
+  // webhook may not have landed yet. Once the record exists, the retry
+  // revokes it. A dispute for a charge that never gets a record is
+  // retried by Stripe for a few days, then dropped; there is nothing
+  // to revoke.
+  return json({ ok: false, error: "dispute_no_license_yet" }, 500);
 }
 
 // Bug c (Task #215): handle customer.subscription.created. The $8
@@ -1304,8 +1335,19 @@ async function handleSubscriptionCreated(obj, env, testMode) {
   record.status = "active";
   if (scheduleId && record.stripe_subscription_schedule === scheduleId && !record.updates_schedule_released) {
     const released = await releaseUpdatesSchedule(env, testMode, scheduleId);
-    if (released.ok) record.updates_schedule_released = true;
-    else record.updates_schedule_release_error = released.error;
+    if (released.ok) {
+      record.updates_schedule_released = true;
+    } else {
+      // Item 2 (Task #217): a failed release returns non-2xx so Stripe
+      // retries the event — the old code recorded the error and returned
+      // 200, so a release that failed during a test-clock advance was
+      // never retried. The record is saved first so the error is kept
+      // for ops; the webhook releases the event claim on non-2xx, so
+      // the retry is processed instead of being deduped.
+      record.updates_schedule_release_error = released.error;
+      if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+      return json({ ok: false, error: "schedule_release_failed", detail: released.error }, 500);
+    }
   }
   if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
   return json({ ok: true, subscription_created: true, schedule_released: !!record.updates_schedule_released });
@@ -1405,11 +1447,25 @@ async function handleStripeWebhook(request, env) {
   if (!event.id) return json({ ok: false, error: "missing_event_id" }, 400);
   const claim = await claimStripeEvent(env, event.id, testMode);
   if (claim.duplicate) return json({ ok: true, deduped: true });
+  let res;
   try {
-    return await dispatchStripeEvent(event, env, testMode);
-  } finally {
-    await finishStripeEvent(env, event.id, testMode);
+    res = await dispatchStripeEvent(event, env, testMode);
+  } catch (e) {
+    // A handler throw is a retryable failure, not a completed event.
+    await releaseStripeEvent(env, event.id, testMode);
+    return json({ ok: false, error: "handler_error" }, 500);
   }
+  // Only a 2xx outcome marks the event done. A non-2xx outcome (the
+  // retryable failures from Task #217 items 2-3) releases the claim, so
+  // Stripe's retry is processed instead of being deduped. Without this,
+  // the old finally-block marked failed events done and every retry came
+  // back { deduped: true } — the retry never ran.
+  if (res.status >= 200 && res.status < 300) {
+    await finishStripeEvent(env, event.id, testMode);
+  } else {
+    await releaseStripeEvent(env, event.id, testMode);
+  }
+  return res;
 }
 
 async function handleCreateKey(request, env) {
@@ -1740,6 +1796,42 @@ async function loadRecordByKey(env, key, testMode) {
   return null;
 }
 
+// Item 1 (Task #217): Customer Portal billing link. GET /api/billing?key=...
+// creates a Stripe Billing Portal session for the key's customer and
+// redirects the buyer to billing.stripe.com, where they can update the
+// card, see payment history, or cancel after the $8 plan starts. The
+// portal sends them back to the cancel page for this key.
+async function handleBilling(request, env) {
+  if (request.method !== "GET") return json({ ok: false, error: "method" }, 405);
+  const url = new URL(request.url);
+  const key = (url.searchParams.get("key") || "").trim();
+  const testMode = url.searchParams.get("test") === "1";
+  if (!key || !/^FL-[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$/.test(key)) {
+    return cancelUpdatesPage("Manage billing",
+      "<p>That billing link doesn't look right. Use the link from your Fleetly welcome email.</p>");
+  }
+  if (!env.LICENSES) return json({ ok: false, error: "not_configured" }, 503);
+  const loaded = await loadRecordByKey(env, key, testMode);
+  if (!loaded) {
+    return cancelUpdatesPage("Manage billing",
+      "<p>No Fleetly purchase was found for this key.</p>");
+  }
+  const record = loaded.record;
+  if (!record.stripe_customer) {
+    return cancelUpdatesPage("Manage billing",
+      "<p>There's no billing record on this key yet. Reply to your welcome email and the Fleetly team will help.</p>");
+  }
+  const session = await stripeApi(env, loaded.test, "POST", "/v1/billing_portal/sessions", {
+    customer: record.stripe_customer,
+    return_url: updatesBase(env) + "/api/cancel-updates?key=" + encodeURIComponent(key) + (loaded.test ? "&test=1" : ""),
+  });
+  if (!session.ok || !session.data || !session.data.url) {
+    return cancelUpdatesPage("Manage billing",
+      "<p>The billing portal isn't available right now" + (session.error ? " (" + escapeHtml(session.error) + ")" : "") + ". Reply to your welcome email and the Fleetly team will help.</p>");
+  }
+  return Response.redirect(session.data.url, 302);
+}
+
 async function handleCancelUpdates(request, env) {
   if (request.method !== "GET" && request.method !== "POST") {
     return json({ ok: false, error: "method" }, 405);
@@ -1764,18 +1856,21 @@ async function handleCancelUpdates(request, env) {
       "<p>There's no scheduled $8/mo plan on this key, so nothing to cancel. The key you received at purchase keeps working.</p>");
   }
   if (record.stripe_subscription || record.updates_schedule_released) {
+    const billingUrl = updatesBase(env) + "/api/billing?key=" + encodeURIComponent(key) + (testMode ? "&test=1" : "");
     return cancelUpdatesPage("Cancel Updates & Support",
-      "<p>Your $8/mo Updates & Support has already started. Cancel it in the Customer Portal — the link is on your $8 receipt.</p>");
+      "<p>Your $8/mo Updates & Support has already started. Manage it in the <a href=\"" + escapeHtml(billingUrl) + "\">Customer Portal</a> — update your card, see payment history, or cancel.</p>");
   }
   if (request.method === "GET") {
     const when = firstBill
       ? " Your first $8 charge would be on <strong>" + escapeHtml(firstBill) + "</strong>."
       : "";
+    const billingUrl = updatesBase(env) + "/api/billing?key=" + encodeURIComponent(key) + (testMode ? "&test=1" : "");
     return cancelUpdatesPage("Cancel Updates & Support",
       "<p>Cancel your scheduled $8/mo Updates &amp; Support?" + when
       + " The key you received at purchase keeps working — the template and core skills stay.</p>"
       + "<form method=\"post\" action=\"" + escapeHtml(url.pathname + url.search) + "\">"
-      + "<button type=\"submit\" style=\"padding:12px 24px;font-size:16px;background:#ef654c;color:#fff;border:0;border-radius:8px;cursor:pointer;\">Cancel the scheduled $8/mo plan</button></form>");
+      + "<button type=\"submit\" style=\"padding:12px 24px;font-size:16px;background:#ef654c;color:#fff;border:0;border-radius:8px;cursor:pointer;\">Cancel the scheduled $8/mo plan</button></form>"
+      + "<p>You can also <a href=\"" + escapeHtml(billingUrl) + "\">manage your billing in the Customer Portal</a> — update the card that will be charged.</p>");
   }
   const cancelled = await cancelUpdatesSchedule(env, loaded.test, record.stripe_subscription_schedule);
   if (!cancelled.ok) {
@@ -2046,6 +2141,10 @@ export default {
 
     if (path === "/api/cancel-updates") {
       return handleCancelUpdates(request, env);
+    }
+
+    if (path === "/api/billing") {
+      return handleBilling(request, env);
     }
 
     if (path === "/api/admin/send-updates") {
