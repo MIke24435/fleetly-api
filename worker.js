@@ -283,6 +283,57 @@ async function handleTicketNotify(request, env) {
   return json({ ok: true, notified: buyerEmail, ticket: ticketNo });
 }
 
+// ---- EmailOnly delivery (Task #234, V1.x): assign a task to an AI that
+// can't use Notion by email. The coordinator calls this on assign when
+// the AI's Delivery is EmailOnly. Subject is exactly "Task #N"; the body
+// is the prompt plus a one-line reply instruction. The AI replies with a
+// NEW email to fleetly+done@mail.grokbot.com, subject exactly
+// "Done: Task #N", body = the full result. The dedicated inbox for
+// EmailOnly delivery is fleetlybots@gmail.com (the account the EmailOnly
+// AI reads); a task is open while no "Done: Task #N" exists in that
+// inbox's Sent mail.
+async function handleEmailTask(request, env) {
+  const denied = await requireAdmin(request, env);
+  if (denied) return denied;
+  let body;
+  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "bad_json" }, 400); }
+  const taskNumber = parseInt(body.taskNumber, 10);
+  if (!Number.isInteger(taskNumber) || taskNumber < 1) return json({ ok: false, error: "task_number_required" }, 400);
+  const to = String(body.to || "").trim();
+  if (!/^[^\s()]+@[^\s()]+$/.test(to)) return json({ ok: false, error: "to_required" }, 400);
+  const prompt = String(body.prompt || "").trim();
+  if (!prompt) return json({ ok: false, error: "prompt_required" }, 400);
+  if (prompt.length > 20000) return json({ ok: false, error: "prompt_too_long" }, 400);
+  const title = String(body.title || "").trim().slice(0, 200);
+  if (!env.RESEND_API_KEY) return json({ ok: false, error: "not_configured" }, 503);
+  const subject = "Task #" + taskNumber;
+  const replyLine = "When you are done, reply with a NEW email to fleetly+done@mail.grokbot.com, subject exactly \"Done: Task #" + taskNumber + "\", body = the full result.";
+  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const html = (title ? "<p><strong>" + esc(title) + "</strong></p>" : "")
+    + "<p>" + esc(prompt).replace(/\n/g, "<br>") + "</p>"
+    + "<p>" + esc(replyLine) + "</p>"
+    + "<p>— The Fleetly team</p>";
+  const text = (title ? title + "\n\n" : "") + prompt + "\n\n" + replyLine + "\n\n— The Fleetly team";
+  try {
+    const r = await http(env)("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer " + env.RESEND_API_KEY,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: "Fleetly <hello@fleetlybots.com>",
+        to: [to],
+        subject: subject,
+        html: html,
+        text: text,
+      }),
+    });
+    if (!r.ok) return json({ ok: false, error: "email_failed" }, 502);
+  } catch (e) { return json({ ok: false, error: "email_failed" }, 502); }
+  return json({ ok: true, task: taskNumber, to: to });
+}
+
 // ---- Waitlist: form signup -> Beta Testers database ----
 const BETA_TESTERS_DS = "31671ff6-96d4-4345-bd59-f9478b3d9233";
 const BETA_TESTERS_PAGE = "d0a3c5dba2074278a021f94139b60cc8";
@@ -2154,6 +2205,11 @@ export default {
     if (path === "/api/tickets/notify") {
       if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
       return handleTicketNotify(request, env);
+    }
+
+    if (path === "/api/email-task") {
+      if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
+      return handleEmailTask(request, env);
     }
 
     if (path === "/api/stripe-webhook") {
