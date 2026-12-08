@@ -6,6 +6,7 @@ import { SETUP_MAP_URL } from "../setup-map-bytes.js";
 import {
   cancellationHtml,
   classifyRefund,
+  isTemplateCheckout,
   nextPurchaseDate,
   ownsTemplateAfterCheckout,
   planForSubscriptionStatus,
@@ -186,6 +187,31 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(planForSubscriptionStatus("past_due"), "template");
     assert.equal(planForSubscriptionStatus("unpaid"), "template");
     assert.equal(planForSubscriptionStatus("active"), "membership");
+  });
+
+  it("keys the template check off the pre-tax subtotal, and the refund fallback off a taxed $49 charge", () => {
+    // Untaxed $49 checkout: subtotal and total are both 4900.
+    assert.equal(isTemplateCheckout({ amount_subtotal: 4900, amount_total: 4900 }), true);
+    // Taxed $49 checkout (Maryland sales tax): subtotal stays 4900,
+    // total is 5047. The $8 schedule and the renewal block must fire.
+    assert.equal(isTemplateCheckout({ amount_subtotal: 4900, amount_total: 5047 }), true);
+    // An $8 charge is not the template, taxed or not.
+    assert.equal(isTemplateCheckout({ amount_subtotal: 800, amount_total: 800 }), false);
+    assert.equal(isTemplateCheckout({ amount_subtotal: 800, amount_total: 848 }), false);
+    // Sessions that carry no subtotal fall back to the total: an untaxed
+    // $49 total still matches, a taxed total alone cannot be identified.
+    assert.equal(isTemplateCheckout({ amount_total: 4900 }), true);
+    assert.equal(isTemplateCheckout({ amount_total: 5047 }), false);
+    assert.equal(isTemplateCheckout(null), false);
+    // Refund fallback with no stored mapping: a full refund of a taxed
+    // $49 charge (5047) revokes the key, just like an untaxed 4900 one.
+    assert.deepEqual(classifyRefund(
+      { amount: 5047, amount_refunded: 5047, refunded: true }, null),
+      { action: "revoke", product: "template" });
+    assert.equal(classifyRefund(
+      { amount: 5047, amount_refunded: 500, refunded: false }, null).action, "ignore");
+    assert.equal(classifyRefund(
+      { amount: 5047, amount_refunded: 5047, refunded: true, invoice: "in_1" }, null).action, "revoke");
   });
 
   it("grants the template when a subscription checkout charges $49", () => {
@@ -509,6 +535,63 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal((await kv.get("test:stripe-schedule:sub_sched_test_1", "json")).product, "membership");
   });
 
+  it("schedules the $8/mo plan with automatic tax and the renewal block for a taxed $49 checkout", async () => {
+    // Maryland sales tax: subtotal 4900, total 5047. Before the fix the
+    // total check missed taxed buyers entirely: no schedule, no renewal
+    // block in the key email, and the monthly $8 charges went out untaxed.
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const emailBodies = [];
+    const env = testEnv(kv, {
+      STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+      STRIPE_UPDATES_PRICE_ID_TEST: "price_test_8",
+      fetch: async (url, init) => {
+        const u = String(url);
+        if (u.includes("api.stripe.com")) {
+          stripeCalls.push({ method: (init && init.method) || "GET", url: u, body: init && init.body ? String(init.body) : "" });
+          if (u.includes("/v1/payment_intents/")) {
+            return new Response(JSON.stringify({ id: "pi_test_sched", payment_method: "pm_test_card" }), { status: 200 });
+          }
+          if (u.includes("/attach")) {
+            return new Response(JSON.stringify({ id: "pm_test_card", customer: "cus_test" }), { status: 200 });
+          }
+          if (u.includes("/v1/subscription_schedules")) {
+            return new Response(JSON.stringify({ id: "sub_sched_test_1" }), { status: 200 });
+          }
+          return new Response("{}", { status: 200 });
+        }
+        if (u.includes("api.resend.com")) {
+          emailBodies.push(init && init.body ? String(init.body) : "");
+        }
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const res = await postWebhook(env, testCheckoutEvent({
+      event: { id: "evt_test_taxed", livemode: false },
+      amount_subtotal: 4900,
+      amount_total: 5047,
+    }), TEST_SECRET);
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.issued, true);
+    assert.equal(body.updates_schedule.created, true);
+    assert.equal(body.updates_schedule.id, "sub_sched_test_1");
+    const key = await kv.get("test:license-email:buyer@example.com");
+    const rec = await kv.get("test:license:" + key, "json");
+    assert.equal(rec.plan, "membership");
+    assert.equal(rec.stripe_subscription_schedule, "sub_sched_test_1");
+    // The schedule is created with automatic tax on, so the monthly $8
+    // charges include tax too.
+    const schedCall = stripeCalls.find(c => c.url.includes("/v1/subscription_schedules"));
+    assert.ok(schedCall);
+    assert.ok(schedCall.body.includes("default_settings%5Bautomatic_tax%5D%5Benabled%5D=true"));
+    // The key email carries the renewal block: first $8 charge date and
+    // the cancel link, exactly as for an untaxed $49 checkout.
+    const keyMail = emailBodies.find(b => b.includes("Your first $8 charge is on"));
+    assert.ok(keyMail);
+    assert.ok(keyMail.includes("Cancel the scheduled $8/mo plan"));
+  });
+
   it("still issues the $49 key when the schedule is not configured", async () => {
     const kv = memoryKv();
     const stripeCalls = [];
@@ -668,6 +751,46 @@ describe("licensing hardening", { concurrency: false }, () => {
         customer: "cus_test",
         amount: 4900,
         amount_refunded: 4900,
+        refunded: true,
+      } },
+    }, TEST_SECRET);
+    const body = await refund.json();
+    assert.equal(body.revoked, true);
+    assert.equal(body.schedule_cancelled, true);
+    const rec = await kv.get("test:license:" + key, "json");
+    assert.equal(rec.status, "revoked");
+    assert.equal(rec.updates_schedule_cancelled, true);
+    const cancelCall = stripeCalls.slice(nCalls).find(c => c.url.includes("/v1/subscription_schedules/sub_sched_test_1/cancel"));
+    assert.ok(cancelCall);
+    assert.equal(cancelCall.method, "POST");
+  });
+
+  it("revokes the key and cancels the $8/mo schedule on a full refund of a taxed $49 charge with no stored mapping", async () => {
+    // Taxed $49 checkout (subtotal 4900, total 5047), then the stored
+    // checkout mapping is gone, so the refund must be classified from
+    // the charge alone: a 5047 charge with no invoice is the template.
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const env = stripeTestEnv(kv, stripeCalls);
+    const first = await postWebhook(env, testCheckoutEvent({
+      event: { id: "evt_test_taxed_refund", livemode: false },
+      amount_subtotal: 4900,
+      amount_total: 5047,
+    }), TEST_SECRET);
+    assert.equal((await first.json()).updates_schedule.created, true);
+    const key = await kv.get("test:license-email:buyer@example.com");
+    assert.equal((await kv.get("test:license:" + key, "json")).stripe_subscription_schedule, "sub_sched_test_1");
+    kv.store.delete("test:stripe-payment:pi_test_sched");
+    const nCalls = stripeCalls.length;
+    const refund = await postWebhook(env, {
+      id: "evt_test_taxed_refund_charge",
+      livemode: false,
+      type: "charge.refunded",
+      data: { object: {
+        payment_intent: "pi_test_sched",
+        customer: "cus_test",
+        amount: 5047,
+        amount_refunded: 5047,
         refunded: true,
       } },
     }, TEST_SECRET);

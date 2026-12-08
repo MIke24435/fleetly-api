@@ -8,13 +8,13 @@ import {
   cancellationHtml,
   classifyRefund,
   isActiveLicense,
+  isTemplateCheckout,
   licenseEnding,
   makeLicenseKey,
   nextPurchaseDate,
   ownsTemplateAfterCheckout,
   publicLicenseView,
   stripeId,
-  TEMPLATE_AMOUNT_CENTS,
   timedEqual,
 } from "./licensing.js";
 
@@ -1016,7 +1016,10 @@ async function scheduleUpdatesSubscription(env, testMode, customer, paymentInten
     // field (interval + interval_count) is the account's API version's
     // way to size a phase; a 1-month duration is one billing cycle.
     phases: [{ items: [{ price: priceId, quantity: 1 }], duration: { interval: "month", interval_count: 1 } }],
-    default_settings: { collection_method: "charge_automatically", default_payment_method: pm },
+    // Automatic tax on the $8 schedule: the monthly charges must include
+    // tax just like the $49 checkout does (Stripe Tax on the $49 checkout
+    // is what makes the total $50.47 in Maryland).
+    default_settings: { collection_method: "charge_automatically", default_payment_method: pm, automatic_tax: { enabled: true } },
   });
   if (!sched.ok || !sched.data || !sched.data.id) {
     return { created: false, error: (sched && sched.error) || "schedule_create_failed" };
@@ -1116,8 +1119,10 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   const mode = obj.mode === "subscription" ? "subscription" : "payment";
   // A subscription-mode checkout that charges $49 includes the template:
   // the $49 one-time price plus the $8/mo updates subscription.
-  // amount_total is the only template signal the webhook carries.
-  const includesTemplate = mode === "payment" || Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS;
+  // The $49 pre-tax subtotal is the template signal: Stripe Tax can push
+  // the charged total above $49 (e.g. $50.47 in Maryland) while the
+  // subtotal stays 4900.
+  const includesTemplate = mode === "payment" || isTemplateCheckout(obj);
   const today = new Date().toISOString().split("T")[0];
   const prefix = nsPrefix(testMode);
   let key = "";
@@ -1184,7 +1189,7 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   // schedule below uses — so the email can go out before the schedule
   // is created. Only for a $49 payment-mode checkout: a subscription-
   // mode checkout already has the $8 subscription live.
-  let renewal = mode === "payment" && Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS && customerId
+  let renewal = mode === "payment" && isTemplateCheckout(obj) && customerId
     ? {
         firstBill: new Date(((Number(obj.created) > 0 ? Number(obj.created) : Math.floor(Date.now() / 1000)) + UPDATES_DELAY_SECONDS) * 1000).toISOString().split("T")[0],
         cancelUrl: updatesBase(env) + "/api/cancel-updates?key=" + encodeURIComponent(key) + (testMode ? "&test=1" : ""),
@@ -1226,7 +1231,7 @@ async function handleCheckoutCompleted(obj, env, testMode) {
     record.stripe_subscription_schedule = existingCustomerSchedule;
   }
   const priorScheduleCancelled = !!record.updates_schedule_cancelled;
-  if (mode === "payment" && Number(obj.amount_total) === TEMPLATE_AMOUNT_CENTS
+  if (mode === "payment" && isTemplateCheckout(obj)
     && !record.stripe_subscription_schedule && (!existingCustomerSchedule || priorScheduleCancelled)) {
     updatesSchedule = await scheduleUpdatesSubscription(env, testMode, customerId, paymentIntent, obj.created);
     if (updatesSchedule.created) {
