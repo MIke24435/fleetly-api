@@ -3,6 +3,17 @@
 export const TEMPLATE_AMOUNT_CENTS = 4900;
 export const MEMBERSHIP_AMOUNT_CENTS = 800; // $8/mo Updates & Support (was $6/mo membership). Refund classification keys off this amount.
 
+// A $49 checkout is the template purchase. Stripe Tax can push the
+// charged total above $49 (e.g. $50.47 in Maryland), so the pre-tax
+// subtotal is the stable signal: amount_subtotal stays 4900 with or
+// without tax. Sessions that carry no subtotal fall back to the total.
+export function isTemplateCheckout(session) {
+  if (!session) return false;
+  const subtotal = Number(session.amount_subtotal);
+  const amount = subtotal > 0 ? subtotal : Number(session.amount_total);
+  return amount === TEMPLATE_AMOUNT_CENTS;
+}
+
 const KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 export function licenseEnding(key) {
@@ -72,7 +83,11 @@ function inferRefundProduct(charge) {
   if (!charge) return "";
   // A $49 charge is the template even when it arrives on a subscription
   // invoice (the $49 one-time price plus the $8/mo updates subscription).
-  if (Number(charge.amount) === TEMPLATE_AMOUNT_CENTS) return "template";
+  // With Stripe Tax a $49 purchase totals $50.47 (5047 cents), so the
+  // check is a floor, not an exact amount: the store sells nothing else
+  // at $49 or more without an invoice, and every membership charge
+  // arrives on an invoice.
+  if (Number(charge.amount) >= TEMPLATE_AMOUNT_CENTS) return "template";
   if (charge.invoice) return "membership";
   if (Number(charge.amount) === MEMBERSHIP_AMOUNT_CENTS) return "membership";
   return "";
