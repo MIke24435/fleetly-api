@@ -418,7 +418,7 @@ export function subjectLine(updateId, version) {
 const APPLY_UPDATE_TRIGGER = "apply update";
 
 export function isApplyUpdateItem(item) {
-  const trigger = item && (item.trigger || item.match) || "";
+  const trigger = item && (item.item || item.trigger || item.match) || "";
   const normalized = String(trigger).trim().toLowerCase().replace(/:$/, "").replace(/\s+/g, " ");
   if (normalized === APPLY_UPDATE_TRIGGER) return true;
   const key = String((item && item.storageKey) || "");
@@ -426,8 +426,8 @@ export function isApplyUpdateItem(item) {
 }
 
 function emailAction(action) {
-  if (action === "update") return "replace";
-  if (action === "deprecate") return "retire";
+  if (action === "update" || action === "replace") return "replace";
+  if (action === "deprecate" || action === "retire" || action === "remove") return "remove";
   return action;
 }
 
@@ -439,16 +439,16 @@ export function formatUpdateId(date, seq) {
 function publicChange(item) {
   const gated = !!item.membership_required;
   const action = emailAction(item.action);
-  const retiring = action === "retire";
+  const removing = action === "remove";
   // Gated skills stay in the list so the buyer sees them, but the
-  // instructions that would install the skill are not included.
-  const instructions = gated || retiring
+  // content that would install the skill is not included.
+  const content = gated || removing
     ? ""
-    : (item.text == null ? (item.instructions == null ? "" : item.instructions) : item.text);
+    : (item.text == null ? (item.content == null ? "" : item.content) : item.text);
   const change = {
     action: action,
-    trigger: String(item.trigger || item.match || ""),
-    instructions: instructions,
+    item: String(item.item || item.trigger || item.match || ""),
+    content: content,
     version: String(item.version || item.new_version || item.old_version || ""),
     membership_required: gated,
   };

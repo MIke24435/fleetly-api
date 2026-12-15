@@ -12,5 +12,9 @@ database_name = "fleetly-updates"
 database_id = "cf5b9819-38ea-4e20-bd0b-0de35ead8e08"
 migrations_dir = "migrations"
 
+# MERGE with PR #11: keep this DB binding and the [[ratelimits]] block whose
+# name is RL_ADMIN (limit 10 per 60s). send-updates calls env.RL_ADMIN.limit
+# when that binding is present. Do not drop either side of the merge.
+
 [triggers]
 crons = ["0 */6 * * *"]

@@ -36,6 +36,7 @@ import {
   makeUnsubToken,
   hashUpdateBatch,
   nextFleetlyVersion,
+  sha256Hex,
   nextVersionMap,
   pinnedUpdatesFrom,
   renderUpdateEmail,
@@ -47,13 +48,19 @@ import {
 
 import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
 import {
+  CLAIM_LEASE_MS,
+  claimBatch,
+  claimPart,
   ensureUpdateSendSchema,
   findRecipientBatch,
   insertQueuedPart,
   listIncompleteBatches,
   markPartFailed,
   markPartSent,
+  purgeUpdateSendsForLicense,
+  releaseBatchClaim,
 } from "./update-sends.js";
+import { finishAdmin, requireNamedAdmin } from "./legacy-admin.js";
 
 const SKILLS = {
  "agent": "Dispatch a task. When Mike says 'Agent <name>: <prompt>' (e.g. 'Agent muse: draft the memo', 'Agent Grok Bot: summarize this'): create a row in the AI Task Queue with Task=<about five words from the prompt>, Status=Routed, Assigned AI=<named AI>, Assigned by=<your own name, or Mike if Mike said it>, Priority=Medium (High/Low if he says so), Prompt=<the prompt verbatim>; confirm in one line: 'Sent to <AI>.' Any fleet member can be named, including Grok Bot \u2014 upward delegation works exactly like downward delegation. When he says 'Agent: <prompt>' (no name): recommend the best agent yourself \u2014 strength match from the AI Fleet roster first, then quota headroom vs reset from the Usage Log, then least recently used; never invent quota figures (if stale or missing, decide on strength alone and say so) \u2014 then present your recommendation PLUS the other suitable AIs as tappable choices (only AIs suitable for this task: strength match and quota headroom, no unsuitable options); dispatch to Mike's pick and confirm 'Sent to <AI> \u2014 your pick.' or 'Sent to <AI> \u2014 my recommendation.' Efficiency: prefer free-tier AIs for suitable tasks; reserve Grok for what only it does well (real-time X/news, heavy research, Finance connector). If the request looks wasteful for the remaining quota (oversized job, re-run of settled work), say so briefly and suggest the cheaper path before dispatching.",
@@ -1326,6 +1333,7 @@ async function handleChargeRefunded(obj, env, testMode) {
       else record.updates_schedule_cancelled = true;
     }
     await env.LICENSES.put(storageKey, JSON.stringify(record));
+    await purgeLicenseSends(env, target.key, record);
     return json({ ok: true, revoked: true, schedule_cancelled: scheduleCancelled, test: !!testMode });
   }
   if (decision.action === "drop_membership") {
@@ -1605,6 +1613,7 @@ async function handleRevoke(request, env) {
     found.record.revoked_at = today;
     found.record.revoke_reason = reason;
     await env.LICENSES.put(found.storageKey, JSON.stringify(found.record));
+    await purgeLicenseSends(env, key, found.record);
   }
   const payload = {
     ok: true,
@@ -1805,7 +1814,18 @@ async function ensureUnsubToken(env, key, lic, testMode) {
   return token;
 }
 
-async function sendUpdateEmail(env, to, rendered, unsubscribeUrl) {
+async function purgeLicenseSends(env, licenseKey, record) {
+  if (!env || !env.DB) return;
+  const emails = [];
+  if (record && record.email) emails.push(record.email);
+  if (record && record.coordinator_email) emails.push(record.coordinator_email);
+  await purgeUpdateSendsForLicense(env.DB, {
+    license_key_hash: await sha256Hex(licenseKey),
+    emails: emails,
+  });
+}
+
+async function sendUpdateEmail(env, to, rendered, unsubscribeUrl, idempotencyKey) {
   const doFetch = http(env);
   const payload = {
     from: updatesFrom(env),
@@ -1816,12 +1836,14 @@ async function sendUpdateEmail(env, to, rendered, unsubscribeUrl) {
   if (unsubscribeUrl) {
     payload.headers = { "List-Unsubscribe": "<" + unsubscribeUrl + ">" };
   }
+  const headers = {
+    "Authorization": "Bearer " + env.RESEND_API_KEY,
+    "Content-Type": "application/json",
+  };
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
   const r = await doFetch("https://api.resend.com/emails", {
     method: "POST",
-    headers: {
-      "Authorization": "Bearer " + env.RESEND_API_KEY,
-      "Content-Type": "application/json",
-    },
+    headers: headers,
     body: JSON.stringify(payload),
   });
   let providerMessageId = null;
@@ -2055,10 +2077,20 @@ async function runUpdates(env, options) {
     return { ok: false, error: "not_configured", message: "DB binding is required", dry_run: false, status: 503 };
   }
 
-  const storedVersion = await env.LICENSES.get("updates-release-version") || "";
-  const fleetlyUpdate = nextFleetlyVersion(
-    catalog.map(row => row.version).concat(storedVersion ? [storedVersion] : [])
-  );
+  let fleetlyUpdate = null;
+  if (pending.length) {
+    const storedVersion = await env.LICENSES.get("updates-release-version") || "";
+    if (!storedVersion) {
+      return {
+        ok: false,
+        error: "release_version_missing",
+        message: "updates-release-version is not set. Refusing to guess a Fleetly version.",
+        dry_run: dryRun,
+        status: 409,
+      };
+    }
+    fleetlyUpdate = nextFleetlyVersion(catalog.map(row => row.version).concat([storedVersion]));
+  }
   const receiptsTo = (env && env.UPDATES_RECEIPTS_TO) || UPDATES_RECEIPTS_TO;
 
   const planned = [];
@@ -2129,12 +2161,11 @@ async function runUpdates(env, options) {
       };
     }
 
-    let partIds;
     const reusing = stored.length > 0;
-    if (reusing) {
-      partIds = stored.map(entry => entry.update_id);
-    } else {
-      partIds = await allocateIds(groups.length);
+    let partIds = reusing ? stored.map(entry => entry.update_id) : null;
+    const licenseKeyHash = await sha256Hex(row.key);
+    if (!reusing) {
+      const freshIds = await allocateIds(groups.length);
       if (!dryRun) {
         const now = new Date().toISOString();
         for (let i = 0; i < groups.length; i++) {
@@ -2143,15 +2174,36 @@ async function runUpdates(env, options) {
             batch_hash: batchHash,
             part: i + 1,
             parts_total: groups.length,
-            update_id: partIds[i],
+            update_id: freshIds[i],
             recipient: row.to,
+            license_key_hash: licenseKeyHash,
             now: now,
           });
         }
         stored = await findRecipientBatch(env.DB, row.to, batchHash);
+        partIds = stored.map(entry => entry.update_id);
+      } else {
+        partIds = freshIds;
       }
     }
     for (const id of partIds) updateIds.push(id);
+    const runner = crypto.randomUUID();
+    const stale = new Date(Date.now() - CLAIM_LEASE_MS).toISOString();
+    let held = !!dryRun;
+    if (!dryRun) {
+      const claimed = await claimBatch(env.DB, {
+        runner: runner,
+        now: new Date().toISOString(),
+        stale: stale,
+        batch_id: batchId,
+        recipient: row.to,
+      });
+      held = claimed > 0;
+      if (!held) {
+        skipped.push({ license_ending: ending, reason: "batch_claimed", batch_id: batchId });
+        continue;
+      }
+    }
 
     let token = row.lic.updates_unsub_token || "";
     if (!token && !dryRun) token = await ensureUnsubToken(env, row.key, row.lic, row.test);
@@ -2161,6 +2213,7 @@ async function runUpdates(env, options) {
 
     let renderFailed = false;
     let blocked = false;
+    try {
     for (let i = 0; i < groups.length; i++) {
       const prior = stored[i];
       if (prior && prior.status === "sent") continue;
@@ -2217,9 +2270,18 @@ async function runUpdates(env, options) {
       }
 
       const now = new Date().toISOString();
+      const won = await claimPart(env.DB, {
+        runner: runner,
+        now: now,
+        stale: stale,
+        batch_id: batchId,
+        recipient: row.to,
+        part: i + 1,
+      });
+      if (won !== 1) continue;
       let result;
       try {
-        result = await sendUpdateEmail(env, row.to, rendered, unsubscribeUrl);
+        result = await sendUpdateEmail(env, row.to, rendered, unsubscribeUrl, batchId + ":" + (i + 1));
       } catch (e) {
         result = { sent: false, status: 0, provider_message_id: null };
       }
@@ -2265,6 +2327,16 @@ async function runUpdates(env, options) {
         retry: reusing,
       });
     }
+    } finally {
+      if (!dryRun && held) {
+        await releaseBatchClaim(env.DB, {
+          now: new Date().toISOString(),
+          batch_id: batchId,
+          recipient: row.to,
+          runner: runner,
+        });
+      }
+    }
     if (renderFailed || dryRun) continue;
 
     const after = await findRecipientBatch(env.DB, row.to, batchHash);
@@ -2302,11 +2374,16 @@ async function runUpdates(env, options) {
   };
 }
 
+// MERGE with PR #11: keep this handler. The gate stays requireNamedAdmin
+// (x-admin-key, not x-admin-secret), RL_ADMIN, and finishAdmin writing
+// legacy.send-updates. If worker.js also defines requireNamedAdmin for the
+// v1 server, use that definition and delete the legacy-admin.js import.
 async function handleSendUpdates(request, env) {
   if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  if (!env.LICENSES) return json({ ok: false, error: "not_configured" }, 503);
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.send-updates", response);
+  if (!env.LICENSES) return done(json({ ok: false, error: "not_configured" }, 503));
   let body = {};
   if (request.headers.get("content-length") !== "0") {
     try { body = await request.json(); } catch (e) { body = {}; }
@@ -2321,7 +2398,7 @@ async function handleSendUpdates(request, env) {
   const status = result.status || (result.ok ? 200 : 503);
   const payload = Object.assign({}, result);
   delete payload.status;
-  return json(payload, status);
+  return done(json(payload, status));
 }
 
 function json(data, status) {
