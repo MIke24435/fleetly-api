@@ -756,6 +756,56 @@ describe("v1 security review", { concurrency: false }, () => {
     assert.equal(sql.all("SELECT status, routing_reason FROM tasks WHERE task_no = 1")[0].routing_reason, "stuck");
   });
 
+  it("upgrades the 8e34bd5 audit trigger before backfilling the hash chain", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { sqlFromNodeDatabase, asyncSql } = await import("../v1/sql.js");
+    const { migrateShared, createShared } = await import("../v1/shared.js");
+    const raw = new DatabaseSync(":memory:");
+    const db = asyncSql(sqlFromNodeDatabase(raw));
+    await db.run(`CREATE TABLE admin_audit (
+      id TEXT PRIMARY KEY,
+      operator_name TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target_ref TEXT,
+      result TEXT NOT NULL,
+      ip_hash TEXT,
+      created_at TEXT NOT NULL
+    )`);
+    await db.run(`CREATE TRIGGER admin_audit_no_update
+      BEFORE UPDATE ON admin_audit
+      BEGIN
+        SELECT RAISE(ABORT, 'admin_audit_append_only');
+      END`);
+    await db.run(`CREATE TRIGGER admin_audit_no_delete
+      BEFORE DELETE ON admin_audit
+      BEGIN
+        SELECT RAISE(ABORT, 'admin_audit_append_only');
+      END`);
+    await db.run(
+      `INSERT INTO admin_audit (id, operator_name, action, target_ref, result, ip_hash, created_at)
+       VALUES ('old-1', 'qa', 'register', 'ref', 'ok', 'ip', '2026-12-15T00:00:00.000Z')`,
+    );
+    await assert.rejects(() => db.run(`UPDATE admin_audit SET result = 'x' WHERE id = 'old-1'`));
+    await migrateShared(db);
+    const upgraded = (await db.all(`SELECT seq, prev_hash, row_hash, result FROM admin_audit WHERE id = 'old-1'`))[0];
+    assert.equal(upgraded.result, "ok");
+    assert.equal(upgraded.seq, 1);
+    assert.equal(upgraded.prev_hash, "genesis");
+    assert.equal(typeof upgraded.row_hash, "string");
+    assert.equal(upgraded.row_hash.length, 64);
+    const trigger = (await db.all(`SELECT sql FROM sqlite_master WHERE name = 'admin_audit_no_update'`))[0].sql;
+    assert.match(trigger, /OLD\.row_hash IS NOT NULL/);
+    await assert.rejects(() => db.run(`UPDATE admin_audit SET result = 'tampered' WHERE id = 'old-1'`));
+    await migrateShared(db);
+    const again = (await db.all(`SELECT row_hash, result FROM admin_audit WHERE id = 'old-1'`))[0];
+    assert.equal(again.row_hash, upgraded.row_hash);
+    assert.equal(again.result, "ok");
+    const shared = createShared(db);
+    const report = await shared.verifyAudit();
+    assert.equal(report.ok, true);
+    assert.equal(report.checked, 1);
+  });
+
   it("chains admin audit rows and rejects a replace", async () => {
     const { env, shared } = await makeEnv();
     await register(env);

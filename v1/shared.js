@@ -191,27 +191,31 @@ export async function migrateShared(db) {
       [id, vendor, method, check, wakeable],
     );
   }
-  for (const guard of [
-    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_update
+  // CREATE TRIGGER IF NOT EXISTS keeps the pre-hash-chain trigger, which
+  // rejects every UPDATE. Drop and recreate before the backfill so an
+  // already-migrated database (including staging) gets the same definitions.
+  await db.transaction([
+    `DROP TRIGGER IF EXISTS admin_audit_no_update`,
+    `DROP TRIGGER IF EXISTS admin_audit_no_delete`,
+    `DROP TRIGGER IF EXISTS admin_audit_no_replace`,
+    `CREATE TRIGGER admin_audit_no_update
       BEFORE UPDATE ON admin_audit
       WHEN OLD.row_hash IS NOT NULL
       BEGIN
         SELECT RAISE(ABORT, 'admin_audit_append_only');
       END`,
-    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_delete
+    `CREATE TRIGGER admin_audit_no_delete
       BEFORE DELETE ON admin_audit
       BEGIN
         SELECT RAISE(ABORT, 'admin_audit_append_only');
       END`,
-    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_replace
+    `CREATE TRIGGER admin_audit_no_replace
       BEFORE INSERT ON admin_audit
       WHEN NEW.id IS NULL OR NEW.id = '' OR EXISTS (SELECT 1 FROM admin_audit WHERE id = NEW.id)
       BEGIN
         SELECT RAISE(ABORT, 'admin_audit_append_only');
       END`,
-  ]) {
-    await db.run(guard);
-  }
+  ]);
   await backfillAuditChain(db);
   await db.run(`UPDATE shared_schema SET version = ? WHERE id = 1`, [SHARED_VERSION]);
   return SHARED_VERSION;

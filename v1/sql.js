@@ -75,6 +75,11 @@ export function asyncSql(sync) {
   return {
     async all(query, params) { return sync.all(query, params); },
     async run(query, params) { return sync.run(query, params); },
+    async transaction(statements) {
+      sync.transaction(() => {
+        for (const sql of statements) sync.run(sql);
+      });
+    },
   };
 }
 
@@ -95,6 +100,16 @@ export function sqlFromD1(db) {
       const prepared = await stmt(query, params);
       const res = await prepared.run();
       return { changes: Number(res.meta && res.meta.changes || 0) };
+    },
+    // D1 batch runs as one transaction. Used to replace audit triggers
+    // without leaving the previous definitions in place.
+    async transaction(statements) {
+      const prepared = statements.map(sql => db.prepare(sql));
+      if (typeof db.batch === "function") {
+        await db.batch(prepared);
+        return;
+      }
+      for (const sql of statements) await this.run(sql);
     },
   };
 }
