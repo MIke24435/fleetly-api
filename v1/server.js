@@ -76,9 +76,9 @@ export async function resolveCredential(shared, token, loadLicense, env) {
   } catch (e) {
     throw unavailable("d1_unavailable");
   }
-  // One D1 read. Connection keys and OAuth tokens are granted only from
-  // this row. revoke_epoch is on the same SELECT. A KV allow entry is not
-  // consulted, so a stale cache cannot outlive a revocation.
+  // One D1 read. Connection keys and OAuth tokens are granted only when
+  // this row is active. revoke_epoch is on the same SELECT. Auth does not
+  // read KV allow or deny keys.
   if (!row || row.key_status !== "active" || row.license_status !== "active") return null;
   const nowIso = new Date().toISOString();
   if (row.expires_at && row.expires_at <= nowIso) {
@@ -661,16 +661,20 @@ async function revokeOauth(request, env, execCtx, shared, auth) {
   const d1Started = performance.now();
   const changes = await shared.revokeKey(auth.license_id, hash);
   steps.d1 = Math.round(performance.now() - d1Started);
-  const raced = await raceKeyDeny(env, changes > 0 ? [hash] : []);
-  steps.kv_deny = raced.ms;
   steps.total = Math.round(performance.now() - started);
   logRevokeTiming("oauth", steps, true);
   const timing = await adminTimingHeader(request, shared, steps);
   const pending = scheduleAfter(execCtx, async () => {
-    if (raced.pending) await raced.pending;
     const auditStarted = performance.now();
-    await writeAudit(request, env, shared, { name: "owner" }, "oauth.revoke", auth.license_id, changes > 0 ? "ok" : "miss");
-    console.log(JSON.stringify({ event: "revoke_timing", kind: "oauth", phase: "deferred", steps: { audit: Math.round(performance.now() - auditStarted) } }));
+    await deferredStep("audit", () => writeAudit(
+      request, env, shared, { name: "owner" }, "oauth.revoke", auth.license_id, changes > 0 ? "ok" : "miss",
+    ));
+    console.log(JSON.stringify({
+      event: "revoke_timing",
+      kind: "oauth",
+      phase: "deferred",
+      steps: { audit: Math.round(performance.now() - auditStarted) },
+    }));
   });
   if (pending) await pending;
   return v1Json({ ok: true, revoked: changes > 0 }, 200, { timing });
@@ -991,52 +995,12 @@ function rpc(id, result, error, status, options) {
   return v1Json(body, status || 200, options);
 }
 
-const DENY_PREFIX = "deny:";
-const KV_DENY_BOUND_MS = 150;
-
-// A KV allow record grants a connection or oauth key only together with the
-// D1 row from the same auth read, and only when the epochs match. KV alone
-// never grants. Auth does not call this on the hot path; the D1 row is enough.
-export function kvAllowAgrees(allow, row) {
-  if (!row || row.key_status !== "active" || row.license_status !== "active") return false;
-  if (!allow || allow.status !== "active") return false;
-  return Number(allow.epoch) === Number(row.revoke_epoch || 0);
-}
-
-function writeKeyDeny(env, hashes) {
-  if (!env || !env.LICENSES || typeof env.LICENSES.put !== "function") return Promise.resolve();
-  return Promise.all(hashes.filter(Boolean).map(hash => env.LICENSES.put(DENY_PREFIX + hash, "1")));
-}
-
-async function writeKeyDenyRetry(env, hashes) {
-  let last;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      await writeKeyDeny(env, hashes);
-      return;
-    } catch (err) {
-      last = err;
-      await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
-    }
+async function deferredStep(name, fn) {
+  try {
+    await fn();
+  } catch (err) {
+    console.log(JSON.stringify({ event: "revoke_deferred_failed", step: name }));
   }
-  throw last;
-}
-
-// Wait for the deny write only up to KV_DENY_BOUND_MS. The returned promise
-// finishes the write, including when the bound wins.
-async function raceKeyDeny(env, hashes) {
-  const started = performance.now();
-  if (!hashes || !hashes.length) return { ms: 0, pending: null };
-  let timer;
-  const write = writeKeyDenyRetry(env, hashes);
-  const winner = await Promise.race([
-    write.then(() => "done", () => "failed"),
-    new Promise(resolve => { timer = setTimeout(() => resolve("bound"), KV_DENY_BOUND_MS); }),
-  ]);
-  clearTimeout(timer);
-  const ms = Math.round(performance.now() - started);
-  if (winner === "done") return { ms, pending: null };
-  return { ms, pending: write };
 }
 
 function logRevokeTiming(kind, steps, committed) {
@@ -1050,7 +1014,7 @@ function logRevokeTiming(kind, steps, committed) {
 
 function scheduleAfter(ctx, work) {
   const promise = Promise.resolve().then(work).catch(() => {
-    console.log(JSON.stringify({ event: "revoke_deferred_failed" }));
+    console.log(JSON.stringify({ event: "revoke_deferred_failed", step: "job" }));
   });
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(promise);
@@ -1092,24 +1056,20 @@ async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
       isError: true,
     });
   }
-  const raced = await raceKeyDeny(env, revoked.hashes);
-  steps.kv_deny = raced.ms;
   steps.total = Math.round(performance.now() - started);
   logRevokeTiming("connection", steps, true);
   const timing = await adminTimingHeader(request, shared, steps);
   const link = String((env && env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com").replace(/\/$/, "") + "/app/tasks";
   const pending = scheduleAfter(execCtx, async () => {
     const deferred = {};
-    if (raced.pending) {
-      const kvStarted = performance.now();
-      await raced.pending;
-      deferred.kv_deny = Math.round(performance.now() - kvStarted);
-    }
     const auditStarted = performance.now();
-    await writeAudit(request, env, shared, { name: "owner" }, "fleet.deactivate", auth.license_id, "ok");
+    await deferredStep("audit", () => writeAudit(
+      request, env, shared, { name: "owner" }, "fleet.deactivate", auth.license_id, "ok",
+    ));
     deferred.audit = Math.round(performance.now() - auditStarted);
     const metricStarted = performance.now();
-    if (env && env.METRICS_PEPPER) {
+    await deferredStep("metric", async () => {
+      if (!env || !env.METRICS_PEPPER) return;
       await shared.insertMetric(buildMetric({
         id: ulid(),
         source_id: await hmacHex(env.METRICS_PEPPER, auth.license_id),
@@ -1123,10 +1083,11 @@ async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
         created_at: new Date().toISOString(),
         tool_latency_ms: steps.total,
       }));
-    }
+    });
     deferred.metrics = Math.round(performance.now() - metricStarted);
     const doStarted = performance.now();
-    if (env && env.LICENSE_SILO) {
+    await deferredStep("do", async () => {
+      if (!env || !env.LICENSE_SILO) return;
       const siloId = env.LICENSE_SILO.idFromName(auth.license_id);
       const stub = env.LICENSE_SILO.get(siloId);
       await stub.fetch(new Request("https://silo.internal/connection-status", {
@@ -1144,7 +1105,7 @@ async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
           status: "inactive",
         }),
       }));
-    }
+    });
     deferred.do = Math.round(performance.now() - doStarted);
     logRevokeTiming("connection", deferred, false);
   });

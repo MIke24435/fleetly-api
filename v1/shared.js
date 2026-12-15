@@ -428,6 +428,13 @@ export function createShared(db, options) {
         `UPDATE api_keys SET status = 'retired' WHERE key_hash = ? AND status = 'active'`,
         [keyHash],
       );
+      if (Number(result.changes || 0) > 0) {
+        await db.run(
+          `UPDATE licenses SET revoke_epoch = revoke_epoch + 1
+           WHERE id = (SELECT license_id FROM api_keys WHERE key_hash = ?)`,
+          [keyHash],
+        );
+      }
       return Number(result.changes || 0);
     },
 
@@ -437,6 +444,7 @@ export function createShared(db, options) {
          WHERE license_id = ? AND connection_id = ? AND status = 'active'`,
         [licenseId, connectionId],
       );
+      await db.run(`UPDATE licenses SET revoke_epoch = revoke_epoch + 1 WHERE id = ?`, [licenseId]);
     },
 
     // One batch: entitlement, the connection, every active key and token on
@@ -509,19 +517,24 @@ export function createShared(db, options) {
     },
 
     async setLicenseStatus(licenseId, status) {
-      await db.run(`UPDATE licenses SET status = ? WHERE id = ?`, [status, licenseId]);
       if (status !== "active") {
+        await db.run(
+          `UPDATE licenses SET status = ?, revoke_epoch = revoke_epoch + 1 WHERE id = ?`,
+          [status, licenseId],
+        );
         await db.run(
           `UPDATE api_keys SET status = 'inactive' WHERE license_id = ? AND status = 'active'`,
           [licenseId],
         );
+        return;
       }
+      await db.run(`UPDATE licenses SET status = ? WHERE id = ?`, [status, licenseId]);
     },
 
     async endLicense(licenseId, status, endedAt) {
       const stamp = endedAt || new Date().toISOString();
       await db.run(
-        `UPDATE licenses SET status = ?, ended_at = COALESCE(ended_at, ?) WHERE id = ?`,
+        `UPDATE licenses SET status = ?, ended_at = COALESCE(ended_at, ?), revoke_epoch = revoke_epoch + 1 WHERE id = ?`,
         [status, stamp, licenseId],
       );
       await db.run(
@@ -564,7 +577,7 @@ export function createShared(db, options) {
         [row.newHash, row.licenseId, row.now],
       );
       await db.run(
-        `UPDATE licenses SET current_key_hash = ? WHERE id = ?`,
+        `UPDATE licenses SET current_key_hash = ?, revoke_epoch = revoke_epoch + 1 WHERE id = ?`,
         [row.newHash, row.licenseId],
       );
     },
