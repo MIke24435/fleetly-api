@@ -22,26 +22,38 @@ import {
   REGISTRY_DB_MISMATCH,
   REGISTRY_QUERY_DB,
   UPDATE_EMAIL_MAX_CHARS,
-  UPDATES_FROM,
   UPDATES_RECEIPTS_TO,
   LicenseKeyLeakError,
   UpdateTooLargeError,
+  UpdatesFromError,
+  batchIdFor,
+  changesForItems,
   diffForLicense,
   formatUpdateId,
   isMembershipGated,
   contentVersion,
   kbFromContentPage,
   makeUnsubToken,
+  hashUpdateBatch,
   nextFleetlyVersion,
   nextVersionMap,
+  pinnedUpdatesFrom,
+  renderUpdateEmail,
   splitUpdateItems,
   preservedAddedDate,
-  renderUpdateEmail,
   skillFromRegistryPage,
   validEmail,
 } from "./updates.js";
 
 import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
+import {
+  ensureUpdateSendSchema,
+  findRecipientBatch,
+  insertQueuedPart,
+  listIncompleteBatches,
+  markPartFailed,
+  markPartSent,
+} from "./update-sends.js";
 
 const SKILLS = {
  "agent": "Dispatch a task. When Mike says 'Agent <name>: <prompt>' (e.g. 'Agent muse: draft the memo', 'Agent Grok Bot: summarize this'): create a row in the AI Task Queue with Task=<about five words from the prompt>, Status=Routed, Assigned AI=<named AI>, Assigned by=<your own name, or Mike if Mike said it>, Priority=Medium (High/Low if he says so), Prompt=<the prompt verbatim>; confirm in one line: 'Sent to <AI>.' Any fleet member can be named, including Grok Bot \u2014 upward delegation works exactly like downward delegation. When he says 'Agent: <prompt>' (no name): recommend the best agent yourself \u2014 strength match from the AI Fleet roster first, then quota headroom vs reset from the Usage Log, then least recently used; never invent quota figures (if stale or missing, decide on strength alone and say so) \u2014 then present your recommendation PLUS the other suitable AIs as tappable choices (only AIs suitable for this task: strength match and quota headroom, no unsuitable options); dispatch to Mike's pick and confirm 'Sent to <AI> \u2014 your pick.' or 'Sent to <AI> \u2014 my recommendation.' Efficiency: prefer free-tier AIs for suitable tasks; reserve Grok for what only it does well (real-time X/news, heavy research, Finance connector). If the request looks wasteful for the remaining quota (oversized job, re-run of settled work), say so briefly and suggest the cheaper path before dispatching.",
@@ -1680,7 +1692,7 @@ async function handleRotate(request, env) {
 // The scheduled sync does not send mail.
 
 function updatesFrom(env) {
-  return (env && env.UPDATES_FROM) || UPDATES_FROM;
+  return pinnedUpdatesFrom(env && env.UPDATES_FROM);
 }
 
 function updatesBase(env) {
@@ -1812,7 +1824,12 @@ async function sendUpdateEmail(env, to, rendered, unsubscribeUrl) {
     },
     body: JSON.stringify(payload),
   });
-  return { sent: r.ok, status: r.status };
+  let providerMessageId = null;
+  try {
+    const data = await r.json();
+    if (data && data.id) providerMessageId = String(data.id);
+  } catch (e) { providerMessageId = null; }
+  return { sent: r.ok, status: r.status, provider_message_id: providerMessageId };
 }
 
 async function handleCoordinator(request, env) {
@@ -2021,8 +2038,21 @@ async function runUpdates(env, options) {
     pending.push({ key: key, lic: lic, to: to, sent: sent, items: items, test: found.test, sentKey: sentKey });
   }
 
+  let fromAddress;
+  try {
+    fromAddress = updatesFrom(env);
+  } catch (e) {
+    if (e instanceof UpdatesFromError || (e && e.code === "bad_sender")) {
+      return { ok: false, error: "bad_sender", message: e.message, dry_run: dryRun, status: 400 };
+    }
+    throw e;
+  }
+
   if (!dryRun && pending.length && !env.RESEND_API_KEY) {
     return { ok: false, error: "not_configured", dry_run: false, status: 503 };
+  }
+  if (!dryRun && pending.length && !env.DB) {
+    return { ok: false, error: "not_configured", message: "DB binding is required", dry_run: false, status: 503 };
   }
 
   const storedVersion = await env.LICENSES.get("updates-release-version") || "";
@@ -2036,7 +2066,7 @@ async function runUpdates(env, options) {
     const ending = licenseEnding(row.key);
     let groups;
     try {
-      groups = splitUpdateItems(row.items, {
+      groups = await splitUpdateItems(row.items, {
         licenseKey: row.key,
         fleetlyUpdate: fleetlyUpdate,
         receiptsTo: receiptsTo,
@@ -2062,36 +2092,93 @@ async function runUpdates(env, options) {
     planned.push({ row: row, groups: groups });
   }
 
-  const partCount = planned.reduce((n, plan) => n + plan.groups.length, 0);
-  const updateIds = partCount
-    ? (dryRun ? await peekUpdateIds(env, date, partCount) : await reserveUpdateIds(env, date, partCount))
-    : [];
+  if (env.DB) await ensureUpdateSendSchema(env.DB);
 
   const emails = [];
-  let idCursor = 0;
-  let anySent = false;
+  const updateIds = [];
+  let peeked = 0;
+  let anyComplete = false;
+
+  async function allocateIds(count) {
+    if (!count) return [];
+    if (dryRun) {
+      const ids = await peekUpdateIds(env, date, peeked + count);
+      const slice = ids.slice(peeked);
+      peeked += count;
+      return slice;
+    }
+    return reserveUpdateIds(env, date, count);
+  }
+
   for (const plan of planned) {
     const row = plan.row;
+    const groups = plan.groups;
     const ending = licenseEnding(row.key);
+    const batchChanges = changesForItems(groups.flat());
+    const batchHash = await hashUpdateBatch(batchChanges);
+    const batchId = await batchIdFor(row.to, batchHash);
+    let stored = [];
+    if (env.DB) stored = await findRecipientBatch(env.DB, row.to, batchHash);
+    if (stored.length && stored.length !== groups.length) {
+      return {
+        ok: false,
+        error: "batch_shape_changed",
+        message: "an incomplete batch for this recipient no longer matches the split",
+        dry_run: dryRun,
+        status: 409,
+      };
+    }
+
+    let partIds;
+    const reusing = stored.length > 0;
+    if (reusing) {
+      partIds = stored.map(entry => entry.update_id);
+    } else {
+      partIds = await allocateIds(groups.length);
+      if (!dryRun) {
+        const now = new Date().toISOString();
+        for (let i = 0; i < groups.length; i++) {
+          await insertQueuedPart(env.DB, {
+            batch_id: batchId,
+            batch_hash: batchHash,
+            part: i + 1,
+            parts_total: groups.length,
+            update_id: partIds[i],
+            recipient: row.to,
+            now: now,
+          });
+        }
+        stored = await findRecipientBatch(env.DB, row.to, batchHash);
+      }
+    }
+    for (const id of partIds) updateIds.push(id);
+
     let token = row.lic.updates_unsub_token || "";
     if (!token && !dryRun) token = await ensureUnsubToken(env, row.key, row.lic, row.test);
     const unsubscribeUrl = token
       ? updatesBase(env) + "/api/updates/unsubscribe?token=" + encodeURIComponent(token)
       : "";
-    const partIds = [];
-    const renderedParts = [];
+
     let renderFailed = false;
-    for (const group of plan.groups) {
-      const updateId = updateIds[idCursor++];
-      partIds.push(updateId);
+    let blocked = false;
+    for (let i = 0; i < groups.length; i++) {
+      const prior = stored[i];
+      if (prior && prior.status === "sent") continue;
+      if (blocked) continue;
       let rendered;
       try {
-        rendered = renderUpdateEmail({
-          updateId: updateId,
+        rendered = await renderUpdateEmail({
+          updateId: partIds[i],
           licenseKey: row.key,
           fleetlyUpdate: fleetlyUpdate,
           receiptsTo: receiptsTo,
-          items: group,
+          recipient: row.to,
+          items: groups[i],
+          part: i + 1,
+          partsTotal: groups.length,
+          batchId: batchId,
+          batchHash: batchHash,
+          batchChanges: batchChanges,
         });
       } catch (e) {
         if (e instanceof LicenseKeyLeakError || (e && e.code === "license_key_leak")) {
@@ -2111,83 +2198,106 @@ async function runUpdates(env, options) {
           status: 400,
         };
       }
-      renderedParts.push(rendered);
-    }
-    if (renderFailed) continue;
-
-    if (dryRun) {
-      for (let i = 0; i < renderedParts.length; i++) {
-        const rendered = renderedParts[i];
+      if (dryRun) {
         emails.push({
           to: row.to,
           subject: rendered.subject,
           text: rendered.text,
           license_ending: rendered.license_ending,
           update_id: partIds[i],
-          changes: plan.groups[i].length,
-          membership_required: plan.groups[i].filter(item => item.membership_required).length,
+          batch_id: batchId,
+          part: i + 1,
+          parts_total: groups.length,
+          changes: groups[i].length,
+          membership_required: groups[i].filter(item => item.membership_required).length,
           dry_run: true,
+          retry: reusing,
         });
+        continue;
       }
-      continue;
-    }
 
-    let sendFailed = false;
-    for (let i = 0; i < renderedParts.length; i++) {
-      const rendered = renderedParts[i];
+      const now = new Date().toISOString();
       let result;
       try {
         result = await sendUpdateEmail(env, row.to, rendered, unsubscribeUrl);
       } catch (e) {
-        skipped.push({ license_ending: ending, reason: "send_failed", update_id: partIds[i] });
-        sendFailed = true;
-        break;
+        result = { sent: false, status: 0, provider_message_id: null };
       }
       if (!result.sent) {
+        await markPartFailed(env.DB, {
+          now: now,
+          batch_id: batchId,
+          recipient: row.to,
+          part: i + 1,
+        });
         skipped.push({
           license_ending: ending,
           reason: "send_failed",
           status: result.status,
           update_id: partIds[i],
+          batch_id: batchId,
+          part: i + 1,
         });
-        sendFailed = true;
-        break;
+        blocked = true;
+        continue;
       }
+      await markPartSent(env.DB, {
+        now: now,
+        provider_message_id: result.provider_message_id,
+        batch_id: batchId,
+        recipient: row.to,
+        part: i + 1,
+      });
       emails.push({
         to: row.to,
         subject: rendered.subject,
         text: rendered.text,
         license_ending: rendered.license_ending,
         update_id: partIds[i],
-        changes: plan.groups[i].length,
-        membership_required: plan.groups[i].filter(item => item.membership_required).length,
+        batch_id: batchId,
+        part: i + 1,
+        parts_total: groups.length,
+        changes: groups[i].length,
+        membership_required: groups[i].filter(item => item.membership_required).length,
+        provider_message_id: result.provider_message_id,
         dry_run: false,
         sent: true,
+        retry: reusing,
       });
     }
-    if (sendFailed) continue;
-    anySent = true;
-    await env.LICENSES.put(row.sentKey, JSON.stringify({
-      update_id: partIds[partIds.length - 1],
-      update_ids: partIds,
-      sent_at: new Date().toISOString(),
-      fleetly_update: fleetlyUpdate,
-      versions: nextVersionMap(row.sent.versions || {}, row.items),
-    }));
+    if (renderFailed || dryRun) continue;
+
+    const after = await findRecipientBatch(env.DB, row.to, batchHash);
+    if (after.length && after.every(entry => entry.status === "sent")) {
+      anyComplete = true;
+      await env.LICENSES.put(row.sentKey, JSON.stringify({
+        update_id: partIds[partIds.length - 1],
+        update_ids: partIds,
+        batch_id: batchId,
+        batch_hash: batchHash,
+        sent_at: new Date().toISOString(),
+        fleetly_update: fleetlyUpdate,
+        versions: nextVersionMap(row.sent.versions || {}, row.items),
+      }));
+    }
   }
 
-  if (anySent) await env.LICENSES.put("updates-release-version", fleetlyUpdate);
+  if (anyComplete) await env.LICENSES.put("updates-release-version", fleetlyUpdate);
+
+  const incomplete = env.DB ? await listIncompleteBatches(env.DB) : [];
 
   return {
     ok: true,
     dry_run: dryRun,
     update_id: updateIds[0] || null,
     update_ids: updateIds,
-    fleetly_update: partCount ? fleetlyUpdate : null,
+    fleetly_update: planned.length ? fleetlyUpdate : null,
+    from: fromAddress,
     date: date,
     sent: emails.filter(email => email.sent).length,
     emails: emails,
     skipped: skipped,
+    incomplete: incomplete,
     catalog_empty: catalog.length === 0,
   };
 }

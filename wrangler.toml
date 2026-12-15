@@ -6,5 +6,11 @@ compatibility_date = "2026-10-08"
 binding = "LICENSES"
 id = "1a030ff13c794e6fac854a8cb94cdb55"
 
+[[d1_databases]]
+binding = "DB"
+database_name = "fleetly-updates"
+database_id = "cf5b9819-38ea-4e20-bd0b-0de35ead8e08"
+migrations_dir = "migrations"
+
 [triggers]
 crons = ["0 */6 * * *"]

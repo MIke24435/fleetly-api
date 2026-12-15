@@ -14,6 +14,22 @@ export const MEMBERSHIP_WINDOW_DAYS = 182;
 // Bare address. The apply-update skill rejects a display name.
 export const UPDATES_FROM = "updates@fleetlybots.com";
 
+export class UpdatesFromError extends Error {
+  constructor() {
+    super("UPDATES_FROM must be exactly updates@fleetlybots.com");
+    this.name = "UpdatesFromError";
+    this.code = "bad_sender";
+  }
+}
+
+// Unset uses the pinned address. Any other value, including a display name
+// around that address, is rejected.
+export function pinnedUpdatesFrom(value) {
+  if (value == null || String(value).trim() === "") return UPDATES_FROM;
+  if (String(value).trim() !== UPDATES_FROM) throw new UpdatesFromError();
+  return UPDATES_FROM;
+}
+
 // Receipts the buyer's bot sends after applying. The skill uses only this
 // address and will not guess one.
 export const UPDATES_RECEIPTS_TO = "fleetly+receipts@mail.grokbot.com";
@@ -469,16 +485,55 @@ function fleetlyVersionFor(opts, items) {
   return nextFleetlyVersion(versions);
 }
 
-function noteLine(updateId, count) {
-  return "Fleetly skill update " + updateId + ": " + count + " skills updated.";
+function noteLine(updateId, count, part, partsTotal) {
+  return "Fleetly skill update " + updateId + ": " + count
+    + " skills updated. Part " + part + " of " + partsTotal + ".";
 }
 
-export function renderUpdateEmail(opts) {
+// Sorted keys, no whitespace. The batch hash does not depend on the order
+// a change object happened to be built in.
+export function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map(key => JSON.stringify(key) + ":" + canonicalJson(value[key])).join(",") + "}";
+}
+
+export async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(text)));
+  let out = "";
+  for (const byte of new Uint8Array(digest)) out += byte.toString(16).padStart(2, "0");
+  return out;
+}
+
+export function changesForItems(items) {
+  return (items || []).map(publicChange);
+}
+
+// SHA-256 over the canonical JSON of every change in the batch, in order.
+export async function hashUpdateBatch(changes) {
+  return sha256Hex(canonicalJson(changes || []));
+}
+
+// Stable per recipient and change list, so a retry finds the same batch.
+export async function batchIdFor(recipient, batchHash) {
+  const hex = await sha256Hex(canonicalJson({
+    batch_hash: batchHash,
+    recipient: String(recipient || ""),
+  }));
+  return hex.slice(0, 32);
+}
+
+export async function renderUpdateEmail(opts) {
   const items = opts.items || [];
-  const changes = items.map(publicChange);
+  const changes = changesForItems(items);
   const count = changes.length;
   const version = fleetlyVersionFor(opts, items);
   const last5 = licenseLast5(opts.licenseKey);
+  const part = opts.part || 1;
+  const partsTotal = opts.partsTotal || 1;
+  const batchHash = opts.batchHash || await hashUpdateBatch(opts.batchChanges || changes);
+  const batchId = opts.batchId || await batchIdFor(opts.recipient || last5, batchHash);
   const payload = {
     fleetly_update: version,
     update_id: opts.updateId,
@@ -488,7 +543,11 @@ export function renderUpdateEmail(opts) {
   const receipts = opts.receiptsTo == null ? UPDATES_RECEIPTS_TO : opts.receiptsTo;
   if (receipts) payload.receipts_to = receipts;
   payload.changes = changes;
-  const text = noteLine(opts.updateId, count) + "\n\n" + JSON.stringify(payload);
+  payload.part = part;
+  payload.parts_total = partsTotal;
+  payload.batch_id = batchId;
+  payload.batch_hash = batchHash;
+  const text = noteLine(opts.updateId, count, part, partsTotal) + "\n\n" + JSON.stringify(payload);
   const key = String(opts.licenseKey || "");
   if (key.length > 5 && text.includes(key)) throw new LicenseKeyLeakError();
   return {
@@ -497,6 +556,11 @@ export function renderUpdateEmail(opts) {
     license_ending: licenseEnding(opts.licenseKey),
     license_last5: last5,
     fleetly_update: version,
+    part: part,
+    parts_total: partsTotal,
+    batch_id: batchId,
+    batch_hash: batchHash,
+    changes: changes,
   };
 }
 
@@ -512,22 +576,31 @@ export function parseUpdateBody(text) {
 }
 
 // Same-width stand-in so packing measures the body the real id will produce.
+// Part numbers use two digits, which is at least as wide as Part 1 of 3.
 const PROBE_UPDATE_ID = "FU-00000000-00";
+const PROBE_BATCH_ID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PROBE_BATCH_HASH = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-function renderedLength(group, opts, updateId) {
-  return renderUpdateEmail({
+async function renderedLength(group, opts, updateId) {
+  const mail = await renderUpdateEmail({
     updateId: updateId || PROBE_UPDATE_ID,
     licenseKey: opts.licenseKey,
     fleetlyUpdate: opts.fleetlyUpdate,
     receiptsTo: opts.receiptsTo,
+    recipient: opts.recipient,
     items: group,
-  }).text.length;
+    part: 99,
+    partsTotal: 99,
+    batchId: PROBE_BATCH_ID,
+    batchHash: PROBE_BATCH_HASH,
+  });
+  return mail.text.length;
 }
 
 // Pack changes into bodies of at most UPDATE_EMAIL_MAX_CHARS. The apply
 // update skill is held for the last email so the bot parses every part
 // with the skill it already has.
-export function splitUpdateItems(items, opts) {
+export async function splitUpdateItems(items, opts) {
   const list = items || [];
   const options = opts || {};
   const rest = [];
@@ -543,17 +616,17 @@ export function splitUpdateItems(items, opts) {
     receiptsTo: options.receiptsTo,
   };
 
-  function assertGroupFits(group, label) {
+  async function assertGroupFits(group, label) {
     if (!group.length) return;
-    const length = renderedLength(group, measureOpts);
+    const length = await renderedLength(group, measureOpts);
     if (length > UPDATE_EMAIL_MAX_CHARS) {
       throw new UpdateTooLargeError(label, length);
     }
   }
 
-  for (const item of rest) assertGroupFits([item], String(item.match || item.trigger || ""));
-  for (const item of pinned) assertGroupFits([item], String(item.match || item.trigger || "apply update"));
-  assertGroupFits(pinned, "apply update");
+  for (const item of rest) await assertGroupFits([item], String(item.match || item.trigger || ""));
+  for (const item of pinned) await assertGroupFits([item], String(item.match || item.trigger || "apply update"));
+  await assertGroupFits(pinned, "apply update");
 
   const groups = [];
   let current = [];
@@ -562,7 +635,7 @@ export function splitUpdateItems(items, opts) {
       current = [item];
       continue;
     }
-    const length = renderedLength(current.concat([item]), measureOpts);
+    const length = await renderedLength(current.concat([item]), measureOpts);
     if (length > UPDATE_EMAIL_MAX_CHARS) {
       groups.push(current);
       current = [item];
@@ -573,7 +646,7 @@ export function splitUpdateItems(items, opts) {
 
   if (pinned.length) {
     const trial = current.concat(pinned);
-    const length = current.length ? renderedLength(trial, measureOpts) : 0;
+    const length = current.length ? await renderedLength(trial, measureOpts) : 0;
     if (!current.length || length <= UPDATE_EMAIL_MAX_CHARS) {
       current = trial;
     } else {

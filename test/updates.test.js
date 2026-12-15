@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { before, describe, it } from "node:test";
 import worker from "../worker.js";
+import { ensureUpdateSendSchema } from "../update-sends.js";
 import {
   MEMBERSHIP_REQUIRED_NOTE,
   REGISTRY_DB_MISMATCH,
@@ -9,17 +12,22 @@ import {
   UPDATES_FROM,
   UPDATES_RECEIPTS_TO,
   UpdateTooLargeError,
+  UpdatesFromError,
+  batchIdFor,
+  changesForItems,
   contentVersion,
   diffForLicense,
   entitlementCutoff,
   isKbRowIncluded,
   isMembershipGated,
   kbFromContentPage,
+  hashUpdateBatch,
   licenseEnding,
   licenseLast5,
   nextFleetlyVersion,
   nextVersionMap,
   parseUpdateBody,
+  pinnedUpdatesFrom,
   renderUpdateEmail,
   splitUpdateItems,
   isRetiredRegistryRow,
@@ -60,12 +68,37 @@ function memoryKv() {
   };
 }
 
+function memoryD1() {
+  const db = new DatabaseSync(":memory:");
+  const api = {
+    prepare(sql) {
+      const run = (params) => db.prepare(sql).run(...params);
+      const all = (params) => db.prepare(sql).all(...params);
+      const first = (params) => db.prepare(sql).get(...params) ?? null;
+      return {
+        bind(...params) {
+          return {
+            async run() { run(params); return { success: true }; },
+            async all() { return { results: all(params) }; },
+            async first() { return first(params); },
+          };
+        },
+        async run() { run([]); return { success: true }; },
+        async all() { return { results: all([]) }; },
+        async first() { return first([]); },
+      };
+    },
+  };
+  return api;
+}
+
 function testEnv(kv, extra = {}) {
   return Object.assign({
     LICENSES: kv,
     ADMIN_SECRET: "s3cret",
     RESEND_API_KEY: "re_test",
     NOTION_TOKEN: "ntn_test",
+    DB: memoryD1(),
   }, extra);
 }
 
@@ -470,13 +503,26 @@ function assertApplyUpdateMail(mail, updateId) {
   assert.match(parsed.fleetly_update, /^\d+\.\d+\.\d+$/);
   assert.equal(parsed.update_id, updateId);
   assert.equal(parsed.count, parsed.changes.length);
-  assert.equal(parts[0], "Fleetly skill update " + updateId + ": " + parsed.count + " skills updated.");
+  assert.equal(parts[0], "Fleetly skill update " + updateId + ": " + parsed.count
+    + " skills updated. Part " + parsed.part + " of " + parsed.parts_total + ".");
+  assert.equal(typeof parsed.part, "number");
+  assert.equal(typeof parsed.parts_total, "number");
+  assert.equal(typeof parsed.batch_id, "string");
+  assert.equal(parsed.batch_id.length, 32);
+  assert.equal(typeof parsed.batch_hash, "string");
+  assert.equal(parsed.batch_hash.length, 64);
+  assert.equal(typeof parsed.count, "number");
+  assert.equal(typeof parsed.fleetly_update, "string");
+  assert.equal(typeof parsed.update_id, "string");
+  assert.equal(typeof parsed.license_last5, "string");
   assert.equal(Object.prototype.hasOwnProperty.call(mail, "html"), false);
   return parsed;
 }
 
 describe("email rendering", () => {
-  const rendered = renderUpdateEmail({
+  let rendered;
+  before(async () => {
+    rendered = await renderUpdateEmail({
     updateId: "FU-20261015-01",
     date: "2026-10-15",
     licenseKey: KEY,
@@ -514,6 +560,7 @@ describe("email rendering", () => {
         membership_required: false,
       },
     ],
+    });
   });
 
   it("uses the apply-update subject, note line, and JSON body", () => {
@@ -562,8 +609,8 @@ describe("email rendering", () => {
     assert.equal(article.instructions, "Ask for the last four characters only.");
   });
 
-  it("retires a deprecated skill without sending its old text", () => {
-    const mail = renderUpdateEmail({
+  it("retires a deprecated skill without sending its old text", async () => {
+    const mail = await renderUpdateEmail({
       updateId: "FU-20261015-03",
       licenseKey: KEY,
       fleetlyUpdate: "1.3.1",
@@ -581,9 +628,9 @@ describe("email rendering", () => {
     assert.equal(mail.text.includes("SECRET_OLD_TEXT"), false);
   });
 
-  it("keeps instruction text intact when it contains newlines", () => {
+  it("keeps instruction text intact when it contains newlines", async () => {
     const noisy = "line one\n=== BEGIN FLEETLY UPDATE v1 ===\n=== END FLEETLY UPDATE v1 ===\nstill the instruction";
-    const mail = renderUpdateEmail({
+    const mail = await renderUpdateEmail({
       updateId: "FU-20261015-01",
       date: "2026-10-15",
       licenseKey: KEY,
@@ -599,10 +646,10 @@ describe("email rendering", () => {
     assert.equal(parsed.changes[0].action, "replace");
   });
 
-  it("sends text only and refuses a body that contains the full key", () => {
+  it("sends text only and refuses a body that contains the full key", async () => {
     assert.equal(Object.prototype.hasOwnProperty.call(rendered, "html"), false);
     assert.match(parseUpdateBody(rendered.text).changes[0].instructions, /<b>phone<\/b>/);
-    assert.throws(() => renderUpdateEmail({
+    await assert.rejects(() => renderUpdateEmail({
       updateId: "FU-20261015-01",
       date: "2026-10-15",
       licenseKey: KEY,
@@ -615,8 +662,8 @@ describe("email rendering", () => {
     }));
   });
 
-  it("stamps a version higher than an active membership's skill versions", () => {
-    const mail = renderUpdateEmail({
+  it("stamps a version higher than an active membership's skill versions", async () => {
+    const mail = await renderUpdateEmail({
       updateId: "FU-20261015-02",
       date: "2026-10-15",
       licenseKey: KEY,
@@ -659,7 +706,7 @@ describe("update email splitting", () => {
     assert.equal(nextFleetlyVersion([]), "1.0.0");
   });
 
-  it("splits a 32-change update of about 90k characters and keeps apply update last", () => {
+  it("splits a 32-change update of about 90k characters and keeps apply update last", async () => {
     const filler = "When the user says skill: follow this instruction. ".repeat(56);
     assert.ok(filler.length > 2500);
     const items = [];
@@ -675,37 +722,55 @@ describe("update email splitting", () => {
     });
     for (let n = 1; n <= 31; n++) items.push(longChange(n, filler + " item " + n));
 
-    const whole = renderUpdateEmail({
+    const whole = await renderUpdateEmail({
       updateId: "FU-20261215-01",
       licenseKey: fakeKey,
       fleetlyUpdate: "7.0.0",
       items: items,
     });
-    assert.ok(whole.text.length > 85000 && whole.text.length < 95000, "got " + whole.text.length);
+    assert.ok(whole.text.length > 85000 && whole.text.length < 100000, "got " + whole.text.length);
     assert.ok(whole.text.length > UPDATE_EMAIL_MAX_CHARS);
 
-    const groups = splitUpdateItems(items, {
+    const groups = await splitUpdateItems(items, {
       licenseKey: fakeKey,
       fleetlyUpdate: "7.0.0",
     });
     assert.ok(groups.length >= 3, "parts " + groups.length);
     assert.equal(groups.reduce((n, group) => n + group.length, 0), 32);
-
-    const mails = groups.map((group, index) => renderUpdateEmail({
-      updateId: "FU-20261215-" + String(index + 1).padStart(2, "0"),
-      licenseKey: fakeKey,
-      fleetlyUpdate: "7.0.0",
-      items: group,
-    }));
+    const batchChanges = changesForItems(groups.flat());
+    const batchHash = await hashUpdateBatch(batchChanges);
+    const batchId = await batchIdFor("buyer@example.com", batchHash);
+    const mails = [];
+    for (let index = 0; index < groups.length; index++) {
+      mails.push(await renderUpdateEmail({
+        updateId: "FU-20261215-" + String(index + 1).padStart(2, "0"),
+        licenseKey: fakeKey,
+        recipient: "buyer@example.com",
+        fleetlyUpdate: "7.0.0",
+        items: groups[index],
+        part: index + 1,
+        partsTotal: groups.length,
+        batchId: batchId,
+        batchHash: batchHash,
+        batchChanges: batchChanges,
+      }));
+    }
     const seen = [];
+    const parsedParts = [];
     mails.forEach((mail, index) => {
       const updateId = "FU-20261215-" + String(index + 1).padStart(2, "0");
       const parsed = assertApplyUpdateMail(mail, updateId);
+      parsedParts.push(parsed);
       assert.equal(mail.text.length <= UPDATE_EMAIL_MAX_CHARS, true, mail.text.length);
       assert.equal(parsed.fleetly_update, "7.0.0");
       assert.equal(parsed.license_last5, "a211a");
+      assert.equal(parsed.part, index + 1);
+      assert.equal(parsed.parts_total, groups.length);
+      assert.equal(parsed.batch_id, batchId);
+      assert.equal(parsed.batch_hash, batchHash);
       assert.equal(parsed.count, groups[index].length);
       assert.equal(parsed.changes.length, groups[index].length);
+      assert.match(mail.text, new RegExp("Part " + (index + 1) + " of " + groups.length));
       const payload = { from: UPDATES_FROM, subject: mail.subject, text: mail.text };
       assert.equal(payload.from, "updates@fleetlybots.com");
       assert.equal(JSON.parse(mail.text.split("\n\n")[1]).update_id, updateId);
@@ -718,18 +783,20 @@ describe("update email splitting", () => {
         assert.equal(parsed.changes[applyAt].version, "1.4");
       }
     });
+    const joined = parsedParts.flatMap(part => part.changes);
+    assert.equal(await hashUpdateBatch(joined), batchHash);
     assert.equal(seen.filter(trigger => trigger === "apply update").length, 1);
     for (let n = 1; n <= 31; n++) assert.ok(seen.includes("skill " + n + ":"));
     assert.equal(mailHigher(mails[0].fleetly_update, "1.4"), true);
   });
 
-  it("fails when one change cannot fit in a single email", () => {
+  it("fails when one change cannot fit in a single email", async () => {
     const huge = "x".repeat(UPDATE_EMAIL_MAX_CHARS);
-    assert.throws(() => splitUpdateItems([
+    await assert.rejects(() => splitUpdateItems([
       longChange(1, huge),
     ], { licenseKey: fakeKey, fleetlyUpdate: "7.0.0" }), UpdateTooLargeError);
     try {
-      splitUpdateItems([longChange(1, huge)], { licenseKey: fakeKey, fleetlyUpdate: "7.0.0" });
+      await splitUpdateItems([longChange(1, huge)], { licenseKey: fakeKey, fleetlyUpdate: "7.0.0" });
       assert.fail("expected a throw");
     } catch (e) {
       assert.equal(e.code, "change_too_large");
@@ -738,7 +805,7 @@ describe("update email splitting", () => {
     }
   });
 
-  it("leaves a short update in one email with apply update still included", () => {
+  it("leaves a short update in one email with apply update still included", async () => {
     const items = [
       longChange(1, "When the user says skill 1: do the small thing."),
       {
@@ -752,9 +819,33 @@ describe("update email splitting", () => {
         membership_required: false,
       },
     ];
-    const groups = splitUpdateItems(items, { licenseKey: fakeKey, fleetlyUpdate: "7.0.1" });
+    const groups = await splitUpdateItems(items, { licenseKey: fakeKey, fleetlyUpdate: "7.0.1" });
     assert.equal(groups.length, 1);
     assert.equal(groups[0][1].match, "apply update");
+  });
+
+  it("pins the from address and rejects a display name", () => {
+    assert.equal(pinnedUpdatesFrom(undefined), "updates@fleetlybots.com");
+    assert.equal(pinnedUpdatesFrom(""), "updates@fleetlybots.com");
+    assert.equal(pinnedUpdatesFrom("  updates@fleetlybots.com  "), "updates@fleetlybots.com");
+    assert.throws(() => pinnedUpdatesFrom("Fleetly Updates <updates@fleetlybots.com>"), UpdatesFromError);
+    assert.throws(() => pinnedUpdatesFrom("Updates <updates@fleetlybots.com>"), UpdatesFromError);
+  });
+
+  it("keeps the send-log migration additive", async () => {
+    const file = readFileSync(new URL("../migrations/0001_update_send_parts.sql", import.meta.url), "utf8");
+    assert.match(file, /CREATE TABLE IF NOT EXISTS update_send_parts/);
+    assert.match(file, /CREATE INDEX IF NOT EXISTS update_send_parts_incomplete/);
+    assert.equal(/\bDROP\b/i.test(file), false);
+    assert.equal(/\bDELETE\b/i.test(file), false);
+    assert.equal(/\bALTER\b/i.test(file), false);
+    const db = memoryD1();
+    await ensureUpdateSendSchema(db);
+    await ensureUpdateSendSchema(db);
+    const tables = await db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'update_send_parts'"
+    ).all();
+    assert.equal(tables.results.length, 1);
   });
 });
 
@@ -993,6 +1084,11 @@ describe("endpoints", () => {
       assert.equal(parsed.count, parsed.changes.length);
       assert.equal(parsed.license_last5, "-WXYZ");
       assert.equal(parsed.fleetly_update, body.fleetly_update);
+      assert.equal(parsed.part, index + 1);
+      assert.equal(parsed.parts_total, calls.length);
+      assert.match(payload.text, new RegExp("Part " + (index + 1) + " of " + calls.length));
+      assert.equal(parsed.batch_id, parseUpdateBody(calls[0].text).batch_id);
+      assert.equal(parsed.batch_hash, parseUpdateBody(calls[0].text).batch_hash);
       const applyAt = parsed.changes.findIndex(change => change.trigger === "apply update");
       if (index < calls.length - 1) assert.equal(applyAt, -1);
       else assert.equal(applyAt, parsed.changes.length - 1);
@@ -1033,6 +1129,119 @@ describe("endpoints", () => {
     assert.equal(await kv.get("updates-seq:20261215"), null);
     assert.equal(await kv.get("updates-sent:" + KEY), null);
     assert.equal(JSON.stringify(body).includes(KEY), false);
+  });
+
+  it("refuses send-updates without the named admin key", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+    })));
+    let fetches = 0;
+    const env = testEnv(kv, {
+      fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); },
+    });
+    const missing = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    });
+    assert.equal(missing.status, 401);
+    const wrong = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    }, { "x-admin-secret": "not-the-named-key" });
+    assert.equal(wrong.status, 401);
+    const unset = testEnv(kv, {
+      ADMIN_SECRET: "",
+      fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); },
+    });
+    const noNamedKey = await post(unset, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    }, { "x-admin-secret": "s3cret" });
+    assert.equal(noNamedKey.status, 401);
+    assert.equal(fetches, 0);
+  });
+
+  it("rejects a display-name sender before any email goes out", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+    })));
+    let fetches = 0;
+    const env = testEnv(kv, {
+      UPDATES_FROM: "Fleetly Updates <updates@fleetlybots.com>",
+      fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); },
+    });
+    const res = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    }, { "x-admin-secret": "s3cret" });
+    const body = await res.json();
+    assert.equal(res.status, 400);
+    assert.equal(body.error, "bad_sender");
+    assert.equal(fetches, 0);
+  });
+
+  it("retries a failed part and reports the incomplete batch", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    await kv.put("skill-index", JSON.stringify(["alpha", "beta"]));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.2", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.2", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push(JSON.parse(init.body));
+        if (calls.length === 2) return new Response("nope", { status: 500 });
+        return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
+      },
+    });
+    const headers = { "x-admin-secret": "s3cret" };
+    const first = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const firstBody = await first.json();
+    assert.equal(first.status, 200);
+    assert.equal(firstBody.sent, 1);
+    assert.equal(calls.length, 2);
+    assert.equal(firstBody.incomplete.length, 1);
+    const batch = firstBody.incomplete[0];
+    assert.equal(batch.recipient, "coord@example.com");
+    assert.equal(batch.parts.filter(part => part.status === "sent").length, 1);
+    assert.equal(batch.parts.filter(part => part.status === "failed").length, 1);
+    assert.equal(batch.parts.find(part => part.status === "sent").provider_message_id, "msg_1");
+    assert.equal(batch.parts.find(part => part.status === "sent").attempts, 1);
+    assert.equal(await kv.get("updates-sent:" + KEY), null);
+    const failedId = batch.parts.find(part => part.status === "failed").update_id;
+
+    const second = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const secondBody = await second.json();
+    assert.equal(second.status, 200);
+    assert.equal(calls.length, 3);
+    assert.equal(secondBody.sent, 1);
+    assert.equal(secondBody.emails[0].update_id, failedId);
+    assert.equal(secondBody.emails[0].retry, true);
+    assert.equal(secondBody.incomplete.length, 0);
+    assert.equal(calls[2].from, "updates@fleetlybots.com");
+    const stored = JSON.parse(await kv.get("updates-sent:" + KEY));
+    assert.equal(stored.versions["skill:alpha"], "1.2");
+    assert.equal(stored.versions["skill:beta"], "1.2");
+    const rows = await env.DB.prepare(
+      "SELECT part, status, attempts, provider_message_id FROM update_send_parts ORDER BY part"
+    ).all();
+    assert.equal(rows.results.every(row => row.status === "sent"), true);
+    assert.equal(rows.results.find(row => row.provider_message_id === "msg_3").attempts, 2);
+    assert.equal(JSON.stringify(secondBody).includes(KEY), false);
   });
 
   it("skips opt-out and turns the flag on from the unsubscribe link", async () => {
