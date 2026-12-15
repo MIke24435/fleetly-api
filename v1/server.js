@@ -46,6 +46,7 @@ export async function ensureShared(env) {
   let pending = readySchemas.get(env.FLEETLY_DB);
   if (!pending) {
     const shared = createShared(sqlFromD1(env.FLEETLY_DB), { auditKey: env.AUDIT_CHAIN_KEY || "" });
+    // Memoize per isolate so later requests on this Worker skip even the version read.
     pending = shared.migrate().then(() => shared).catch(err => {
       readySchemas.delete(env.FLEETLY_DB);
       throw err;

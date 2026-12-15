@@ -60,7 +60,8 @@ missing or QA `AUDIT_CHAIN_KEY`.
 secret is not stored in D1. After the hash-chain backfill, a seal row
 closes updates. The hourly cron writes the chain head (seq and hash) to
 KV and includes it in the admin log. When `RESEND_API_KEY` and
-`AUDIT_DIGEST_TO` are set, the same line is emailed. A broken chain is
+`AUDIT_DIGEST_TO` are set, the same line is emailed. `AUDIT_DIGEST_TO`
+stays optional. Production logs a warning when it is unset. A broken chain is
 logged as `audit_chain_broken`.
 
 Sealed free-text metadata, same AES-GCM scheme as task content:

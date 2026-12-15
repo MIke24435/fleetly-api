@@ -4,7 +4,7 @@
 import { METRIC_FIELDS } from "./metrics.js";
 import { sha256Hex, hmacHex } from "./crypto.js";
 
-export const SHARED_VERSION = 1;
+export const SHARED_VERSION = 2;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -53,6 +53,12 @@ function auditPayload(prev, row) {
 }
 
 export async function migrateShared(db, auditKey) {
+  // A cold Worker used to run every statement on its first request. When the
+  // stored version is already current, one read is enough.
+  try {
+    const rows = await db.all(`SELECT version FROM shared_schema WHERE id = 1`);
+    if (rows[0] && Number(rows[0].version) >= SHARED_VERSION) return Number(rows[0].version);
+  } catch (e) { /* table is not there yet */ }
   try { await db.run(`PRAGMA recursive_triggers = ON`); } catch (e) { /* D1 may ignore */ }
   const statements = [
     `CREATE TABLE IF NOT EXISTS shared_schema (
@@ -192,6 +198,15 @@ export async function migrateShared(db, auditKey) {
       [id, vendor, method, check, wakeable],
     );
   }
+  // Licenses ended before ended_at existed never matched the sweeper.
+  // Stamp them once; a later run sees the value and changes nothing.
+  await db.run(
+    `UPDATE licenses SET ended_at = ?
+     WHERE ended_at IS NULL AND status != 'active'`,
+    [new Date().toISOString()],
+  );
+  await db.run(`DROP TRIGGER IF EXISTS audit_seal_no_update`);
+  await db.run(`DROP TRIGGER IF EXISTS audit_seal_no_delete`);
   await db.run(
     `CREATE TABLE IF NOT EXISTS audit_seal (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -238,12 +253,31 @@ export async function migrateShared(db, auditKey) {
   ]);
   await backfillAuditChain(db, auditKey);
   await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_audit_seq ON admin_audit(seq)`);
+  await db.run(
+    `CREATE TRIGGER audit_seal_no_update
+      BEFORE UPDATE ON audit_seal
+      BEGIN
+        SELECT RAISE(ABORT, 'audit_seal_immutable');
+      END`,
+  );
+  await db.run(
+    `CREATE TRIGGER audit_seal_no_delete
+      BEFORE DELETE ON audit_seal
+      BEGIN
+        SELECT RAISE(ABORT, 'audit_seal_immutable');
+      END`,
+  );
   await db.run(`UPDATE shared_schema SET version = ? WHERE id = 1`, [SHARED_VERSION]);
   return SHARED_VERSION;
 }
 
 function isSeqConflict(err) {
-  return /unique constraint failed/i.test(String(err && err.message || err));
+  const message = String(err && (err.message || err.cause || err));
+  return /unique/i.test(message) || /idx_admin_audit_seq/i.test(message);
+}
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 // Rows that already have a seq and a hash keep that seq. Rows with a null
@@ -284,15 +318,30 @@ async function backfillAuditChain(db, auditKey) {
     );
     prev = rowHash;
   }
-  await db.run(
-    `INSERT INTO audit_seal (id, sealed, sealed_at) VALUES (1, 1, ?)
-     ON CONFLICT(id) DO UPDATE SET sealed = 1, sealed_at = COALESCE(audit_seal.sealed_at, excluded.sealed_at)`,
-    [new Date().toISOString()],
-  );
+  const now = new Date().toISOString();
+  if (seal[0]) {
+    await db.run(
+      `UPDATE audit_seal SET sealed = 1, sealed_at = COALESCE(sealed_at, ?) WHERE id = 1 AND sealed != 1`,
+      [now],
+    );
+  } else {
+    await db.run(
+      `INSERT INTO audit_seal (id, sealed, sealed_at) VALUES (1, 1, ?)`,
+      [now],
+    );
+  }
 }
 
 export function createShared(db, options) {
   const auditKey = options && options.auditKey ? String(options.auditKey) : "";
+  // One writer at a time for this database. Parallel admin calls used to
+  // read the same head, collide on seq, and drop the row after 8 tries.
+  let auditTail = Promise.resolve();
+  function enqueueAudit(work) {
+    const run = auditTail.then(work, work);
+    auditTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
   return {
     db,
     migrate() { return migrateShared(db, auditKey); },
@@ -639,33 +688,36 @@ export function createShared(db, options) {
         ip_hash: row.ip_hash || "",
         created_at: row.created_at,
       };
-      let lastErr;
-      for (let attempt = 0; attempt < 8; attempt++) {
-        const prevRows = await db.all(
-          `SELECT seq, row_hash FROM admin_audit
-           WHERE seq IS NOT NULL AND row_hash IS NOT NULL
-           ORDER BY seq DESC LIMIT 1`,
-        );
-        const prev = prevRows[0] && prevRows[0].row_hash ? prevRows[0].row_hash : AUDIT_GENESIS;
-        const seq = Number(prevRows[0] && prevRows[0].seq || 0) + 1;
-        const rowHash = await hmacHex(auditKey, auditPayload(prev, stored));
-        try {
-          await db.run(
-            `INSERT INTO admin_audit (
-              id, operator_name, action, target_ref, result, ip_hash, created_at, seq, prev_hash, row_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              row.id, stored.operator_name, stored.action, stored.target_ref || null, stored.result,
-              stored.ip_hash || null, stored.created_at, seq, prev, rowHash,
-            ],
+      return enqueueAudit(async () => {
+        let lastErr;
+        for (let attempt = 0; attempt < 48; attempt++) {
+          const prevRows = await db.all(
+            `SELECT seq, row_hash FROM admin_audit
+             WHERE seq IS NOT NULL AND row_hash IS NOT NULL
+             ORDER BY seq DESC LIMIT 1`,
           );
-          return;
-        } catch (err) {
-          lastErr = err;
-          if (!isSeqConflict(err) || attempt === 7) throw err;
+          const prev = prevRows[0] && prevRows[0].row_hash ? prevRows[0].row_hash : AUDIT_GENESIS;
+          const seq = Number(prevRows[0] && prevRows[0].seq || 0) + 1;
+          const rowHash = await hmacHex(auditKey, auditPayload(prev, stored));
+          try {
+            await db.run(
+              `INSERT INTO admin_audit (
+                id, operator_name, action, target_ref, result, ip_hash, created_at, seq, prev_hash, row_hash
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                row.id, stored.operator_name, stored.action, stored.target_ref || null, stored.result,
+                stored.ip_hash || null, stored.created_at, seq, prev, rowHash,
+              ],
+            );
+            return;
+          } catch (err) {
+            lastErr = err;
+            if (!isSeqConflict(err)) throw err;
+            await delay(5 + Math.floor(Math.random() * 20));
+          }
         }
-      }
-      throw lastErr;
+        throw lastErr;
+      });
     },
 
     async auditHead() {
@@ -688,6 +740,10 @@ export function createShared(db, options) {
 
     async verifyAudit() {
       if (!auditKey) return { ok: false, checked: 0, broken_at: "audit_chain_key_missing" };
+      const seal = await db.all(`SELECT sealed FROM audit_seal WHERE id = 1`);
+      if (!seal[0] || Number(seal[0].sealed) !== 1) {
+        return { ok: false, checked: 0, broken_at: "audit_seal_missing" };
+      }
       const rows = await db.all(
         `SELECT id, seq, operator_name, action, target_ref, result, ip_hash, created_at, prev_hash, row_hash
          FROM admin_audit ORDER BY seq`,

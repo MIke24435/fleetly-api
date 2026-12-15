@@ -608,6 +608,19 @@ describe("v1 security review", { concurrency: false }, () => {
     });
     const ok = await worker.fetch(new Request("https://staging.mcp.fleetlybots.com/api/v1/health"), fresh);
     assert.equal(ok.status, 200);
+    const logs = [];
+    const origLog = console.log;
+    console.log = (line) => { logs.push(String(line)); return origLog(line); };
+    const withDigest = Object.assign({}, env, {
+      FLEETLY_ENV: "production",
+      DATA_KEY_MASTER: "09".repeat(32),
+      METRICS_PEPPER: "production-pepper-not-the-fixture",
+      AUDIT_CHAIN_KEY: "production-audit-chain-key",
+      AUDIT_DIGEST_TO: "ops@fleetlybots.com",
+    });
+    const quiet = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), withDigest);
+    assert.equal(quiet.status, 200);
+    assert.equal(logs.some(line => line.includes("audit_digest_unset")), false);
     const production = Object.assign({}, env, { FLEETLY_ENV: "production", DATA_KEY_MASTER: MASTER, METRICS_PEPPER: PEPPER });
     const blocked = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), production);
     assert.equal(blocked.status, 503);
@@ -640,6 +653,8 @@ describe("v1 security review", { concurrency: false }, () => {
     });
     const closed = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), garbage);
     assert.equal(closed.status, 503);
+    console.log = origLog;
+    assert.equal(logs.filter(line => line.includes("audit_digest_unset")).length, 1);
     const toml = (await import("node:fs")).readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
     assert.equal(toml.includes(MASTER), false);
     assert.match(toml, /wrangler secret put DATA_KEY_MASTER --env staging/);
@@ -1121,5 +1136,112 @@ describe("v1 security review", { concurrency: false }, () => {
     const toml = (await import("node:fs")).readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
     assert.match(toml, /0 \* \* \* \*/);
     assert.match(toml, /AUDIT_CHAIN_KEY/);
+  });
+
+  it("skips a current shared migration and backfills a missing ended_at", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { sqlFromNodeDatabase, asyncSql } = await import("../v1/sql.js");
+    const { migrateShared, SHARED_VERSION } = await import("../v1/shared.js");
+    const { QA_AUDIT_CHAIN_KEY } = await import("../v1/crypto.js");
+    const db = asyncSql(sqlFromNodeDatabase(new DatabaseSync(":memory:")));
+    await migrateShared(db, QA_AUDIT_CHAIN_KEY);
+    let runs = 0;
+    const orig = db.run.bind(db);
+    db.run = async (sql, params) => {
+      runs += 1;
+      return orig(sql, params);
+    };
+    assert.equal(await migrateShared(db, QA_AUDIT_CHAIN_KEY), SHARED_VERSION);
+    assert.equal(runs, 0);
+    db.run = orig;
+    await db.run(`UPDATE shared_schema SET version = 1`);
+    await db.run(
+      `INSERT INTO licenses (
+        id, plan_tier, channel, addons_json, notify_prefs_json, status, internal, created_at, ended_at
+      ) VALUES ('old-revoked', 'template', 'stable', '{}', '{}', 'revoked', 0, '2026-01-01T00:00:00.000Z', NULL)`,
+    );
+    await migrateShared(db, QA_AUDIT_CHAIN_KEY);
+    const stamped = (await db.all(`SELECT ended_at, status FROM licenses WHERE id = 'old-revoked'`))[0];
+    assert.equal(stamped.status, "revoked");
+    assert.equal(typeof stamped.ended_at, "string");
+    assert.ok(stamped.ended_at.length > 0);
+    await migrateShared(db, QA_AUDIT_CHAIN_KEY);
+    const again = (await db.all(`SELECT ended_at FROM licenses WHERE id = 'old-revoked'`))[0];
+    assert.equal(again.ended_at, stamped.ended_at);
+  });
+
+  it("returns 503 when revoke, rotate, or lookup cannot read KV", async () => {
+    const { env, shared } = await makeEnv();
+    const created = await register(env);
+    env.LICENSES.get = async () => { throw new Error("kv down"); };
+    for (const path of ["lookup", "revoke", "rotate-key"]) {
+      const res = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/" + path, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+        body: JSON.stringify({ key: KEY, reason: "kv" }),
+      }), env);
+      const body = await res.json();
+      assert.equal(res.status, 503, path);
+      assert.equal(body.error, "unavailable");
+      assert.equal(body.retry, true);
+    }
+    const keys = await shared.db.all(
+      `SELECT status FROM api_keys WHERE license_id = ? AND kind = 'license_key'`,
+      [created.license_id],
+    );
+    assert.equal(keys.length, 1);
+    assert.equal(keys[0].status, "active");
+    const license = (await shared.db.all(`SELECT status FROM licenses WHERE id = ?`, [created.license_id]))[0];
+    assert.equal(license.status, "active");
+  });
+
+  it("does not requeue on a past absolute next_check_at", async () => {
+    const { env, silos } = await makeEnv();
+    const { sqlOf } = await import("../v1/harness.js");
+    const created = await register(env);
+    const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    await mcp(env, KEY, "tasks", { action: "queue", request: "stale clock", assigned_ai: "Claude" });
+    await mcp(env, connectionKey, "tasks", { action: "claim", task_no: 1 });
+    const sql = sqlOf(silos, created.license_id);
+    const past = new Date(Date.now() - 16 * 60 * 1000).toISOString();
+    sql.run(`UPDATE tasks SET started_at = ? WHERE task_no = 1`, [new Date().toISOString()]);
+    sql.run(
+      `UPDATE connections SET schedule_json = ?`,
+      [JSON.stringify({ next_check_at: past })],
+    );
+    await runSweeps(env, { stuck: true, retention: false });
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "working");
+    sql.run(
+      `UPDATE connections SET schedule_json = ?`,
+      [JSON.stringify({ next_check_at: past, every_minutes: 60 })],
+    );
+    await runSweeps(env, { stuck: true, retention: false });
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "working");
+  });
+
+  it("keeps every parallel audit row and rejects a seal change", async () => {
+    const { env, shared } = await makeEnv();
+    await register(env);
+    const before = Number((await shared.db.all(`SELECT COUNT(*) AS n FROM admin_audit`))[0].n);
+    const results = await Promise.all(Array.from({ length: 12 }, () =>
+      worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/audit/verify", {
+        method: "POST",
+        headers: { "x-admin-key": ADMIN_KEY },
+      }), env),
+    ));
+    for (const res of results) assert.equal(res.status, 200);
+    const after = Number((await shared.db.all(`SELECT COUNT(*) AS n FROM admin_audit`))[0].n);
+    assert.equal(after - before, 12);
+    const chain = await shared.verifyAudit();
+    assert.equal(chain.ok, true);
+    assert.equal(chain.checked, after);
+    await assert.rejects(() => shared.db.run(`UPDATE audit_seal SET sealed = 0 WHERE id = 1`));
+    await assert.rejects(() => shared.db.run(`DELETE FROM audit_seal`));
+    await shared.db.run(`DROP TRIGGER audit_seal_no_delete`);
+    await shared.db.run(`DELETE FROM audit_seal`);
+    const missing = await shared.verifyAudit();
+    assert.equal(missing.ok, false);
+    assert.equal(missing.broken_at, "audit_seal_missing");
   });
 });

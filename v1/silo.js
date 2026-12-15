@@ -1130,10 +1130,20 @@ async function stuckDeadline(ctx, task) {
   const raw = await openMaybe(ctx, "connections:" + conn.id + ":schedule_json", conn.schedule_json);
   let schedule = null;
   try { schedule = raw ? JSON.parse(raw) : null; } catch (e) { schedule = null; }
+  const nowMs = Date.parse(ctx.now());
   let nextMs = null;
-  if (schedule && schedule.next_check_at) nextMs = Date.parse(schedule.next_check_at);
   const minutes = schedule && Number(schedule.every_minutes || schedule.interval_minutes);
-  if ((nextMs == null || !Number.isFinite(nextMs)) && minutes > 0 && conn.last_check_at) {
+  if (schedule && schedule.next_check_at) {
+    const parsed = Date.parse(schedule.next_check_at);
+    if (Number.isFinite(parsed) && parsed > nowMs) nextMs = parsed;
+    else if (Number.isFinite(parsed)) {
+      // A past absolute time would become due within the 15-minute grace.
+      // The next expected check is one interval from now, or the 30-minute fallback.
+      if (minutes > 0) nextMs = nowMs + minutes * 60 * 1000;
+      else return fallback;
+    }
+  }
+  if (nextMs == null && minutes > 0 && conn.last_check_at) {
     nextMs = Date.parse(conn.last_check_at) + minutes * 60 * 1000;
   }
   if (nextMs == null || !Number.isFinite(nextMs)) return fallback;

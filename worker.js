@@ -1648,7 +1648,8 @@ async function handleLookup(request, env) {
   const key = String(body.key || "").trim();
   if (!key) return done(json({ ok: false, error: "key_required" }, 400));
   const found = await loadLicense(env, key);
-  if (!found) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404));
+  if (found && found.unknown) return done(json({ ok: false, error: "unavailable", retry: true }, 503));
+  if (!found || !found.record) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404));
   try {
     return done(json(publicLicenseView(found.record, key, found.test)));
   } catch (e) {
@@ -1666,7 +1667,8 @@ async function handleRevoke(request, env) {
   const reason = String(body.reason || "").trim().slice(0, 500);
   if (!key) return done(json({ ok: false, error: "key_required" }, 400));
   const found = await loadLicense(env, key);
-  if (!found) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404));
+  if (found && found.unknown) return done(json({ ok: false, error: "unavailable", retry: true }, 503));
+  if (!found || !found.record) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404));
   if (!reason && found.record.status !== "revoked") {
     return done(json({ ok: false, error: "reason_required" }, 400));
   }
@@ -1702,7 +1704,8 @@ async function handleRotate(request, env) {
   const oldKey = String(body.key || "").trim();
   if (!oldKey) return done(json({ ok: false, error: "key_required" }, 400));
   const found = await loadLicense(env, oldKey);
-  if (!found) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(oldKey) }, 404));
+  if (found && found.unknown) return done(json({ ok: false, error: "unavailable", retry: true }, 503));
+  if (!found || !found.record) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(oldKey) }, 404));
   if (found.record.status === "revoked") {
     return done(json({ ok: false, error: "revoked", license_ending: licenseEnding(oldKey) }, 409));
   }
@@ -2236,9 +2239,24 @@ function withLicenseSilo(env, ctx) {
   return Object.assign({}, env, { LICENSE_SILO: exported });
 }
 
+let digestWarned = false;
+
+function warnIfAuditDigestUnset(env) {
+  if (digestWarned) return;
+  if (!env || String(env.FLEETLY_ENV || "") !== "production") return;
+  if (env.AUDIT_DIGEST_TO) return;
+  digestWarned = true;
+  console.log(JSON.stringify({
+    event: "audit_digest_unset",
+    level: "warn",
+    message: "AUDIT_DIGEST_TO is unset",
+  }));
+}
+
 export default {
   async fetch(request, env, ctx) {
     env = withLicenseSilo(env, ctx);
+    warnIfAuditDigestUnset(env);
     if (stagingSecretRejected(env)) {
       return json({ ok: false, error: "qa_secret_rejected" }, 503);
     }
@@ -2392,6 +2410,7 @@ export default {
 
   async scheduled(event, env, ctx) {
     env = withLicenseSilo(env, ctx);
+    warnIfAuditDigestUnset(env);
     if (stagingSecretRejected(env)) {
       console.log(JSON.stringify({ event: "qa_secret_rejected" }));
       return;
