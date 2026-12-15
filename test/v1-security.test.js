@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import worker from "../worker.js";
 import { decodeMasterKey, sha256Hex } from "../v1/crypto.js";
-import { ADMIN, ADMIN_KEY, BOOTSTRAP, PEPPER, makeEnv } from "../v1/harness.js";
+import { ADMIN_KEY, BOOTSTRAP, MASTER, PEPPER, makeEnv } from "../v1/harness.js";
 import { runSweeps } from "../v1/server.js";
 
 const KEY = "FL-SEC01-AAAA";
@@ -100,19 +100,39 @@ describe("v1 security review", { concurrency: false }, () => {
     assert.equal(JSON.stringify(audit).includes("203.0.113.8"), false);
   });
 
-  it("does not clear the wrapped key when blob deletion fails", async () => {
-    const { env, shared } = await makeEnv();
+  it("clears the wrapped key before blob deletion and a retry finishes", async () => {
+    const { env, shared, blobs } = await makeEnv();
     const created = await register(env);
-    env.__testBlobs.deletePrefix = async () => { throw new Error("s3_list_failed"); };
+    await blobs.put(created.license_id + "/results/keep", new Uint8Array([1, 2, 3]));
+    const original = env.__testBlobs.deletePrefix.bind(env.__testBlobs);
+    let fail = true;
+    env.__testBlobs.deletePrefix = async (prefix) => {
+      if (fail) {
+        fail = false;
+        throw new Error("s3_list_failed");
+      }
+      return original(prefix);
+    };
     const shred = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/shred", {
       method: "POST",
       headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
       body: JSON.stringify({ license_id: created.license_id }),
     }), env);
     assert.equal(shred.status, 500);
-    const row = await shared.db.all("SELECT status, wrapped_data_key FROM licenses WHERE id = ?", [created.license_id]);
+    const row = await shared.db.all("SELECT status, wrapped_data_key, shred_state FROM licenses WHERE id = ?", [created.license_id]);
     assert.equal(row[0].status, "inactive");
-    assert.ok(row[0].wrapped_data_key);
+    assert.equal(row[0].wrapped_data_key, null);
+    assert.equal(row[0].shred_state, "key_cleared");
+    const retry = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/shred", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ license_id: created.license_id }),
+    }), env);
+    assert.equal((await retry.json()).shredded, true);
+    const after = await shared.db.all("SELECT wrapped_data_key, shred_state FROM licenses WHERE id = ?", [created.license_id]);
+    assert.equal(after[0].wrapped_data_key, null);
+    assert.equal(after[0].shred_state, "done");
+    assert.equal(blobs.objects.has(created.license_id + "/results/keep"), false);
   });
 
   it("lists and deletes an S3 prefix", async () => {
@@ -175,7 +195,7 @@ describe("v1 security review", { concurrency: false }, () => {
     }), env)).json();
     const revoke = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/revoke", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-admin-secret": ADMIN },
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
       body: JSON.stringify({ key: KEY, reason: "lost" }),
     }), env);
     assert.equal(revoke.status, 200);
@@ -300,5 +320,254 @@ describe("v1 security review", { concurrency: false }, () => {
       method: "POST", headers: { "x-admin-key": second.admin_key },
     }), env)).status, 401);
     assert.equal(PEPPER.length > 0, true);
+  });
+
+  it("sweeps every license status, paginates past 50, and deletes R2 objects", async () => {
+    const { env, shared, silos, blobs } = await makeEnv();
+    const { sqlOf } = await import("../v1/harness.js");
+    const created = await register(env);
+    await mcp(env, KEY, "help", {});
+    const sql = sqlOf(silos, created.license_id);
+    const resultKey = created.license_id + "/results/bulk";
+    const attachKey = created.license_id + "/attachments/note";
+    await blobs.put(resultKey, new Uint8Array([1, 2, 3]));
+    await blobs.put(attachKey, new Uint8Array([4]));
+    for (let i = 1; i <= 55; i++) {
+      sql.run(
+        `INSERT INTO tasks (id, task_no, status, retain_until, result_r2_key, request)
+         VALUES (?, ?, 'done', '2000-01-01T00:00:00.000Z', ?, NULL)`,
+        ["t" + i, i, i === 1 ? resultKey : created.license_id + "/results/" + i],
+      );
+    }
+    sql.run(
+      `INSERT INTO attachments (id, task_id, filename, bytes, r2_key, created_at)
+       VALUES ('a1', 't1', 'enc:skip', 1, ?, '2000-01-01T00:00:00.000Z')`,
+      [attachKey],
+    );
+    await shared.db.run(`UPDATE licenses SET status = 'ended' WHERE id = ?`, [created.license_id]);
+    for (let i = 0; i < 55; i++) {
+      const status = i % 3 === 0 ? "ended" : (i % 3 === 1 ? "archived" : "shredded-pending");
+      await shared.insertLicense({
+        id: "page-" + String(i).padStart(3, "0"),
+        plan_tier: "template",
+        channel: "stable",
+        addons_json: "{}",
+        notify_prefs_json: "{}",
+        status,
+        internal: 0,
+        created_at: "2026-12-15T00:00:00.000Z",
+      });
+    }
+    const logs = [];
+    const orig = console.log;
+    console.log = (...args) => { logs.push(args.map(String).join(" ")); };
+    let result;
+    try {
+      result = await runSweeps(env, { stuck: false, retention: true });
+    } finally {
+      console.log = orig;
+    }
+    assert.ok(result.licenses >= 56);
+    assert.ok(result.pages >= 2);
+    assert.ok(result.expired >= 55);
+    assert.ok(result.blobs >= 2);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE status != 'expired'").length, 0);
+    assert.equal(blobs.objects.has(resultKey), false);
+    assert.equal(blobs.objects.has(attachKey), false);
+    const line = logs.find(item => item.includes("sweep_complete"));
+    const parsed = JSON.parse(line);
+    assert.ok(parsed.expired >= 55);
+    assert.ok(parsed.blobs >= 2);
+    assert.equal(line.includes(created.license_id), false);
+  });
+
+  it("retries shred after a KV failure and after a D1 failure", async () => {
+    const { env, shared, kv } = await makeEnv();
+    const created = await register(env);
+    await kv.put("open:" + created.license_id, "{\"Claude\":1}");
+    const originalDelete = kv.delete.bind(kv);
+    let failKv = true;
+    kv.delete = async (key) => {
+      if (failKv) {
+        failKv = false;
+        throw new Error("kv_down");
+      }
+      return originalDelete(key);
+    };
+    const first = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/shred", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ license_id: created.license_id }),
+    }), env);
+    assert.equal(first.status, 500);
+    const mid = await shared.db.all("SELECT wrapped_data_key, shred_state FROM licenses WHERE id = ?", [created.license_id]);
+    assert.equal(mid[0].wrapped_data_key, null);
+    assert.equal(mid[0].shred_state, "silo");
+    const retry = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/shred", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ license_id: created.license_id }),
+    }), env);
+    assert.equal((await retry.json()).shredded, true);
+    assert.equal(await kv.get("open:" + created.license_id), null);
+    const done = await shared.db.all("SELECT wrapped_data_key, shred_state FROM licenses WHERE id = ?", [created.license_id]);
+    assert.equal(done[0].wrapped_data_key, null);
+    assert.equal(done[0].shred_state, "done");
+
+    const other = "FL-SEC03-CCCC";
+    await env.LICENSES.put("license:" + other, JSON.stringify(licenseRecord()));
+    const second = await (await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ key: other }),
+    }), env)).json();
+    const originalStatus = shared.setLicenseStatus.bind(shared);
+    let failD1 = true;
+    shared.setLicenseStatus = async (...args) => {
+      if (failD1) {
+        failD1 = false;
+        throw new Error("d1_down");
+      }
+      return originalStatus(...args);
+    };
+    const d1 = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/shred", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ license_id: second.license_id }),
+    }), env);
+    assert.equal(d1.status, 500);
+    const held = await shared.db.all("SELECT wrapped_data_key, shred_state FROM licenses WHERE id = ?", [second.license_id]);
+    assert.ok(held[0].wrapped_data_key);
+    assert.equal(held[0].shred_state, null);
+    const d1retry = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/shred", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ license_id: second.license_id }),
+    }), env);
+    assert.equal((await d1retry.json()).shredded, true);
+    const cleared = await shared.db.all("SELECT wrapped_data_key, shred_state, status FROM licenses WHERE id = ?", [second.license_id]);
+    assert.equal(cleared[0].wrapped_data_key, null);
+    assert.equal(cleared[0].shred_state, "done");
+    assert.equal(cleared[0].status, "inactive");
+  });
+
+  it("keeps admin_audit append-only", async () => {
+    const { env, shared } = await makeEnv();
+    await register(env);
+    const rows = await shared.db.all("SELECT id, result FROM admin_audit");
+    assert.ok(rows.length >= 1);
+    await assert.rejects(() => shared.db.run(
+      `UPDATE admin_audit SET result = 'tampered' WHERE id = ?`,
+      [rows[0].id],
+    ));
+    await assert.rejects(() => shared.db.run(`DELETE FROM admin_audit WHERE id = ?`, [rows[0].id]));
+    const after = await shared.db.all("SELECT result FROM admin_audit WHERE id = ?", [rows[0].id]);
+    assert.equal(after[0].result, rows[0].result);
+    assert.equal(shared.updateAudit, undefined);
+    assert.equal(shared.deleteAudit, undefined);
+  });
+
+  it("seals labels, account names, and saved query names", async () => {
+    const { env, silos } = await makeEnv();
+    const { sqlOf } = await import("../v1/harness.js");
+    const created = await register(env);
+    const onboard = await mcp(env, KEY, "fleet", {
+      action: "onboard",
+      vendor: "Claude",
+      account_label: "BUYER-LABEL",
+      webhook_url: "https://buyer.example/hook",
+      capability_tags: ["editing"],
+      schedule: { when: "night" },
+    });
+    assert.match(onboard.text, /shown once/);
+    const roster = await mcp(env, KEY, "fleet", { action: "roster" });
+    assert.match(roster.text, /BUYER-LABEL/);
+    await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "plain request",
+      assigned_ai: "Claude",
+      external_ref: "BUYER-REF",
+      required_tags: ["editing"],
+    });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    await mcp(env, connectionKey, "tasks", { action: "claim", task_no: 1 });
+    await mcp(env, connectionKey, "tasks", {
+      action: "complete",
+      task_no: 1,
+      result_md: "ok",
+      attachments: [{ filename: "BUYER-FILE.txt", content_base64: btoa("hi") }],
+    });
+    const saved = await mcp(env, KEY, "reports", {
+      action: "save",
+      name: "BUYER-REPORT",
+      spec: "spec body",
+      query: { q: "hidden" },
+    });
+    assert.match(saved.text, /BUYER-REPORT/);
+    const loaded = await mcp(env, KEY, "reports", { action: "load", name: "BUYER-REPORT" });
+    assert.match(loaded.text, /BUYER-REPORT/);
+    const styled = await mcp(env, KEY, "reports", { action: "style", style: "BUYER-STYLE" });
+    assert.match(styled.text, /Report style saved/);
+    const shown = await mcp(env, KEY, "reports", { action: "style" });
+    assert.match(shown.text, /BUYER-STYLE/);
+    const sql = sqlOf(silos, created.license_id);
+    const dump = JSON.stringify(sql.all("SELECT * FROM tasks"))
+      + JSON.stringify(sql.all("SELECT * FROM connections"))
+      + JSON.stringify(sql.all("SELECT * FROM saved_reports"))
+      + JSON.stringify(sql.all("SELECT * FROM saved_queries"))
+      + JSON.stringify(sql.all("SELECT * FROM attachments"))
+      + JSON.stringify(sql.all("SELECT * FROM settings"));
+    for (const secret of ["BUYER-LABEL", "buyer.example", "BUYER-REF", "editing", "BUYER-FILE", "BUYER-REPORT", "BUYER-STYLE", "night"]) {
+      assert.equal(dump.includes(secret), false, secret);
+    }
+    assert.equal(String(sql.all("SELECT account_label FROM connections")[0].account_label).startsWith("enc:"), true);
+    assert.equal(String(sql.all("SELECT name FROM saved_queries")[0].name).startsWith("enc:"), true);
+    assert.equal(String(sql.all("SELECT filename FROM attachments")[0].filename).startsWith("enc:"), true);
+    assert.equal(String(sql.all("SELECT external_ref FROM tasks")[0].external_ref).startsWith("enc:"), true);
+    assert.ok(sql.all("SELECT name_hash FROM saved_reports")[0].name_hash);
+  });
+
+  it("puts legacy admin routes behind named keys, audit, and RL_ADMIN", async () => {
+    const { env, shared } = await makeEnv();
+    const secret = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/lookup", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-secret": "test-admin-secret" },
+      body: JSON.stringify({ key: KEY }),
+    }), env);
+    assert.equal(secret.status, 401);
+    const blocked = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/lookup", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ key: KEY }),
+    }), Object.assign({}, env, { RL_ADMIN: { async limit() { return { success: false }; } } }));
+    assert.equal(blocked.status, 429);
+    const created = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/create-key", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ email: "buyer@example.com", plan: "template" }),
+    }), env);
+    assert.equal(created.status, 200);
+    const audits = await shared.db.all("SELECT action, result FROM admin_audit WHERE action LIKE 'legacy.%'");
+    assert.equal(audits.some(row => row.action === "legacy.auth" && row.result === "unauthorized"), true);
+    assert.equal(audits.some(row => row.action === "legacy.create-key" && row.result === "ok"), true);
+    assert.equal(JSON.stringify(audits).includes("buyer@example.com"), false);
+  });
+
+  it("rejects the QA master key on staging", async () => {
+    const { env } = await makeEnv();
+    const staging = Object.assign({}, env, { FLEETLY_ENV: "staging", DATA_KEY_MASTER: MASTER, METRICS_PEPPER: PEPPER });
+    const res = await worker.fetch(new Request("https://staging.mcp.fleetlybots.com/api/v1/health"), staging);
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error, "staging_secret_rejected");
+    const fresh = Object.assign({}, staging, {
+      DATA_KEY_MASTER: "09".repeat(32),
+      METRICS_PEPPER: "staging-pepper-not-the-fixture",
+    });
+    const ok = await worker.fetch(new Request("https://staging.mcp.fleetlybots.com/api/v1/health"), fresh);
+    assert.equal(ok.status, 200);
+    const toml = (await import("node:fs")).readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+    assert.equal(toml.includes(MASTER), false);
+    assert.match(toml, /wrangler secret put DATA_KEY_MASTER --env staging/);
+    assert.match(toml, /staging\.mcp\.fleetlybots\.com/);
   });
 });

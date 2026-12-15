@@ -37,7 +37,22 @@ no operators exist. Register, shred, and fan-out each write an `admin_audit`
 row. A connection key from onboard or rotate is shown once.
 
 Due tasks and stuck claims run every minute. Retention runs at 03:00 UTC.
-Staging links use `https://staging.mcp.fleetlybots.com`.
+Staging links use `https://staging.mcp.fleetlybots.com`. Staging needs its
+own `DATA_KEY_MASTER`, `METRICS_PEPPER`, and `ADMIN_BOOTSTRAP_KEY`
+(`wrangler secret put <NAME> --env staging`). It rejects the QA fixture
+key (32 bytes of `0x07`) and the test pepper.
+
+Legacy `POST /api/admin/*` routes use the named operator key
+(`x-admin-key`), `admin_audit`, and `RL_ADMIN`. `x-admin-secret` does not
+authorize them.
+
+Sealed free-text metadata, same AES-GCM scheme as task content:
+`tasks.external_ref`, `tasks.required_tags`, `connections.account_label`,
+`connections.webhook_url`, `connections.schedule_json`,
+`connections.capability_tags`, `saved_reports.name`, `saved_queries.name`,
+`attachments.filename`, and the `report_style` setting. Status, timestamps,
+hashes, vendor, plan, and other enums stay plaintext. Report and query
+names are looked up by `name_hash`.
 
 Tests need Node 22 (`node:sqlite`). Run `npm test`.
 

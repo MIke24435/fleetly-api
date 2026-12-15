@@ -58,6 +58,22 @@ export async function hmacHex(secret, message) {
   return bytesToHex(new Uint8Array(sig));
 }
 
+// The QA fixture is 32 bytes of 0x07. Staging must not boot with it.
+export function isQaMasterKey(secret) {
+  let raw;
+  try { raw = decodeMasterKey(secret); } catch (e) { return false; }
+  if (!raw || raw.length !== 32) return false;
+  for (let i = 0; i < raw.length; i++) if (raw[i] !== 7) return false;
+  return true;
+}
+
+export function stagingSecretRejected(env) {
+  if (!env || env.FLEETLY_ENV !== "staging") return false;
+  if (isQaMasterKey(env.DATA_KEY_MASTER)) return true;
+  if (env.METRICS_PEPPER === "test-pepper") return true;
+  return false;
+}
+
 // 32-byte master key as base64 or hex only. A raw string is not a key.
 export function decodeMasterKey(secret) {
   if (secret == null || secret === "") return null;

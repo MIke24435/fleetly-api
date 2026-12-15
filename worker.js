@@ -38,7 +38,8 @@ import {
 } from "./updates.js";
 
 import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
-import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, LicenseSilo } from "./v1/server.js";
+import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, LicenseSilo, adminIpAllowed, recordLegacyAudit, ensureShared } from "./v1/server.js";
+import { sha256Hex, stagingSecretRejected } from "./v1/crypto.js";
 
 const SKILLS = {
  "agent": "Dispatch a task. When Mike says 'Agent <name>: <prompt>' (e.g. 'Agent muse: draft the memo', 'Agent Grok Bot: summarize this'): create a row in the AI Task Queue with Task=<about five words from the prompt>, Status=Routed, Assigned AI=<named AI>, Assigned by=<your own name, or Mike if Mike said it>, Priority=Medium (High/Low if he says so), Prompt=<the prompt verbatim>; confirm in one line: 'Sent to <AI>.' Any fleet member can be named, including Grok Bot \u2014 upward delegation works exactly like downward delegation. When he says 'Agent: <prompt>' (no name): recommend the best agent yourself \u2014 strength match from the AI Fleet roster first, then quota headroom vs reset from the Usage Log, then least recently used; never invent quota figures (if stale or missing, decide on strength alone and say so) \u2014 then present your recommendation PLUS the other suitable AIs as tappable choices (only AIs suitable for this task: strength match and quota headroom, no unsuitable options); dispatch to Mike's pick and confirm 'Sent to <AI> \u2014 your pick.' or 'Sent to <AI> \u2014 my recommendation.' Efficiency: prefer free-tier AIs for suitable tasks; reserve Grok for what only it does well (real-time X/news, heavy research, Finance connector). If the request looks wasteful for the remaining quota (oversized job, re-run of settled work), say so briefly and suggest the cheaper path before dispatching.",
@@ -108,6 +109,29 @@ async function requireAdmin(request, env) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
   return null;
+}
+
+// Legacy /api/admin/* uses the same named operator keys, audit log, and
+// RL_ADMIN limit as /api/v1/admin. x-admin-secret is not accepted here.
+async function requireNamedAdmin(request, env) {
+  if (!(await adminIpAllowed(request, env))) {
+    return { denied: json({ ok: false, error: "rate_limited" }, 429) };
+  }
+  const shared = await ensureShared(env || {});
+  if (!shared) return { denied: json({ ok: false, error: "v1_not_configured" }, 503) };
+  const presented = request.headers.get("x-admin-key") || "";
+  const operator = presented ? await shared.getOperator(await sha256Hex(presented)) : null;
+  if (!operator || operator.status !== "active") {
+    await recordLegacyAudit(request, env, { name: "unknown" }, "legacy.auth", "unauthorized");
+    return { denied: json({ ok: false, error: "unauthorized" }, 401) };
+  }
+  return { operator };
+}
+
+async function finishAdmin(request, env, operator, action, response) {
+  const result = response.status >= 200 && response.status < 300 ? "ok" : "failed";
+  await recordLegacyAudit(request, env, operator, action, result);
+  return response;
 }
 
 async function issueUniqueLicenseKey(env, testMode) {
@@ -554,9 +578,9 @@ async function handleKBSearch(request, env) {
 }
 
 async function handleKBSync(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  return json(await syncKBFromNotion(env));
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  return finishAdmin(request, env, gate.operator, "legacy.sync-kb", json(await syncKBFromNotion(env)));
 }
 
 // ---- Skill sync: pull from the administrator's Notion registry into KV ----
@@ -779,9 +803,9 @@ async function syncSkillsFromRegistry(env) {
 }
 
 async function handleSkillSync(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  return json(await syncSkillsFromRegistry(env));
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  return finishAdmin(request, env, gate.operator, "legacy.sync-skills", json(await syncSkillsFromRegistry(env)));
 }
 
 // ---- Stripe webhook: automatic license issuance ----
@@ -1527,16 +1551,17 @@ async function handleStripeWebhook(request, env) {
 }
 
 async function handleCreateKey(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  if (!env.LICENSES) return json({ ok: false, error: "not_configured" }, 503);
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.create-key", response);
+  if (!env.LICENSES) return done(json({ ok: false, error: "not_configured" }, 503));
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const testMode = body.test === true;
   const email = String(body.email || "manual@fleetlybots.com").trim();
   const plan = body.plan === "membership" ? "membership" : "template";
   const key = await issueUniqueLicenseKey(env, testMode);
-  if (!key) return json({ ok: false, error: "key_collision" }, 500);
+  if (!key) return done(json({ ok: false, error: "key_collision" }, 500));
   const today = new Date().toISOString().split("T")[0];
   const rec = {
     email: email,
@@ -1553,37 +1578,39 @@ async function handleCreateKey(request, env) {
   if (email) {
     await env.LICENSES.put(nsPrefix(testMode) + "license-email:" + email.toLowerCase(), key);
   }
-  return json({ ok: true, key: key, test: testMode });
+  return done(json({ ok: true, key: key, test: testMode }));
 }
 
 async function handleLookup(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.lookup", response);
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const key = String(body.key || "").trim();
-  if (!key) return json({ ok: false, error: "key_required" }, 400);
+  if (!key) return done(json({ ok: false, error: "key_required" }, 400));
   const found = await loadLicense(env, key);
-  if (!found) return json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404);
+  if (!found) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404));
   try {
-    return json(publicLicenseView(found.record, key, found.test));
+    return done(json(publicLicenseView(found.record, key, found.test)));
   } catch (e) {
-    return json({ ok: false, error: "redaction_failed", license_ending: licenseEnding(key) }, 500);
+    return done(json({ ok: false, error: "redaction_failed", license_ending: licenseEnding(key) }, 500));
   }
 }
 
 async function handleRevoke(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.revoke", response);
   let body;
-  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "bad_json" }, 400); }
+  try { body = await request.json(); } catch (e) { return done(json({ ok: false, error: "bad_json" }, 400)); }
   const key = String(body.key || "").trim();
   const reason = String(body.reason || "").trim().slice(0, 500);
-  if (!key) return json({ ok: false, error: "key_required" }, 400);
+  if (!key) return done(json({ ok: false, error: "key_required" }, 400));
   const found = await loadLicense(env, key);
-  if (!found) return json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404);
+  if (!found) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404));
   if (!reason && found.record.status !== "revoked") {
-    return json({ ok: false, error: "reason_required" }, 400);
+    return done(json({ ok: false, error: "reason_required" }, 400));
   }
   const today = new Date().toISOString().split("T")[0];
   if (found.record.status !== "revoked") {
@@ -1602,27 +1629,28 @@ async function handleRevoke(request, env) {
     test: found.test,
   };
   if (key.length > 4 && JSON.stringify(payload).includes(key)) {
-    return json({ ok: false, error: "redaction_failed" }, 500);
+    return done(json({ ok: false, error: "redaction_failed" }, 500));
   }
-  return json(payload);
+  return done(json(payload));
 }
 
 async function handleRotate(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  if (!env.LICENSES) return json({ ok: false, error: "not_configured" }, 503);
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.rotate-key", response);
+  if (!env.LICENSES) return done(json({ ok: false, error: "not_configured" }, 503));
   let body;
-  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "bad_json" }, 400); }
+  try { body = await request.json(); } catch (e) { return done(json({ ok: false, error: "bad_json" }, 400)); }
   const oldKey = String(body.key || "").trim();
-  if (!oldKey) return json({ ok: false, error: "key_required" }, 400);
+  if (!oldKey) return done(json({ ok: false, error: "key_required" }, 400));
   const found = await loadLicense(env, oldKey);
-  if (!found) return json({ ok: false, error: "not_found", license_ending: licenseEnding(oldKey) }, 404);
+  if (!found) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(oldKey) }, 404));
   if (found.record.status === "revoked") {
-    return json({ ok: false, error: "revoked", license_ending: licenseEnding(oldKey) }, 409);
+    return done(json({ ok: false, error: "revoked", license_ending: licenseEnding(oldKey) }, 409));
   }
   const testMode = found.test;
   const newKey = await issueUniqueLicenseKey(env, testMode);
-  if (!newKey) return json({ ok: false, error: "key_collision" }, 500);
+  if (!newKey) return done(json({ ok: false, error: "key_collision" }, 500));
   const today = new Date().toISOString().split("T")[0];
   const fresh = {
     email: found.record.email || "",
@@ -1663,14 +1691,14 @@ async function handleRotate(request, env) {
       JSON.stringify({ key: newKey, product: "membership" }));
   }
   const mail = await sendKeyEmail(env, fresh.email, newKey, fresh.plan, true, testMode);
-  return json({
+  return done(json({
     ok: true,
     key: newKey,
     license_ending: licenseEnding(newKey),
     previous_ending: licenseEnding(oldKey),
     email_sent: mail.sent,
     test: testMode,
-  });
+  }));
 }
 
 // ---- OTA skill/KB update emails ----
@@ -2097,9 +2125,10 @@ async function runUpdates(env, options) {
 
 async function handleSendUpdates(request, env) {
   if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  if (!env.LICENSES) return json({ ok: false, error: "not_configured" }, 503);
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.send-updates", response);
+  if (!env.LICENSES) return done(json({ ok: false, error: "not_configured" }, 503));
   let body = {};
   if (request.headers.get("content-length") !== "0") {
     try { body = await request.json(); } catch (e) { body = {}; }
@@ -2114,7 +2143,7 @@ async function handleSendUpdates(request, env) {
   const status = result.status || (result.ok ? 200 : 503);
   const payload = Object.assign({}, result);
   delete payload.status;
-  return json(payload, status);
+  return done(json(payload, status));
 }
 
 function json(data, status) {
@@ -2134,6 +2163,9 @@ function isV1Path(path) {
 
 export default {
   async fetch(request, env) {
+    if (stagingSecretRejected(env)) {
+      return json({ ok: false, error: "staging_secret_rejected" }, 503);
+    }
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     if (request.method === "OPTIONS") {
@@ -2283,6 +2315,10 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    if (stagingSecretRejected(env)) {
+      console.log(JSON.stringify({ event: "staging_secret_rejected" }));
+      return;
+    }
     const cron = event && event.cron;
     // Due tasks and stuck claims run every minute. Retention runs nightly.
     // The 6-hour job still refreshes skills and the knowledge base.

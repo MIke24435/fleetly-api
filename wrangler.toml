@@ -69,6 +69,12 @@ crons = ["0 */6 * * *", "* * * * *", "0 3 * * *"]
 # Internal QA. Separate Worker name, so its D1 and Durable Object namespace
 # are not the production ones. Replace the placeholder ids before
 # `wrangler deploy --env staging`. Do not point these at production ids.
+# Staging secrets are a fresh set, not production's and not the QA fixture
+# (32 bytes of 0x07, or METRICS_PEPPER "test-pepper"). The worker refuses
+# to boot staging with that fixture. Put them with:
+#   wrangler secret put DATA_KEY_MASTER --env staging
+#   wrangler secret put METRICS_PEPPER --env staging
+#   wrangler secret put ADMIN_BOOTSTRAP_KEY --env staging
 [env.staging]
 name = "fleetly-api-staging"
 

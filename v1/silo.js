@@ -67,6 +67,14 @@ async function openText(ctx, recordKey, stored) {
   return new TextDecoder().decode(opened.plain);
 }
 
+// Metadata that can carry a name, label, or buyer reference. Enums and
+// timestamps stay plaintext and use the normal columns.
+async function openMaybe(ctx, recordKey, stored) {
+  if (stored == null || stored === "") return stored == null ? null : stored;
+  if (!String(stored).startsWith("enc:")) return stored;
+  return openText(ctx, recordKey, stored);
+}
+
 export class SiloError extends Error {
   constructor(code, message) {
     super(message || code);
@@ -448,7 +456,7 @@ function setArchived(ctx, args, archive) {
   };
 }
 
-function rebalance(ctx) {
+async function rebalance(ctx) {
   requireOwner(ctx);
   const connections = ctx.sql.all(`SELECT * FROM connections WHERE status = 'active'`);
   const tasks = ctx.sql.all(
@@ -458,13 +466,19 @@ function rebalance(ctx) {
   for (const task of tasks) {
     const from = connections.find(row => namesMatch(row.vendor, task.assigned_ai));
     if (!from || !exhausted(ctx, from)) continue;
-    const tags = parseList(task.required_tags);
-    const candidates = connections.filter(row => {
-      if (row.id === from.id) return false;
-      if (exhausted(ctx, row)) return false;
-      const have = parseList(row.capability_tags);
-      return tags.every(tag => have.map(item => item.toLowerCase()).includes(String(tag).toLowerCase()));
-    });
+    const tags = parseList(await openMaybe(ctx, "tasks:" + task.id + ":required_tags", task.required_tags));
+    const opened = [];
+    for (const row of connections) {
+      opened.push({
+        row,
+        tags: parseList(await openMaybe(ctx, "connections:" + row.id + ":capability_tags", row.capability_tags)),
+      });
+    }
+    const candidates = opened.filter(item => {
+      if (item.row.id === from.id) return false;
+      if (exhausted(ctx, item.row)) return false;
+      return tags.every(tag => item.tags.map(value => value.toLowerCase()).includes(String(tag).toLowerCase()));
+    }).map(item => item.row);
     candidates.sort((a, b) => (latestPct(ctx, a.id) ?? 0) - (latestPct(ctx, b.id) ?? 0));
     const target = candidates[0];
     if (!target) continue;
@@ -530,12 +544,25 @@ async function noteTask(ctx, args) {
   };
 }
 
-function performFleet(ctx, action, args) {
+async function presentConnection(ctx, row) {
+  const copy = Object.assign({}, row);
+  copy.account_label = await openMaybe(ctx, "connections:" + row.id + ":account_label", row.account_label);
+  copy.webhook_url = await openMaybe(ctx, "connections:" + row.id + ":webhook_url", row.webhook_url);
+  copy.schedule_json = await openMaybe(ctx, "connections:" + row.id + ":schedule_json", row.schedule_json);
+  copy.capability_tags = await openMaybe(ctx, "connections:" + row.id + ":capability_tags", row.capability_tags);
+  return copy;
+}
+
+async function performFleet(ctx, action, args) {
   requireOwner(ctx);
   if (action === "roster") {
-    const rows = ctx.sql.all(`SELECT id, vendor, plan, account_label, connect_method, wakeable, capability_tags, status FROM connections ORDER BY status, vendor`);
+    const stored = ctx.sql.all(`SELECT id, vendor, plan, account_label, connect_method, wakeable, capability_tags, status FROM connections ORDER BY status, vendor`);
+    const rows = [];
+    for (const row of stored) rows.push(await presentConnection(ctx, row));
     const summary = rows.length
-      ? rows.map(row => (row.vendor || "AI") + " | " + (row.plan || "—") + " | " + row.status + " | " + (row.wakeable ? "wakeable" : "poll")).join("\n")
+      ? rows.map(row => (row.vendor || "AI") + " | " + (row.plan || "—") + " | " + row.status
+        + " | " + (row.wakeable ? "wakeable" : "poll")
+        + (row.account_label ? " | " + row.account_label : "")).join("\n")
       : "No AIs onboarded.";
     return { summary, link: queueLink(ctx), data: { connections: rows } };
   }
@@ -556,14 +583,24 @@ async function onboard(ctx, args) {
     id,
     vendor,
     plan: args.plan ? clip(args.plan, 40) : null,
-    account_label: args.account_label ? clip(args.account_label, 80) : null,
+    account_label: args.account_label
+      ? await sealText(ctx, "connections:" + id + ":account_label", clip(args.account_label, 80))
+      : null,
     connect_method: args.connect_method ? clip(args.connect_method, 40) : "bearer",
     wakeable: args.wakeable ? 1 : 0,
-    webhook_url: args.webhook_url ? clip(args.webhook_url, 300) : null,
-    schedule_json: args.schedule ? JSON.stringify(args.schedule) : null,
+    webhook_url: args.webhook_url
+      ? await sealText(ctx, "connections:" + id + ":webhook_url", clip(args.webhook_url, 300))
+      : null,
+    schedule_json: args.schedule
+      ? await sealText(ctx, "connections:" + id + ":schedule_json", JSON.stringify(args.schedule))
+      : null,
     reset_cycle: args.reset_cycle ? clip(args.reset_cycle, 40) : null,
     reset_anchor: args.reset_anchor ? clip(args.reset_anchor, 40) : null,
-    capability_tags: JSON.stringify(asList(args.capability_tags || args.tags)),
+    capability_tags: await sealText(
+      ctx,
+      "connections:" + id + ":capability_tags",
+      JSON.stringify(asList(args.capability_tags || args.tags)),
+    ),
     status: "active",
     created_at: now,
     checks_total: 0,
@@ -636,12 +673,26 @@ async function setConnectionActive(ctx, args, active) {
 async function updateConnection(ctx, args) {
   const row = requireConnection(ctx, args);
   const patch = {};
-  for (const key of ["plan", "account_label", "connect_method", "webhook_url", "reset_cycle", "reset_anchor"]) {
+  for (const key of ["plan", "connect_method", "reset_cycle", "reset_anchor"]) {
     if (args[key] != null) patch[key] = clip(args[key], 300);
   }
+  if (args.account_label != null) {
+    patch.account_label = await sealText(ctx, "connections:" + row.id + ":account_label", clip(args.account_label, 80));
+  }
+  if (args.webhook_url != null) {
+    patch.webhook_url = await sealText(ctx, "connections:" + row.id + ":webhook_url", clip(args.webhook_url, 300));
+  }
   if (args.wakeable != null) patch.wakeable = args.wakeable ? 1 : 0;
-  if (args.capability_tags || args.tags) patch.capability_tags = JSON.stringify(asList(args.capability_tags || args.tags));
-  if (args.schedule) patch.schedule_json = JSON.stringify(args.schedule);
+  if (args.capability_tags || args.tags) {
+    patch.capability_tags = await sealText(
+      ctx,
+      "connections:" + row.id + ":capability_tags",
+      JSON.stringify(asList(args.capability_tags || args.tags)),
+    );
+  }
+  if (args.schedule) {
+    patch.schedule_json = await sealText(ctx, "connections:" + row.id + ":schedule_json", JSON.stringify(args.schedule));
+  }
   if (args.status === "active" || args.status === "inactive") patch.status = args.status;
   updateRow(ctx.sql, "connections", row.id, patch);
   const updated = ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [row.id])[0];
@@ -745,32 +796,45 @@ async function saveReport(ctx, args) {
   const name = clip(requiredText(args.name, "name_required", "A report name is required."), 80);
   const spec = requiredText(args.spec || args.spec_md, "spec_required", "A report spec is required.");
   const now = ctx.now();
-  const existing = ctx.sql.all(`SELECT id FROM saved_reports WHERE lower(name) = lower(?)`, [name]);
+  const nameHash = await sha256Hex(name.toLowerCase());
+  const existing = ctx.sql.all(`SELECT id FROM saved_reports WHERE name_hash = ?`, [nameHash]);
+  const reportId = existing[0] ? existing[0].id : ulid(Date.parse(now));
+  const sealedName = await sealText(ctx, "saved_reports:" + reportId + ":name", name);
   if (existing[0]) {
     updateRow(ctx.sql, "saved_reports", existing[0].id, {
+      name: sealedName,
+      name_hash: nameHash,
       spec_md: await sealText(ctx, "saved_reports:" + existing[0].id + ":spec_md", spec),
       style: args.style ? await sealText(ctx, "saved_reports:" + existing[0].id + ":style", args.style) : null,
       updated_at: now,
       saved_by: "owner",
     });
   } else {
-    const id = ulid(Date.parse(now));
     insertRow(ctx.sql, "saved_reports", {
-      id,
-      name,
-      spec_md: await sealText(ctx, "saved_reports:" + id + ":spec_md", spec),
-      style: args.style ? await sealText(ctx, "saved_reports:" + id + ":style", args.style) : null,
+      id: reportId,
+      name: sealedName,
+      name_hash: nameHash,
+      spec_md: await sealText(ctx, "saved_reports:" + reportId + ":spec_md", spec),
+      style: args.style ? await sealText(ctx, "saved_reports:" + reportId + ":style", args.style) : null,
       updated_at: now,
       saved_by: "owner",
     });
   }
   if (args.query) {
     const definition = JSON.stringify(args.query);
-    const prior = ctx.sql.all(`SELECT id FROM saved_queries WHERE lower(name) = lower(?)`, [name]);
+    const prior = ctx.sql.all(`SELECT id FROM saved_queries WHERE name_hash = ?`, [nameHash]);
     const qid = prior[0] ? prior[0].id : ulid(Date.parse(now) + 1);
     const sealed = await sealText(ctx, "saved_queries:" + qid + ":definition", definition);
-    if (prior[0]) updateRow(ctx.sql, "saved_queries", prior[0].id, { definition: sealed, updated_at: now });
-    else insertRow(ctx.sql, "saved_queries", { id: qid, name, definition: sealed, updated_at: now });
+    const sealedQueryName = await sealText(ctx, "saved_queries:" + qid + ":name", name);
+    if (prior[0]) {
+      updateRow(ctx.sql, "saved_queries", prior[0].id, {
+        name: sealedQueryName, name_hash: nameHash, definition: sealed, updated_at: now,
+      });
+    } else {
+      insertRow(ctx.sql, "saved_queries", {
+        id: qid, name: sealedQueryName, name_hash: nameHash, definition: sealed, updated_at: now,
+      });
+    }
   }
   return {
     summary: "Saved " + name + ".",
@@ -782,14 +846,18 @@ async function saveReport(ctx, args) {
 
 async function loadReport(ctx, args) {
   const name = requiredText(args.name, "name_required", "A report name is required.");
-  const rows = ctx.sql.all(`SELECT id, name, spec_md, style, updated_at FROM saved_reports WHERE lower(name) = lower(?)`, [name]);
+  const nameHash = await sha256Hex(name.trim().toLowerCase());
+  const rows = ctx.sql.all(`SELECT id, name, spec_md, style, updated_at FROM saved_reports WHERE name_hash = ?`, [nameHash]);
   if (!rows[0]) {
-    const names = ctx.sql.all(`SELECT name FROM saved_reports ORDER BY name LIMIT 20`).map(row => row.name);
+    const stored = ctx.sql.all(`SELECT id, name FROM saved_reports ORDER BY updated_at LIMIT 20`);
+    const names = [];
+    for (const row of stored) names.push(await openMaybe(ctx, "saved_reports:" + row.id + ":name", row.name));
     throw new SiloError("not_found", names.length ? "No report named that. Saved: " + names.join(", ") : "No saved reports.");
   }
+  rows[0].name = await openMaybe(ctx, "saved_reports:" + rows[0].id + ":name", rows[0].name);
   rows[0].spec_md = await openText(ctx, "saved_reports:" + rows[0].id + ":spec_md", rows[0].spec_md);
   if (rows[0].style) rows[0].style = await openText(ctx, "saved_reports:" + rows[0].id + ":style", rows[0].style);
-  const style = rows[0].style || getSetting(ctx.sql, "report_style") || DEFAULT_STYLE;
+  const style = rows[0].style || await readReportStyle(ctx);
   return {
     summary: rows[0].name + "\n" + clip(rows[0].spec_md, 500) + "\nStyle: " + clip(style, 180),
     link: queueLink(ctx),
@@ -797,17 +865,24 @@ async function loadReport(ctx, args) {
   };
 }
 
-function reportStyle(ctx, args) {
+async function readReportStyle(ctx) {
+  const stored = getSetting(ctx.sql, "report_style");
+  if (!stored) return DEFAULT_STYLE;
+  return openMaybe(ctx, "settings:report_style", stored);
+}
+
+async function reportStyle(ctx, args) {
   if (args.style) {
-    setSetting(ctx.sql, "report_style", clip(args.style, 1000));
+    const plain = clip(args.style, 1000);
+    setSetting(ctx.sql, "report_style", await sealText(ctx, "settings:report_style", plain));
     return {
       summary: "Report style saved.",
       link: queueLink(ctx),
-      data: { style: getSetting(ctx.sql, "report_style") },
+      data: { style: plain },
       write: { stage: "style", status: "saved", task_category: "ops" },
     };
   }
-  const style = getSetting(ctx.sql, "report_style") || DEFAULT_STYLE;
+  const style = await readReportStyle(ctx);
   return { summary: style, link: queueLink(ctx), data: { style } };
 }
 
@@ -844,70 +919,105 @@ export function fireScheduled(sql, taskId, nowIso) {
 }
 
 export async function shredSilo(ctx) {
-  if (ctx.blobs) await ctx.blobs.deletePrefix(ctx.license.id + "/");
+  // Drop the local copy of the data key before blob deletion. A retry that
+  // fails on R2 still leaves the ciphertext unreadable.
+  ctx.sql.run(`DELETE FROM settings WHERE key = 'wrapped_data_key'`);
+  ctx.dataKey = null;
+  if (ctx.license) ctx.license.wrapped_data_key = null;
+  setSetting(ctx.sql, "shred_progress", "key_dropped");
+  if (ctx.blobs && ctx.blobs.deletePrefix) await ctx.blobs.deletePrefix(ctx.license.id + "/");
   for (const table of ["tasks", "entries", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments"]) {
     ctx.sql.run(`DELETE FROM ${table}`);
   }
-  ctx.sql.run(`DELETE FROM settings WHERE key != 'shredded' AND key != 'license_id'`);
+  ctx.sql.run(`DELETE FROM settings WHERE key != 'shredded' AND key != 'license_id' AND key != 'shred_progress'`);
   setSetting(ctx.sql, "shredded", "1");
   setSetting(ctx.sql, "license_id", ctx.license.id);
-  ctx.dataKey = null;
+  setSetting(ctx.sql, "shred_progress", "silo");
   ctx.shredded = true;
 }
 
-export function sweepLicense(ctx, options) {
+const SWEEP_PAGE = 50;
+
+async function deleteBlobKey(ctx, key) {
+  if (!key || !ctx.blobs || typeof ctx.blobs.delete !== "function") return 0;
+  await ctx.blobs.delete(key);
+  return 1;
+}
+
+export async function sweepLicense(ctx, options) {
   const opts = options || {};
   const now = ctx.now();
   let stuck = 0;
   let warned = 0;
   let expired = 0;
+  let blobs = 0;
   if (opts.stuck !== false) {
     const cutoff = new Date(Date.parse(now) - STUCK_AFTER_MS).toISOString();
-    const rows = ctx.sql.all(
-      `SELECT * FROM tasks WHERE status = 'working' AND started_at IS NOT NULL AND started_at <= ?`,
-      [cutoff],
-    );
-    for (const task of rows) {
-      updateRow(ctx.sql, "tasks", task.id, {
-        status: "inbox",
-        claimed_by_connection: null,
-        reassigned_from: task.assigned_ai || task.reassigned_from || null,
-        routing_reason: "stuck",
-      });
-      stuck += 1;
+    for (;;) {
+      const rows = ctx.sql.all(
+        `SELECT * FROM tasks WHERE status = 'working' AND started_at IS NOT NULL AND started_at <= ?
+         ORDER BY id LIMIT ?`,
+        [cutoff, SWEEP_PAGE],
+      );
+      if (!rows.length) break;
+      for (const task of rows) {
+        updateRow(ctx.sql, "tasks", task.id, {
+          status: "inbox",
+          claimed_by_connection: null,
+          reassigned_from: task.assigned_ai || task.reassigned_from || null,
+          routing_reason: "stuck",
+        });
+        stuck += 1;
+      }
     }
   }
   if (opts.retention) {
     const warnUntil = addDaysIso(now, RETENTION_WARNING_DAYS);
-    const dueWarn = ctx.sql.all(
-      `SELECT id FROM tasks
-       WHERE retain_until IS NOT NULL AND retain_until > ? AND retain_until <= ?
-         AND (retention_warned IS NULL OR retention_warned = 0)`,
-      [now, warnUntil],
-    );
-    for (const task of dueWarn) {
-      updateRow(ctx.sql, "tasks", task.id, { retention_warned: 1 });
-      warned += 1;
+    for (;;) {
+      const dueWarn = ctx.sql.all(
+        `SELECT id FROM tasks
+         WHERE retain_until IS NOT NULL AND retain_until > ? AND retain_until <= ?
+           AND (retention_warned IS NULL OR retention_warned = 0)
+         ORDER BY id LIMIT ?`,
+        [now, warnUntil, SWEEP_PAGE],
+      );
+      if (!dueWarn.length) break;
+      for (const task of dueWarn) {
+        updateRow(ctx.sql, "tasks", task.id, { retention_warned: 1 });
+        warned += 1;
+      }
     }
-    const due = ctx.sql.all(
-      `SELECT id FROM tasks WHERE retain_until IS NOT NULL AND retain_until <= ? AND status != 'expired'`,
-      [now],
-    );
-    for (const task of due) {
-      ctx.sql.run(`DELETE FROM entries WHERE task_id = ?`, [task.id]);
-      ctx.sql.run(`DELETE FROM notes WHERE task_id = ?`, [task.id]);
-      ctx.sql.run(`DELETE FROM attachments WHERE task_id = ?`, [task.id]);
-      updateRow(ctx.sql, "tasks", task.id, {
-        request: null,
-        prompt: null,
-        result_md: null,
-        result_r2_key: null,
-        status: "expired",
-      });
-      expired += 1;
+    for (;;) {
+      const due = ctx.sql.all(
+        `SELECT id, result_r2_key FROM tasks
+         WHERE retain_until IS NOT NULL AND retain_until <= ? AND status != 'expired'
+         ORDER BY id LIMIT ?`,
+        [now, SWEEP_PAGE],
+      );
+      if (!due.length) break;
+      for (const task of due) {
+        const attachments = ctx.sql.all(`SELECT r2_key FROM attachments WHERE task_id = ?`, [task.id]);
+        const entries = ctx.sql.all(`SELECT r2_key FROM entries WHERE task_id = ? AND r2_key IS NOT NULL`, [task.id]);
+        if (task.result_r2_key) blobs += await deleteBlobKey(ctx, task.result_r2_key);
+        for (const row of attachments) blobs += await deleteBlobKey(ctx, row.r2_key);
+        for (const row of entries) blobs += await deleteBlobKey(ctx, row.r2_key);
+        ctx.sql.run(`DELETE FROM entries WHERE task_id = ?`, [task.id]);
+        ctx.sql.run(`DELETE FROM notes WHERE task_id = ?`, [task.id]);
+        ctx.sql.run(`DELETE FROM attachments WHERE task_id = ?`, [task.id]);
+        updateRow(ctx.sql, "tasks", task.id, {
+          request: null,
+          prompt: null,
+          result_md: null,
+          result_r2_key: null,
+          external_ref: null,
+          required_tags: null,
+          status: "expired",
+        });
+        expired += 1;
+      }
     }
   }
-  return { stuck, warned, expired };
+  return { stuck, warned, expired, blobs };
 }
 
 export async function describeTask(ctx, taskNo) {
@@ -976,6 +1086,12 @@ async function prepareTask(ctx, fields) {
     id,
     request: await sealText(ctx, "tasks:" + id + ":request", fields.request),
     prompt: await sealText(ctx, "tasks:" + id + ":prompt", fields.prompt),
+    external_ref: fields.external_ref
+      ? await sealText(ctx, "tasks:" + id + ":external_ref", fields.external_ref)
+      : null,
+    required_tags: fields.required_tags
+      ? await sealText(ctx, "tasks:" + id + ":required_tags", fields.required_tags)
+      : null,
   });
 }
 
@@ -1037,7 +1153,7 @@ async function storeAttachments(ctx, task, entryId, files) {
       id,
       task_id: task.id,
       entry_id: entryId,
-      filename: clip(file.filename || "file", 120),
+      filename: await sealText(ctx, "attachments:" + id + ":filename", clip(file.filename || "file", 120)),
       bytes: raw.length,
       r2_key: r2Key,
       created_at: ctx.now(),
@@ -1212,8 +1328,9 @@ function setSetting(sql, key, value) {
   else sql.run(`UPDATE settings SET value = ? WHERE key = ?`, [value, key]);
 }
 
-export function rememberLicense(sql, license) {
-  if (getSetting(sql, "shredded") === "1") {
+export function rememberLicense(sql, license, options) {
+  const allowShredded = options && options.allowShredded;
+  if (getSetting(sql, "shredded") === "1" && !allowShredded) {
     throw new SiloError("shredded", "This license was deleted.");
   }
   if (!getSetting(sql, "license_id")) {

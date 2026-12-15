@@ -138,6 +138,17 @@ export async function migrateShared(db) {
       ip_hash TEXT,
       created_at TEXT NOT NULL
     )`,
+    // Append-only. Application code inserts rows and never updates or deletes them.
+    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_update
+      BEFORE UPDATE ON admin_audit
+      BEGIN
+        SELECT RAISE(ABORT, 'admin_audit_append_only');
+      END`,
+    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_delete
+      BEFORE DELETE ON admin_audit
+      BEGIN
+        SELECT RAISE(ABORT, 'admin_audit_append_only');
+      END`,
   ];
   for (const statement of statements) await db.run(statement);
   for (const extra of [
@@ -146,6 +157,7 @@ export async function migrateShared(db) {
     `ALTER TABLE api_keys ADD COLUMN expires_at TEXT`,
     `ALTER TABLE api_keys ADD COLUMN scope TEXT`,
     `ALTER TABLE plan_features ADD COLUMN limit_value INTEGER`,
+    `ALTER TABLE licenses ADD COLUMN shred_state TEXT`,
   ]) {
     try { await db.run(extra); } catch (e) { /* column already present */ }
   }
@@ -364,11 +376,29 @@ export function createShared(db) {
 
     async listActiveLicenseIds(limit = 50) {
       const rows = await db.all(
-        `SELECT id, plan_tier, channel, internal, wrapped_data_key, dek_version
+        `SELECT id, plan_tier, channel, internal, wrapped_data_key, dek_version, status, shred_state
          FROM licenses WHERE status = 'active' ORDER BY created_at LIMIT ?`,
         [limit],
       );
       return rows;
+    },
+
+    // Every status, including ended, archived, inactive, and shredded-pending.
+    // Caller passes the last id and loops until a short page.
+    async listLicensesPage(afterId, limit = 50) {
+      const rows = await db.all(
+        `SELECT id, plan_tier, channel, internal, wrapped_data_key, dek_version, status, shred_state
+         FROM licenses
+         WHERE id > ?
+         ORDER BY id
+         LIMIT ?`,
+        [afterId || "", limit],
+      );
+      return rows;
+    },
+
+    async setShredState(licenseId, state) {
+      await db.run(`UPDATE licenses SET shred_state = ? WHERE id = ?`, [state, licenseId]);
     },
 
     async purgeLicenseResidue(licenseId) {
@@ -410,6 +440,7 @@ export function createShared(db) {
       return Number(result.changes || 0);
     },
 
+    // Insert only. UPDATE and DELETE are rejected by trigger.
     async audit(row) {
       await db.run(
         `INSERT INTO admin_audit (id, operator_name, action, target_ref, result, ip_hash, created_at)

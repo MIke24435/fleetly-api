@@ -182,8 +182,8 @@ describe("v1 phase 1", { concurrency: false }, () => {
 
   it("migrates a fresh database and a previous-version database", async () => {
     const fresh = freshDb();
-    assert.equal(migrateDo(fresh, "lic-fresh"), 3);
-    assert.equal(currentVersion(fresh), 3);
+    assert.equal(migrateDo(fresh, "lic-fresh"), 4);
+    assert.equal(currentVersion(fresh), 4);
     const indexes = fresh.all(`SELECT name FROM sqlite_master WHERE type = 'index'`).map(row => row.name);
     for (const name of [
       "idx_tasks_status_created",
@@ -359,7 +359,7 @@ describe("v1 phase 1", { concurrency: false }, () => {
     assert.match(shown.text, /Tables only/);
 
     const health = await mcp(env, KEY_A, "health check:", {});
-    assert.match(health.text, /schema v3/);
+    assert.match(health.text, /schema v4/);
     const help = await mcp(env, KEY_A, "help:", {});
     assert.match(help.text, /quota board/);
     const setup = await mcp(env, KEY_A, "setup", {});
@@ -511,8 +511,11 @@ describe("v1 phase 1", { concurrency: false }, () => {
     await mcp(env, KEY_A, "reports", { action: "save", name: "Weekly", spec: "Show open tasks." });
     const sql = sqlOf(silos, created.body.license_id);
     const sealed = sql.all("SELECT request FROM tasks WHERE task_no = 1")[0].request;
+    const sealedName = sql.all("SELECT name FROM saved_reports")[0].name;
     assert.equal(String(sealed).startsWith("enc:"), true);
     assert.equal(String(sealed).includes("Keep me"), false);
+    assert.equal(String(sealedName).startsWith("enc:"), true);
+    assert.equal(String(sealedName).includes("Weekly"), false);
     const backup = exportLicense(sql);
     const zipped = exportZip(backup);
     assert.deepEqual(readZipJson(zipped), backup);
@@ -520,7 +523,9 @@ describe("v1 phase 1", { concurrency: false }, () => {
     sql.run(`DELETE FROM saved_reports`);
     restoreLicense(sql, backup);
     assert.equal(sql.all("SELECT request FROM tasks WHERE task_no = 1")[0].request, sealed);
-    assert.equal(sql.all("SELECT name FROM saved_reports")[0].name, "Weekly");
+    assert.equal(sql.all("SELECT name FROM saved_reports")[0].name, sealedName);
+    const loaded = await mcp(env, KEY_A, "reports", { action: "load", name: "Weekly" });
+    assert.match(loaded.text, /Weekly/);
     const listed = await mcp(env, KEY_A, "tasks", { action: "list" });
     assert.match(listed.text, /Keep me/);
   });

@@ -111,6 +111,25 @@ export async function makeEnv() {
   return { env, shared, sharedSql, kv, blobs, silos, fetches };
 }
 
+export async function attachNamedAdmin(env, key = ADMIN_KEY, name = "qa") {
+  if (!env.__testShared) {
+    const db = new DatabaseSync(":memory:");
+    env.__testShared = createShared(asyncSql(sqlFromNodeDatabase(db)));
+    await env.__testShared.migrate();
+  }
+  const hash = await sha256Hex(key);
+  const existing = await env.__testShared.getOperator(hash);
+  if (!existing) {
+    await env.__testShared.insertOperator({
+      name: name + "-" + hash.slice(0, 8),
+      key_hash: hash,
+      created_at: "2026-12-15T00:00:00.000Z",
+    });
+  }
+  if (!env.RL_ADMIN) env.RL_ADMIN = { async limit() { return { success: true }; } };
+  return env;
+}
+
 export function sqlOf(silos, licenseId) {
   const entry = silos.get(licenseId);
   if (!entry) return null;

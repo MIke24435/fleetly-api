@@ -6,7 +6,7 @@ import { secretsMatch, licenseEnding } from "../licensing.js";
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
 import { createShared } from "./shared.js";
-import { unwrapDataKey, sha256Hex, hmacHex, generateDataKey, wrapDataKey, randomBytes, bytesToB64, contentAad } from "./crypto.js";
+import { unwrapDataKey, sha256Hex, hmacHex, generateDataKey, wrapDataKey, randomBytes, bytesToB64, contentAad, stagingSecretRejected } from "./crypto.js";
 import { ulid } from "./ulid.js";
 import { blobsFromR2, blobsFromS3, encryptingBlobs } from "./blobs.js";
 import { kvFromBinding, readOpenCounts, formatOpenSummary, deleteOpenCounts } from "./counts.js";
@@ -101,14 +101,15 @@ export class LicenseSilo {
       await this.ready;
       if (body.license_id) {
         migrateDo(this.sql, body.license_id);
+        if (body.key_cleared) this.sql.run(`DELETE FROM settings WHERE key = 'wrapped_data_key'`);
         rememberLicense(this.sql, {
           id: body.license_id,
           plan_tier: body.plan_tier,
           channel: body.channel,
           internal: body.internal,
-          wrapped_data_key: body.wrapped_data_key,
+          wrapped_data_key: body.key_cleared ? null : body.wrapped_data_key,
           dek_version: body.dek_version || 1,
-        });
+        }, { allowShredded: body.op === "shred" || body.op === "sweep" });
       }
       const license = storedLicense(this.sql, {
         plan_tier: body.plan_tier,
@@ -139,7 +140,7 @@ export class LicenseSilo {
       }
       if (body.op === "sweep") {
         ctx.retentionDays = body.retention_days || RETENTION_FALLBACK_DAYS;
-        const swept = sweepLicense(ctx, { stuck: body.stuck !== false, retention: !!body.retention });
+        const swept = await sweepLicense(ctx, { stuck: body.stuck !== false, retention: !!body.retention });
         return siloJson({ ok: true, swept });
       }
       if (body.op === "page") {
@@ -258,7 +259,20 @@ function siloJson(data, status) {
   });
 }
 
+export async function adminIpAllowed(request, env) {
+  return allowRequest(request, env, "/api/v1/admin");
+}
+
+export async function recordLegacyAudit(request, env, operator, action, result) {
+  const shared = await ensureShared(env || {});
+  if (!shared) return;
+  await writeAudit(request, env, shared, operator || { name: "unknown" }, action, "", result);
+}
+
 export async function handleV1Request(request, env, deps) {
+  if (stagingSecretRejected(env)) {
+    return v1Json({ ok: false, error: "staging_secret_rejected" }, 503, { admin: true });
+  }
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const admin = path.startsWith("/api/v1/admin");
@@ -388,6 +402,7 @@ async function callSilo(env, auth, body) {
     channel: auth.channel,
     internal: !!auth.internal,
     wrapped_data_key: auth.wrapped_data_key || null,
+    key_cleared: !auth.wrapped_data_key,
     dek_version: auth.dek_version || 1,
     connection_id: auth.connection_id || null,
   });
@@ -485,24 +500,37 @@ async function shredLicense(request, env, shared) {
     await writeAudit(request, env, shared, operator.operator, "shred", licenseId, "v1_not_configured");
     return v1Json({ ok: false, error: "v1_not_configured" }, 503, { admin: true });
   }
-  await shared.setLicenseStatus(licenseId, "inactive");
+  let shredState = "start";
   try {
+    await shared.setLicenseStatus(licenseId, "inactive");
+    await shared.setShredState(licenseId, "deactivated");
+    shredState = "deactivated";
+    // Key destruction is next, before KV, residue, and R2. A later failure
+    // can be retried; the ciphertext is already unreadable.
+    await shared.clearWrappedKey(licenseId);
+    await shared.setShredState(licenseId, "key_cleared");
+    shredState = "key_cleared";
     const id = env.LICENSE_SILO.idFromName(licenseId);
     const stub = env.LICENSE_SILO.get(id);
     const response = await stub.fetch(new Request("https://silo.internal/shred", {
       method: "POST",
-      body: JSON.stringify({ op: "shred", license_id: licenseId }),
+      body: JSON.stringify({ op: "shred", license_id: licenseId, key_cleared: true }),
     }));
     const payload = await response.json();
     if (!payload.ok) throw new Error(payload.error || "shred_failed");
+    await shared.setShredState(licenseId, "silo");
+    shredState = "silo";
     await deleteOpenCounts(buildKv(env), licenseId);
+    await shared.setShredState(licenseId, "kv");
+    shredState = "kv";
     await shared.purgeLicenseResidue(licenseId);
-    await shared.clearWrappedKey(licenseId);
+    await shared.setShredState(licenseId, "done");
+    shredState = "done";
     await writeAudit(request, env, shared, operator.operator, "shred", licenseId, "ok");
-    return v1Json({ ok: true, shredded: true }, 200, { admin: true });
+    return v1Json({ ok: true, shredded: true, shred_state: "done" }, 200, { admin: true });
   } catch (err) {
     await writeAudit(request, env, shared, operator.operator, "shred", licenseId, "failed");
-    return v1Json({ ok: false, error: "shred_failed", shredded: false }, 500, { admin: true });
+    return v1Json({ ok: false, error: "shred_failed", shredded: false, shred_state: shredState }, 500, { admin: true });
   }
 }
 
@@ -664,30 +692,58 @@ export async function runSweeps(env, options) {
   const shared = await ensureShared(env || {});
   if (!shared || !env || !env.LICENSE_SILO) return { skipped: true };
   const opts = options || {};
-  const licenses = await shared.listActiveLicenseIds(50);
-  let swept = 0;
-  for (const row of licenses) {
-    const days = await shared.featureLimit(row.plan_tier, "retention.days", RETENTION_FALLBACK_DAYS);
-    const id = env.LICENSE_SILO.idFromName(row.id);
-    const stub = env.LICENSE_SILO.get(id);
-    await stub.fetch(new Request("https://silo.internal/sweep", {
-      method: "POST",
-      body: JSON.stringify({
-        op: "sweep",
-        license_id: row.id,
-        plan_tier: row.plan_tier,
-        channel: row.channel,
-        internal: !!row.internal,
-        wrapped_data_key: row.wrapped_data_key,
-        dek_version: row.dek_version || 1,
-        stuck: opts.stuck !== false,
-        retention: !!opts.retention,
-        retention_days: days,
-      }),
-    }));
-    swept += 1;
+  const pageSize = 50;
+  let after = "";
+  let licenses = 0;
+  let pages = 0;
+  let failed = 0;
+  let stuck = 0;
+  let warned = 0;
+  let expired = 0;
+  let blobs = 0;
+  for (;;) {
+    const rows = await shared.listLicensesPage(after, pageSize);
+    if (!rows.length) break;
+    pages += 1;
+    for (const row of rows) {
+      after = row.id;
+      licenses += 1;
+      try {
+        const days = await shared.featureLimit(row.plan_tier, "retention.days", RETENTION_FALLBACK_DAYS);
+        const id = env.LICENSE_SILO.idFromName(row.id);
+        const stub = env.LICENSE_SILO.get(id);
+        const response = await stub.fetch(new Request("https://silo.internal/sweep", {
+          method: "POST",
+          body: JSON.stringify({
+            op: "sweep",
+            license_id: row.id,
+            plan_tier: row.plan_tier,
+            channel: row.channel,
+            internal: !!row.internal,
+            wrapped_data_key: row.wrapped_data_key,
+            key_cleared: !row.wrapped_data_key,
+            dek_version: row.dek_version || 1,
+            stuck: opts.stuck !== false,
+            retention: !!opts.retention,
+            retention_days: days,
+          }),
+        }));
+        const payload = await response.json();
+        const swept = payload && payload.swept ? payload.swept : {};
+        stuck += Number(swept.stuck || 0);
+        warned += Number(swept.warned || 0);
+        expired += Number(swept.expired || 0);
+        blobs += Number(swept.blobs || 0);
+        if (!payload || !payload.ok) failed += 1;
+      } catch (err) {
+        failed += 1;
+      }
+    }
+    if (rows.length < pageSize) break;
   }
-  return { swept };
+  const counts = { licenses, pages, failed, stuck, warned, expired, blobs };
+  console.log(JSON.stringify({ event: "sweep_complete", ...counts }));
+  return { swept: licenses, ...counts };
 }
 
 export async function markLicenseInactive(env, key, status) {

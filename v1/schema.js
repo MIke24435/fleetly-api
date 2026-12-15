@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const TABLES = new Set([
   "tasks",
@@ -163,10 +163,19 @@ const V3 = [
   `ALTER TABLE tasks ADD COLUMN retention_warned INTEGER`,
 ];
 
+// name_hash is the lookup key for sealed report and query names.
+const V4 = [
+  `ALTER TABLE saved_reports ADD COLUMN name_hash TEXT`,
+  `ALTER TABLE saved_queries ADD COLUMN name_hash TEXT`,
+  `CREATE INDEX IF NOT EXISTS idx_saved_reports_name_hash ON saved_reports(name_hash)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_queries_name_hash ON saved_queries(name_hash)`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
   { version: 3, statements: V3 },
+  { version: 4, statements: V4 },
 ];
 
 export function ensureMeta(sql) {
