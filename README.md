@@ -11,6 +11,36 @@ Skill content is embedded in `worker.js` (seeded from the Fleet Skills
 registry). License keys live in KV as `license:<KEY>` →
 `{"email","status":"active","created"}`. Deploys automatically on push.
 
+## Update send log
+
+`update_send_parts` (D1 binding `DB`) records each part of an update email.
+`recipient` is the coordinator inbox address, so the table holds personal
+data. It does not store the license key. `license_key_hash` is the SHA-256
+of that key. `update_licenses` records that hash, the coordinator address, and
+`status = active` for licenses a send is about to mail. Revoke, refund,
+and shred delete that row and call `purgeUpdateSendsForLicense`. A send
+does not write inactive licenses back. Rows for a recipient are kept when
+another active license still uses that coordinator address. Each license
+has its own batch, even when two share an inbox. The guard is that D1
+query. It does not scan KV. If the purge throws, revoke still succeeds:
+the failure is logged as `update_send_purge_failed` with an 8-character
+key prefix and retried on a later revoke or send.
+
+A part's 24 hour stuck clock is `first_attempt_at`, set on the first claim.
+A lease takeover refreshes `claimed_at` only. Crossing that threshold logs
+`update_part_stuck` with no email address. A stuck or in-flight part stops
+that license's later parts and the run continues with the other licenses.
+`POST /api/admin/update-part` re-queues a stuck or failed part, or a
+sending part already past 24 hours, and can mark a part `abandoned`. A
+live sending lease is not re-queued. Abandoned is terminal: it is reported
+on `abandoned` and does not keep the batch in `incomplete`. The clear route
+writes `admin_audit.target_ref` as `batch_id:part`.
+
+`POST /api/admin/send-updates` uses the same named operator key as
+`/api/v1/admin` (`x-admin-key`). `x-admin-secret` does not authorize it.
+`RL_ADMIN` is required. A missing limiter fails closed. Each call writes
+an `admin_audit` row on the v1 audit chain.
+
 ## Fleetly V1 server
 
 The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.

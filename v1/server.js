@@ -3,6 +3,7 @@
 // Tool arguments never select the license.
 
 import { secretsMatch, licenseEnding } from "../licensing.js";
+import { clearPurgeRetry, coordinatorUsedByActiveLicense, forgetUpdateLicense, getUpdateLicense, purgeUpdateSendsForLicense } from "../update-sends.js";
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
 import { createShared } from "./shared.js";
@@ -322,10 +323,13 @@ export async function adminIpAllowed(request, env) {
   return allowRequest(request, env, "/api/v1/admin");
 }
 
-export async function recordLegacyAudit(request, env, operator, action, result) {
+export async function recordLegacyAudit(request, env, operator, action, result, targetRef) {
   const shared = await ensureShared(env || {});
   if (!shared) return;
-  await writeAudit(request, env, shared, operator || { name: "unknown" }, action, "", result);
+  await writeAudit(
+    request, env, shared, operator || { name: "unknown" }, action, targetRef || "", result,
+    targetRef ? { rawTarget: true } : undefined,
+  );
 }
 
 export async function handleV1Request(request, env, deps) {
@@ -603,6 +607,20 @@ async function shredLicense(request, env, shared) {
     await shared.setShredState(licenseId, "kv");
     shredState = "kv";
     await shared.purgeLicenseResidue(licenseId);
+    if (env.DB) {
+      const hashes = await shared.keyHashesForLicense(licenseId);
+      for (const hash of hashes) {
+        const contact = await getUpdateLicense(env.DB, hash);
+        const emails = [contact && contact.email, contact && contact.coordinator_email].filter(Boolean);
+        await forgetUpdateLicense(env.DB, hash);
+        await purgeUpdateSendsForLicense(env.DB, {
+          license_key_hash: hash,
+          emails,
+          emailUsedByActiveLicense: (email) => coordinatorUsedByActiveLicense(env.DB, email, hash),
+        });
+        await clearPurgeRetry(env.DB, hash);
+      }
+    }
     await shared.setShredState(licenseId, "done");
     shredState = "done";
     await writeAudit(request, env, shared, operator.operator, "shred", licenseId, "ok");
@@ -711,7 +729,11 @@ async function hitLimit(env, name, key) {
 
 async function allowRequest(request, env, path) {
   const ip = "ip:" + clientIp(request);
-  if (path.startsWith("/api/v1/admin")) return hitLimit(env, "RL_ADMIN", ip);
+  if (path.startsWith("/api/v1/admin")) {
+    const limiter = env && env.RL_ADMIN;
+    if (!limiter || typeof limiter.limit !== "function") return false;
+    return hitLimit(env, "RL_ADMIN", ip);
+  }
   if (path === "/mcp" || path.startsWith("/api/v1") || path.startsWith("/app/")) {
     if (!(await hitLimit(env, "RL_BEARER", ip))) return false;
     const token = credentialFrom(request);
@@ -770,11 +792,12 @@ async function revokeOperator(request, env, shared) {
   return v1Json({ ok: true, revoked: changes > 0 }, 200, { admin: true });
 }
 
-async function writeAudit(request, env, shared, operator, action, licenseId, result) {
+async function writeAudit(request, env, shared, operator, action, licenseId, result, options) {
   const pepper = env && env.METRICS_PEPPER;
-  const target = licenseId
-    ? (pepper ? await hmacHex(pepper, licenseId) : licenseId)
-    : null;
+  const raw = options && options.rawTarget && licenseId;
+  const target = raw
+    ? String(licenseId)
+    : (licenseId ? (pepper ? await hmacHex(pepper, licenseId) : licenseId) : null);
   const ip = clientIp(request);
   const ipHash = pepper ? await hmacHex(pepper, "ip:" + ip) : await sha256Hex("ip:" + ip);
   await shared.audit({

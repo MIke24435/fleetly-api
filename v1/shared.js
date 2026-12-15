@@ -438,6 +438,14 @@ export function createShared(db, options) {
       return Number(result.changes || 0);
     },
 
+    async keyHashesForLicense(licenseId) {
+      const rows = await db.all(
+        `SELECT key_hash FROM api_keys WHERE license_id = ? AND kind = 'license_key'`,
+        [licenseId],
+      );
+      return rows.map(row => row.key_hash).filter(Boolean);
+    },
+
     async revokeConnectionKeys(licenseId, connectionId) {
       await db.run(
         `UPDATE api_keys SET status = 'retired'

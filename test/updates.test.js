@@ -1,22 +1,42 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { before, describe, it } from "node:test";
 import worker from "../worker.js";
+import {
+  coordinatorUsedByActiveLicense,
+  ensureUpdateSendSchema,
+  forgetUpdateLicense,
+  purgeUpdateSendsForLicense,
+  rememberUpdateLicense,
+} from "../update-sends.js";
 import {
   MEMBERSHIP_REQUIRED_NOTE,
   REGISTRY_DB_MISMATCH,
   REGISTRY_QUERY_DB,
-  UPDATE_BEGIN,
-  UPDATE_END,
+  UPDATE_EMAIL_MAX_CHARS,
+  UPDATES_FROM,
+  UPDATES_RECEIPTS_TO,
+  UpdateTooLargeError,
+  UpdatesFromError,
+  batchIdFor,
+  changesForItems,
   contentVersion,
   diffForLicense,
   entitlementCutoff,
   isKbRowIncluded,
   isMembershipGated,
   kbFromContentPage,
+  hashUpdateBatch,
+  sha256Hex,
   licenseEnding,
+  licenseLast5,
+  nextFleetlyVersion,
   nextVersionMap,
-  parseMachineBlock,
+  parseUpdateBody,
+  pinnedUpdatesFrom,
   renderUpdateEmail,
+  splitUpdateItems,
   isRetiredRegistryRow,
   legacyTriggerToSlug,
   PREEXISTING_SKILL_ADDED,
@@ -25,7 +45,7 @@ import {
   templateTriggerFor,
   triggerToSlug,
 } from "../updates.js";
-import { ADMIN_KEY, attachNamedAdmin } from "../v1/harness.js";
+import { attachNamedAdmin } from "../v1/harness.js";
 
 const KEY = "FL-HELLO-WXYZ";
 const OTHER = "FL-OTHER-ABCD";
@@ -56,12 +76,43 @@ function memoryKv() {
   };
 }
 
+function memoryD1() {
+  const db = new DatabaseSync(":memory:");
+  const api = {
+    prepare(sql) {
+      const run = (params) => db.prepare(sql).run(...params);
+      const all = (params) => db.prepare(sql).all(...params);
+      const first = (params) => db.prepare(sql).get(...params) ?? null;
+      return {
+        bind(...params) {
+          return {
+            async run() {
+              const info = run(params);
+              return { success: true, meta: { changes: info && info.changes || 0 } };
+            },
+            async all() { return { results: all(params) }; },
+            async first() { return first(params); },
+          };
+        },
+        async run() {
+          const info = run([]);
+          return { success: true, meta: { changes: info && info.changes || 0 } };
+        },
+        async all() { return { results: all([]) }; },
+        async first() { return first([]); },
+      };
+    },
+  };
+  return api;
+}
+
 function testEnv(kv, extra = {}) {
   return Object.assign({
     LICENSES: kv,
     ADMIN_SECRET: "s3cret",
     RESEND_API_KEY: "re_test",
     NOTION_TOKEN: "ntn_test",
+    DB: memoryD1(),
   }, extra);
 }
 
@@ -72,15 +123,19 @@ function rich(text) {
   return { rich_text: [{ plain_text: text }] };
 }
 
+const NAMED_ADMIN_KEY = "named-operator-key";
+
+function namedAdmin(extra) {
+  return Object.assign({ "x-admin-key": NAMED_ADMIN_KEY }, extra || {});
+}
+
 async function post(env, path, body, headers) {
   const hdrs = Object.assign({ "Content-Type": "application/json" }, headers || {});
-  if (String(path).startsWith("/api/admin")) {
-    await attachNamedAdmin(env, ADMIN_KEY);
-    const secret = hdrs["x-admin-secret"] || hdrs["X-Admin-Secret"];
-    if (secret === env.ADMIN_SECRET) hdrs["x-admin-key"] = ADMIN_KEY;
-    else if (secret && !hdrs["x-admin-key"]) hdrs["x-admin-key"] = "not-a-named-admin-key";
-    delete hdrs["x-admin-secret"];
-    delete hdrs["X-Admin-Secret"];
+  if (hdrs["x-admin-key"]) {
+    await attachNamedAdmin(env, hdrs["x-admin-key"]);
+    if (path === "/api/admin/send-updates" && env.LICENSES && !(await env.LICENSES.get("updates-release-version"))) {
+      await env.LICENSES.put("updates-release-version", "1.3.0");
+    }
   }
   return worker.fetch(new Request("https://api.fleetlybots.com" + path, {
     method: "POST",
@@ -462,8 +517,39 @@ describe("last-sent diffing", () => {
   });
 });
 
+function assertApplyUpdateMail(mail, updateId) {
+  assert.equal(UPDATES_FROM, "updates@fleetlybots.com");
+  assert.match(mail.subject, /^\[Fleetly Update v\d+\.\d+\.\d+\] FU-\d{8}-\d{2}$/);
+  assert.equal(mail.subject, "[Fleetly Update v" + mail.fleetly_update + "] " + updateId);
+  const parts = mail.text.split("\n\n");
+  assert.equal(parts.length, 2);
+  assert.equal(parts[0].includes("\n"), false);
+  const parsed = parseUpdateBody(mail.text);
+  assert.deepEqual(parsed, JSON.parse(parts[1]));
+  assert.equal(parsed.fleetly_update, mail.fleetly_update);
+  assert.match(parsed.fleetly_update, /^\d+\.\d+\.\d+$/);
+  assert.equal(parsed.update_id, updateId);
+  assert.equal(parsed.count, parsed.changes.length);
+  assert.equal(parts[0], "Fleetly skill update " + updateId + ": " + parsed.count
+    + " skills updated. Part " + parsed.part + " of " + parsed.parts_total + ".");
+  assert.equal(typeof parsed.part, "number");
+  assert.equal(typeof parsed.parts_total, "number");
+  assert.equal(typeof parsed.batch_id, "string");
+  assert.equal(parsed.batch_id.length, 32);
+  assert.equal(typeof parsed.batch_hash, "string");
+  assert.equal(parsed.batch_hash.length, 64);
+  assert.equal(typeof parsed.count, "number");
+  assert.equal(typeof parsed.fleetly_update, "string");
+  assert.equal(typeof parsed.update_id, "string");
+  assert.equal(typeof parsed.license_last5, "string");
+  assert.equal(Object.prototype.hasOwnProperty.call(mail, "html"), false);
+  return parsed;
+}
+
 describe("email rendering", () => {
-  const rendered = renderUpdateEmail({
+  let rendered;
+  before(async () => {
+    rendered = await renderUpdateEmail({
     updateId: "FU-20261015-01",
     date: "2026-10-15",
     licenseKey: KEY,
@@ -501,54 +587,99 @@ describe("email rendering", () => {
         membership_required: false,
       },
     ],
+    });
   });
 
-  it("uses the spec subject, header, and machine block", () => {
-    assert.equal(rendered.subject, "[Fleetly Update] FU-20261015-01 · 3 changes, 1 membership-required");
-    assert.match(rendered.text, /Product: Fleetly/);
-    assert.match(rendered.text, /Update: FU-20261015-01/);
-    assert.match(rendered.text, /Date: 2026-10-15/);
-    assert.match(rendered.text, /Key ending: WXYZ/);
-    assert.match(rendered.text, /Membership: none/);
-    assert.match(rendered.text, /Changes: 3/);
-    assert.match(rendered.text, /Membership-required: 1/);
-    assert.ok(rendered.text.includes(UPDATE_BEGIN));
-    assert.ok(rendered.text.includes(UPDATE_END));
-    assert.match(rendered.text, /To stop these Fleetly update emails, open https:\/\/api.fleetlybots.com\/api\/updates\/unsubscribe\?token=abc123/);
+  it("uses the apply-update subject, note line, and JSON body", () => {
+    assert.equal(nextFleetlyVersion(["1.3", "1.0", "3"]), "1.3.1");
+    assert.equal(rendered.subject, "[Fleetly Update v1.3.1] FU-20261015-01");
+    assert.equal(rendered.fleetly_update, "1.3.1");
+    const parsed = assertApplyUpdateMail(rendered, "FU-20261015-01");
+    assert.equal(parsed.count, 3);
+    assert.equal(parsed.license_last5, licenseLast5(KEY));
+    assert.equal(parsed.license_last5, "-WXYZ");
+    assert.equal(parsed.receipts_to, UPDATES_RECEIPTS_TO);
+    assert.equal(rendered.text.includes("=== BEGIN FLEETLY UPDATE"), false);
+    assert.equal(rendered.text.includes("Key ending:"), false);
+    assert.equal(rendered.text.includes("unsubscribe"), false);
   });
 
   it("never includes the full license key", () => {
     assert.equal(licenseEnding(KEY), "WXYZ");
-    const blob = rendered.subject + "\n" + rendered.text + "\n" + rendered.html;
+    assert.equal(licenseLast5(KEY), "-WXYZ");
+    const blob = rendered.subject + "\n" + rendered.text;
     assert.equal(blob.includes(KEY), false);
     assert.equal(blob.includes("FL-HELLO"), false);
     assert.equal(blob.includes("HELLO-WXYZ"), false);
-    assert.ok(blob.includes("WXYZ"));
+    assert.ok(blob.includes("-WXYZ"));
   });
 
-  it("puts the template trigger and the full new text in the machine block", () => {
-    const machine = parseMachineBlock(rendered.text);
-    assert.equal(machine.license_ending, "WXYZ");
-    assert.equal(machine.membership_required, 1);
-    const skill = machine.items.find(item => item.match === "my tasks:");
-    assert.equal(skill.action, "update");
-    assert.equal(skill.old_version, "1.2");
-    assert.equal(skill.new_version, "1.3");
-    assert.match(skill.text, /list the open work/);
-    assert.equal(JSON.stringify(machine).includes("my-tasks"), false);
-    const gated = machine.items.find(item => item.match === "clean:");
+  it("puts the template trigger and the full new text in the JSON changes", () => {
+    const parsed = parseUpdateBody(rendered.text);
+    assert.equal(parsed.license_last5, "-WXYZ");
+    const skill = parsed.changes.find(item => item.item === "my tasks:");
+    assert.equal(skill.action, "replace");
+    assert.equal(skill.version, "1.3");
+    assert.equal(skill.membership_required, false);
+    assert.match(skill.content, /list the open work/);
+    assert.match(skill.content, /<b>phone<\/b>/);
+    assert.equal(JSON.stringify(parsed).includes("my-tasks"), false);
+    const gated = parsed.changes.find(item => item.item === "clean:");
+    assert.equal(gated.action, "add");
     assert.equal(gated.membership_required, true);
     assert.equal(gated.note, MEMBERSHIP_REQUIRED_NOTE);
-    assert.equal(Object.prototype.hasOwnProperty.call(gated, "text"), false);
+    assert.equal(gated.content, "");
     assert.equal(rendered.text.includes("GATED_SECRET_INSTRUCTIONS"), false);
-    const article = machine.items.find(item => item.type === "kb");
-    assert.equal(article.match, "Reset a license");
-    assert.equal(article.text, "Ask for the last four characters only.");
+    const article = parsed.changes.find(item => item.type === "kb");
+    assert.equal(article.item, "Reset a license");
+    assert.equal(article.action, "add");
+    assert.equal(article.content, "Ask for the last four characters only.");
   });
 
-  it("keeps the machine block intact when the new text contains the markers", () => {
-    const noisy = "line one\n" + UPDATE_BEGIN + "\n" + UPDATE_END + "\nstill the instruction";
-    const mail = renderUpdateEmail({
+  it("retires a deprecated skill without sending its old text", async () => {
+    const mail = await renderUpdateEmail({
+      updateId: "FU-20261015-03",
+      licenseKey: KEY,
+      fleetlyUpdate: "1.3.1",
+      items: [{
+        type: "skill", match: "archive:", action: "deprecate",
+        old_version: "1.2", new_version: null, text: "SECRET_OLD_TEXT",
+        membership_required: false,
+      }],
+    });
+    const parsed = parseUpdateBody(mail.text);
+    assert.equal(parsed.changes[0].action, "remove");
+    assert.equal(parsed.changes[0].item, "archive:");
+    assert.equal(parsed.changes[0].content, "");
+    assert.equal(parsed.changes[0].version, "1.2");
+    assert.equal(mail.text.includes("SECRET_OLD_TEXT"), false);
+  });
+
+  it("round-trips a built update through the item/content/remove parser", async () => {
+    const mail = await renderUpdateEmail({
+      updateId: "FU-20261215-02",
+      licenseKey: "FL-HELLO-a211a",
+      fleetlyUpdate: "7.0.0",
+      items: [
+        { type: "skill", match: "fleet:", action: "update", new_version: "1.4", text: "When the user says fleet: list the roster.", membership_required: false },
+        { type: "skill", match: "clean:", action: "add", new_version: "1.0", text: null, membership_required: true },
+        { type: "skill", match: "archive:", action: "deprecate", old_version: "1.2", text: "old", membership_required: false },
+      ],
+    });
+    const applied = parseSkillChanges(mail.text);
+    assert.deepEqual(applied, [
+      { action: "replace", item: "fleet:", content: "When the user says fleet: list the roster." },
+      { action: "add", item: "clean:", content: "" },
+      { action: "remove", item: "archive:", content: "" },
+    ]);
+    assert.equal(mail.text.includes("\"trigger\""), false);
+    assert.equal(mail.text.includes("\"instructions\""), false);
+    assert.equal(mail.text.includes("\"retire\""), false);
+  });
+
+  it("keeps instruction text intact when it contains newlines", async () => {
+    const noisy = "line one\n=== BEGIN FLEETLY UPDATE v1 ===\n=== END FLEETLY UPDATE v1 ===\nstill the instruction";
+    const mail = await renderUpdateEmail({
       updateId: "FU-20261015-01",
       date: "2026-10-15",
       licenseKey: KEY,
@@ -559,14 +690,15 @@ describe("email rendering", () => {
         text: noisy,
       }],
     });
-    const machine = parseMachineBlock(mail.text);
-    assert.equal(machine.items[0].text, noisy);
+    const parsed = parseUpdateBody(mail.text);
+    assert.equal(parsed.changes[0].content, noisy);
+    assert.equal(parsed.changes[0].action, "replace");
   });
 
-  it("escapes HTML and refuses to render a body that contains the full key", () => {
-    assert.match(rendered.html, /&lt;b&gt;phone&lt;\/b&gt;/);
-    assert.equal(rendered.html.includes("<b>"), false);
-    assert.throws(() => renderUpdateEmail({
+  it("sends text only and refuses a body that contains the full key", async () => {
+    assert.equal(Object.prototype.hasOwnProperty.call(rendered, "html"), false);
+    assert.match(parseUpdateBody(rendered.text).changes[0].content, /<b>phone<\/b>/);
+    await assert.rejects(() => renderUpdateEmail({
       updateId: "FU-20261015-01",
       date: "2026-10-15",
       licenseKey: KEY,
@@ -579,18 +711,238 @@ describe("email rendering", () => {
     }));
   });
 
-  it("labels an active membership", () => {
-    const mail = renderUpdateEmail({
+  it("stamps a version higher than an active membership's skill versions", async () => {
+    const mail = await renderUpdateEmail({
       updateId: "FU-20261015-02",
       date: "2026-10-15",
       licenseKey: KEY,
       plan: "membership",
-      items: [],
+      fleetlyUpdate: "7.0.0",
+      items: [{
+        type: "skill", match: "fleet:", action: "replace",
+        version: "1.4", membership_required: false,
+        text: "When the user says fleet: list the roster.",
+      }],
     });
-    assert.match(mail.text, /Membership: active/);
+    const parsed = assertApplyUpdateMail(mail, "FU-20261015-02");
+    assert.equal(parsed.fleetly_update, "7.0.0");
+    assert.equal(parsed.changes[0].version, "1.4");
+    assert.equal(parsed.changes[0].action, "replace");
     assert.equal(mail.text.includes(KEY), false);
   });
 });
+
+describe("update email splitting", () => {
+  const fakeKey = "FL-HELLO-a211a";
+
+  function longChange(n, instructions) {
+    return {
+      storageKey: "skill:skill-" + n,
+      type: "skill",
+      match: "skill " + n + ":",
+      action: "update",
+      old_version: "1.0",
+      new_version: "1.4",
+      text: instructions,
+      membership_required: false,
+    };
+  }
+
+  it("bumps above the highest Fleetly skill version and ignores content hashes", () => {
+    assert.equal(nextFleetlyVersion(["1.4", "1.10", "h00a1b2c3", "retired"]), "1.10.1");
+    assert.equal(nextFleetlyVersion(["6.2.5", "1.4.9"]), "6.2.6");
+    assert.equal(nextFleetlyVersion(["v7.0.0"]), "7.0.1");
+    assert.equal(nextFleetlyVersion([]), "1.0.0");
+  });
+
+  it("splits a 32-change update of about 90k characters and keeps apply update last", async () => {
+    const filler = "When the user says skill: follow this instruction. ".repeat(56);
+    assert.ok(filler.length > 2500);
+    const items = [];
+    items.push({
+      storageKey: "skill:apply-update",
+      type: "skill",
+      match: "apply update",
+      action: "update",
+      old_version: "1.3",
+      new_version: "1.4",
+      text: "Apply the Fleetly update email that just arrived.",
+      membership_required: false,
+    });
+    for (let n = 1; n <= 31; n++) items.push(longChange(n, filler + " item " + n));
+
+    const whole = await renderUpdateEmail({
+      updateId: "FU-20261215-01",
+      licenseKey: fakeKey,
+      fleetlyUpdate: "7.0.0",
+      items: items,
+    });
+    assert.ok(whole.text.length > 85000 && whole.text.length < 100000, "got " + whole.text.length);
+    assert.ok(whole.text.length > UPDATE_EMAIL_MAX_CHARS);
+
+    const groups = await splitUpdateItems(items, {
+      licenseKey: fakeKey,
+      fleetlyUpdate: "7.0.0",
+    });
+    assert.ok(groups.length >= 3, "parts " + groups.length);
+    assert.equal(groups.reduce((n, group) => n + group.length, 0), 32);
+    const batchChanges = changesForItems(groups.flat());
+    const batchHash = await hashUpdateBatch(batchChanges);
+    const batchId = await batchIdFor("buyer@example.com", batchHash);
+    const mails = [];
+    for (let index = 0; index < groups.length; index++) {
+      mails.push(await renderUpdateEmail({
+        updateId: "FU-20261215-" + String(index + 1).padStart(2, "0"),
+        licenseKey: fakeKey,
+        recipient: "buyer@example.com",
+        fleetlyUpdate: "7.0.0",
+        items: groups[index],
+        part: index + 1,
+        partsTotal: groups.length,
+        batchId: batchId,
+        batchHash: batchHash,
+        batchChanges: batchChanges,
+      }));
+    }
+    const seen = [];
+    const parsedParts = [];
+    mails.forEach((mail, index) => {
+      const updateId = "FU-20261215-" + String(index + 1).padStart(2, "0");
+      const parsed = assertApplyUpdateMail(mail, updateId);
+      parsedParts.push(parsed);
+      assert.equal(mail.text.length <= UPDATE_EMAIL_MAX_CHARS, true, mail.text.length);
+      assert.equal(parsed.fleetly_update, "7.0.0");
+      assert.equal(parsed.license_last5, "a211a");
+      assert.equal(parsed.part, index + 1);
+      assert.equal(parsed.parts_total, groups.length);
+      assert.equal(parsed.batch_id, batchId);
+      assert.equal(parsed.batch_hash, batchHash);
+      assert.equal(parsed.count, groups[index].length);
+      assert.equal(parsed.changes.length, groups[index].length);
+      assert.match(mail.text, new RegExp("Part " + (index + 1) + " of " + groups.length));
+      const payload = { from: UPDATES_FROM, subject: mail.subject, text: mail.text };
+      assert.equal(payload.from, "updates@fleetlybots.com");
+      assert.equal(JSON.parse(mail.text.split("\n\n")[1]).update_id, updateId);
+      for (const change of parsed.changes) seen.push(change.item);
+      const applyAt = parsed.changes.findIndex(change => change.item === "apply update");
+      if (index < mails.length - 1) assert.equal(applyAt, -1);
+      else {
+        assert.equal(applyAt, parsed.changes.length - 1);
+        assert.equal(parsed.changes[applyAt].action, "replace");
+        assert.equal(parsed.changes[applyAt].version, "1.4");
+      }
+    });
+    const joined = parsedParts.flatMap(part => part.changes);
+    assert.equal(await hashUpdateBatch(joined), batchHash);
+    assert.equal(seen.filter(trigger => trigger === "apply update").length, 1);
+    for (let n = 1; n <= 31; n++) assert.ok(seen.includes("skill " + n + ":"));
+    assert.equal(mailHigher(mails[0].fleetly_update, "1.4"), true);
+  });
+
+  it("fails when one change cannot fit in a single email", async () => {
+    const huge = "x".repeat(UPDATE_EMAIL_MAX_CHARS);
+    await assert.rejects(() => splitUpdateItems([
+      longChange(1, huge),
+    ], { licenseKey: fakeKey, fleetlyUpdate: "7.0.0" }), UpdateTooLargeError);
+    try {
+      await splitUpdateItems([longChange(1, huge)], { licenseKey: fakeKey, fleetlyUpdate: "7.0.0" });
+      assert.fail("expected a throw");
+    } catch (e) {
+      assert.equal(e.code, "change_too_large");
+      assert.match(e.message, /40000/);
+      assert.equal(e.trigger, "skill 1:");
+    }
+  });
+
+  it("leaves a short update in one email with apply update still included", async () => {
+    const items = [
+      longChange(1, "When the user says skill 1: do the small thing."),
+      {
+        storageKey: "skill:apply-update",
+        type: "skill",
+        match: "apply update",
+        action: "update",
+        old_version: "1.3",
+        new_version: "1.4",
+        text: "Apply the newest Fleetly update.",
+        membership_required: false,
+      },
+    ];
+    const groups = await splitUpdateItems(items, { licenseKey: fakeKey, fleetlyUpdate: "7.0.1" });
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0][1].match, "apply update");
+  });
+
+  it("pins the from address and rejects a display name", () => {
+    assert.equal(pinnedUpdatesFrom(undefined), "updates@fleetlybots.com");
+    assert.equal(pinnedUpdatesFrom(""), "updates@fleetlybots.com");
+    assert.equal(pinnedUpdatesFrom("  updates@fleetlybots.com  "), "updates@fleetlybots.com");
+    assert.throws(() => pinnedUpdatesFrom("Fleetly Updates <updates@fleetlybots.com>"), UpdatesFromError);
+    assert.throws(() => pinnedUpdatesFrom("Updates <updates@fleetlybots.com>"), UpdatesFromError);
+  });
+
+  it("keeps the send-log migration additive", async () => {
+    const file = readFileSync(new URL("../migrations/0001_update_send_parts.sql", import.meta.url), "utf8");
+    const sql = file.replace(/--.*$/gm, "");
+    assert.match(file, /CREATE TABLE IF NOT EXISTS update_send_parts/);
+    assert.match(file, /CREATE INDEX IF NOT EXISTS update_send_parts_incomplete/);
+    assert.match(sql, /'sending'/);
+    assert.match(sql, /claimed_by/);
+    assert.match(sql, /license_key_hash/);
+    assert.match(sql, /first_attempt_at/);
+    assert.match(sql, /'abandoned'/);
+    assert.equal(/\bDROP\b/i.test(sql), false);
+    assert.equal(/\bDELETE\b/i.test(sql), false);
+    assert.equal(/\bALTER\b/i.test(sql), false);
+    const contacts = readFileSync(new URL("../migrations/0002_update_license_contacts.sql", import.meta.url), "utf8");
+    const contactSql = contacts.replace(/--.*$/gm, "");
+    assert.match(contactSql, /CREATE TABLE IF NOT EXISTS update_licenses/);
+    assert.match(contactSql, /CREATE TABLE IF NOT EXISTS update_purge_retries/);
+    assert.equal(/\bDROP\b/i.test(contactSql), false);
+    assert.equal(/\bDELETE\b/i.test(contactSql), false);
+    assert.equal(/\bALTER\b/i.test(contactSql), false);
+    const fresh = new DatabaseSync(":memory:");
+    fresh.exec(contactSql);
+    const created = fresh.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('update_licenses', 'update_purge_retries') ORDER BY name"
+    ).all();
+    assert.deepEqual(created.map(row => row.name), ["update_licenses", "update_purge_retries"]);
+    const db = memoryD1();
+    await ensureUpdateSendSchema(db);
+    await ensureUpdateSendSchema(db);
+    const tables = await db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'update_send_parts'"
+    ).all();
+    assert.equal(tables.results.length, 1);
+  });
+});
+
+function parseSkillChanges(text) {
+  const body = parseUpdateBody(text);
+  if (!body || !Array.isArray(body.changes)) throw new Error("update JSON did not parse");
+  if (body.count !== body.changes.length) throw new Error("count does not match changes");
+  return body.changes.map(change => {
+    if (typeof change.item !== "string" || !change.item) throw new Error("change is missing item");
+    if (typeof change.content !== "string") throw new Error("change is missing content");
+    if (change.action !== "replace" && change.action !== "add" && change.action !== "remove") {
+      throw new Error("change action is not replace, add, or remove");
+    }
+    if (Object.prototype.hasOwnProperty.call(change, "trigger")) throw new Error("change still uses trigger");
+    if (Object.prototype.hasOwnProperty.call(change, "instructions")) throw new Error("change still uses instructions");
+    return { action: change.action, item: change.item, content: change.content };
+  });
+}
+
+function mailHigher(version, than) {
+  const parse = (value) => String(value).split(".").map(Number);
+  const a = parse(version);
+  const b = parse(than);
+  while (b.length < 3) b.push(0);
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
 
 describe("endpoints", () => {
   it("registers a coordinator idempotently and rejects a bad license", async () => {
@@ -668,12 +1020,11 @@ describe("endpoints", () => {
     await kv.put("updates-unsub:tok-1", KEY);
     let fetches = 0;
     const env = testEnv(kv, { fetch: async () => { fetches += 1; throw new Error("should not send"); } });
+    await attachNamedAdmin(env, NAMED_ADMIN_KEY);
     const denied = await post(env, "/api/admin/send-updates", {});
     assert.equal(denied.status, 401);
 
-    const preview = await post(env, "/api/admin/send-updates", { date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const preview = await post(env, "/api/admin/send-updates", { date: "2026-10-15" }, namedAdmin());
     assert.equal(preview.status, 200);
     const body = await preview.json();
     assert.equal(body.dry_run, true);
@@ -681,24 +1032,26 @@ describe("endpoints", () => {
     assert.equal(body.sent, 0);
     assert.equal(fetches, 0);
     assert.equal(await kv.get("updates-seq:20261015"), null);
+    assert.equal(await kv.get("updates-release-version"), "1.3.0");
     assert.equal(await kv.get("updates-sent:" + KEY), null);
     assert.equal(body.emails.length, 1);
     assert.equal(body.emails[0].to, "coord@example.com");
-    assert.equal(body.emails[0].subject, "[Fleetly Update] FU-20261015-01 · 2 changes, 1 membership-required");
+    assert.equal(body.fleetly_update, "1.3.1");
+    assert.equal(body.emails[0].subject, "[Fleetly Update v1.3.1] FU-20261015-01");
     const blob = JSON.stringify(body);
     assert.equal(blob.includes(KEY), false);
     assert.equal(blob.includes("FL-HELLO"), false);
-    assert.match(body.emails[0].text, /Key ending: WXYZ/);
-    assert.match(body.emails[0].text, /my tasks:/);
+    assert.equal(body.emails[0].html, undefined);
+    const parsed = parseUpdateBody(body.emails[0].text);
+    assert.equal(parsed.license_last5, "-WXYZ");
+    assert.equal(parsed.count, 2);
+    assert.match(parsed.changes.find(item => item.item === "my tasks:").content, /open work/);
     assert.equal(body.emails[0].text.includes("my-tasks"), false);
     assert.equal(body.emails[0].text.includes("GATED_SECRET_INSTRUCTIONS"), false);
+    assert.equal(parsed.changes.find(item => item.item === "clean:").membership_required, true);
     assert.match(body.emails[0].text, new RegExp(MEMBERSHIP_REQUIRED_NOTE));
-    const machine = parseMachineBlock(body.emails[0].text);
-    assert.equal(machine.items.find(item => item.match === "my tasks:").text.includes("open work"), true);
 
-    const asString = await post(env, "/api/admin/send-updates", { dry_run: "false", date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const asString = await post(env, "/api/admin/send-updates", { dry_run: "false", date: "2026-10-15" }, namedAdmin());
     assert.equal((await asString.json()).dry_run, true);
     assert.equal(fetches, 0);
   });
@@ -725,22 +1078,29 @@ describe("endpoints", () => {
       dry_run: false,
       date: "2026-10-15",
       key: KEY,
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     const body = await sent.json();
     assert.equal(body.ok, true);
     assert.equal(body.dry_run, false);
     assert.equal(body.sent, 1);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "https://api.resend.com/emails");
-    assert.equal(calls[0].body.from, "Fleetly Updates <updates@fleetlybots.com>");
+    assert.equal(calls[0].body.from, "updates@fleetlybots.com");
+    assert.equal(Object.prototype.hasOwnProperty.call(calls[0].body, "html"), false);
     assert.deepEqual(calls[0].body.to, ["coord@example.com"]);
+    assert.equal(calls[0].body.subject, "[Fleetly Update v1.3.1] FU-20261015-01");
+    const sentMail = parseUpdateBody(calls[0].body.text);
+    assert.equal(sentMail.update_id, "FU-20261015-01");
+    assert.equal(sentMail.count, sentMail.changes.length);
+    assert.equal(sentMail.fleetly_update, "1.3.1");
     assert.equal(calls[0].body.text.includes(KEY), false);
-    assert.equal(calls[0].body.html.includes(KEY), false);
     assert.match(calls[0].body.headers["List-Unsubscribe"], /token=tok-1/);
     const stored = JSON.parse(await kv.get("updates-sent:" + KEY));
     assert.equal(stored.update_id, "FU-20261015-01");
+    assert.equal(stored.fleetly_update, "1.3.1");
     assert.equal(stored.versions["skill:my-tasks"], "1.3");
     assert.equal(stored.versions["skill:clean"], "gated:1.0");
+    assert.equal(await kv.get("updates-release-version"), "1.3.1");
     assert.equal(await kv.get("updates-sent:" + OTHER), null);
 
     calls.length = 0;
@@ -748,12 +1108,852 @@ describe("endpoints", () => {
       dry_run: false,
       date: "2026-10-15",
       key: KEY,
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     const second = await again.json();
     assert.equal(second.sent, 0);
     assert.equal(calls.length, 0);
     assert.equal(second.skipped.some(row => row.reason === "no_changes" && row.license_ending === "WXYZ"), true);
     assert.equal(JSON.stringify(second).includes(KEY), false);
+  });
+
+  it("splits a send into sequential emails and puts apply update last", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    const slugs = ["alpha", "beta", "apply-update"];
+    await kv.put("skill-index", JSON.stringify(slugs));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.2", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.2", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("skill-record:apply-update", JSON.stringify({
+      slug: "apply-update", match: "apply update", version: "1.4", added: "2026-10-08",
+      text: "Apply the newest Fleetly update email.", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push(JSON.parse(init.body));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const sent = await post(env, "/api/admin/send-updates", {
+      dry_run: false,
+      date: "2026-12-15",
+      key: KEY,
+    }, namedAdmin());
+    const body = await sent.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.sent, calls.length);
+    assert.ok(calls.length >= 2);
+    assert.deepEqual(body.update_ids, calls.map((_, i) => "FU-20261215-" + String(i + 1).padStart(2, "0")));
+    calls.forEach((payload, index) => {
+      assert.equal(payload.from, "updates@fleetlybots.com");
+      assert.equal(Object.prototype.hasOwnProperty.call(payload, "html"), false);
+      assert.ok(payload.text.length <= UPDATE_EMAIL_MAX_CHARS);
+      const parsed = parseUpdateBody(payload.text);
+      const updateId = "FU-20261215-" + String(index + 1).padStart(2, "0");
+      assert.equal(payload.subject, "[Fleetly Update v" + parsed.fleetly_update + "] " + updateId);
+      assert.equal(parsed.update_id, updateId);
+      assert.equal(parsed.count, parsed.changes.length);
+      assert.equal(parsed.license_last5, "-WXYZ");
+      assert.equal(parsed.fleetly_update, body.fleetly_update);
+      assert.equal(parsed.part, index + 1);
+      assert.equal(parsed.parts_total, calls.length);
+      assert.match(payload.text, new RegExp("Part " + (index + 1) + " of " + calls.length));
+      assert.equal(parsed.batch_id, parseUpdateBody(calls[0].text).batch_id);
+      assert.equal(parsed.batch_hash, parseUpdateBody(calls[0].text).batch_hash);
+      const applyAt = parsed.changes.findIndex(change => change.item === "apply update");
+      if (index < calls.length - 1) assert.equal(applyAt, -1);
+      else assert.equal(applyAt, parsed.changes.length - 1);
+    });
+    const stored = JSON.parse(await kv.get("updates-sent:" + KEY));
+    assert.equal(stored.versions["skill:alpha"], "1.2");
+    assert.equal(stored.versions["skill:apply-update"], "1.4");
+    assert.equal(await kv.get("updates-seq:20261215"), String(calls.length));
+  });
+
+  it("refuses to send when one change is over the size cap", async () => {
+    const kv = memoryKv();
+    await kv.put("skill-index", JSON.stringify(["huge"]));
+    await kv.put("skill-record:huge", JSON.stringify({
+      slug: "huge",
+      match: "huge:",
+      version: "1.0",
+      added: "2026-10-08",
+      text: "z".repeat(UPDATE_EMAIL_MAX_CHARS),
+      deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+    })));
+    let fetches = 0;
+    const env = testEnv(kv, { fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); } });
+    const res = await post(env, "/api/admin/send-updates", {
+      dry_run: false,
+      date: "2026-12-15",
+      key: KEY,
+    }, namedAdmin());
+    const body = await res.json();
+    assert.equal(res.status, 400);
+    assert.equal(body.ok, false);
+    assert.equal(body.error, "change_too_large");
+    assert.equal(body.trigger, "huge:");
+    assert.equal(fetches, 0);
+    assert.equal(await kv.get("updates-seq:20261215"), null);
+    assert.equal(await kv.get("updates-sent:" + KEY), null);
+    assert.equal(JSON.stringify(body).includes(KEY), false);
+  });
+
+  it("refuses send-updates without the named admin key", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+    })));
+    let fetches = 0;
+    const env = testEnv(kv, {
+      fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); },
+    });
+    await attachNamedAdmin(env, NAMED_ADMIN_KEY);
+    const missing = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    });
+    assert.equal(missing.status, 401);
+    const wrong = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    }, { "x-admin-secret": "not-the-named-key" });
+    assert.equal(wrong.status, 401);
+    const unset = testEnv(kv, {
+      ADMIN_SECRET: "",
+      fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); },
+    });
+    await attachNamedAdmin(unset, NAMED_ADMIN_KEY);
+    const noNamedKey = await post(unset, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    }, { "x-admin-secret": "s3cret" });
+    assert.equal(noNamedKey.status, 401);
+    const secretOnly = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/send-updates", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-admin-secret": "s3cret" },
+      body: JSON.stringify({ dry_run: false, date: "2026-10-15" }),
+    }), env);
+    assert.equal(secretOnly.status, 401);
+    assert.equal((await secretOnly.json()).error, "unauthorized");
+    const audits = await env.__testShared.db.all(
+      "SELECT action, result FROM admin_audit WHERE action = 'legacy.auth'"
+    );
+    assert.equal(audits.some(row => row.result === "unauthorized"), true);
+
+    const secretAlone = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    }, { "x-admin-secret": "s3cret" });
+    assert.equal(secretAlone.status, 401);
+    assert.equal((await secretAlone.json()).error, "unauthorized");
+    const allowed = await post(env, "/api/admin/send-updates", {
+      dry_run: true, date: "2026-10-15",
+    }, namedAdmin());
+    assert.equal(allowed.status, 200);
+    const written = await env.__testShared.db.all(
+      "SELECT action, result, operator_name FROM admin_audit WHERE action = 'legacy.send-updates'"
+    );
+    assert.equal(written.some(row => row.result === "ok" && String(row.operator_name).startsWith("qa")), true);
+    assert.equal(fetches, 0);
+  });
+
+  it("rate-limits send-updates on RL_ADMIN", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    await kv.put("license:" + KEY, JSON.stringify(license({ coordinator_email: "coord@example.com" })));
+    let fetches = 0;
+    const env = testEnv(kv, {
+      RL_ADMIN: { async limit() { return { success: false }; } },
+      fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); },
+    });
+    const res = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    }, { "x-admin-secret": "s3cret" });
+    assert.equal(res.status, 429);
+    assert.equal((await res.json()).error, "rate_limited");
+    assert.equal(fetches, 0);
+  });
+
+  it("fails closed when RL_ADMIN is missing", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    const env = testEnv(kv);
+    const res = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/send-updates", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-admin-key": NAMED_ADMIN_KEY },
+      body: JSON.stringify({ dry_run: true, date: "2026-10-15" }),
+    }), env);
+    const body = await res.json();
+    assert.equal(res.status, 503);
+    assert.equal(body.error, "not_configured");
+    assert.match(body.message, /RL_ADMIN/);
+  });
+
+  it("sends a 2-part batch once when two runs overlap", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    await kv.put("skill-index", JSON.stringify(["alpha", "beta"]));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.2", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.2", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push({ body: JSON.parse(init.body), headers: init.headers });
+        await new Promise(resolve => setTimeout(resolve, 40));
+        return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
+      },
+    });
+    const headers = namedAdmin();
+    const [first, second] = await Promise.all([
+      post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-12-15", key: KEY }, headers),
+      post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-12-15", key: KEY }, headers),
+    ]);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(calls.length, 2);
+    const keys = calls.map(call => call.headers["Idempotency-Key"]).sort();
+    assert.equal(new Set(keys).size, 2);
+    assert.equal(keys.every(key => key.includes(":")), true);
+    const rows = await env.DB.prepare(
+      "SELECT status FROM update_send_parts"
+    ).all();
+    assert.equal(rows.results.length, 2);
+    assert.equal(rows.results.every(row => row.status === "sent"), true);
+  });
+
+  it("refuses to send when updates-release-version is missing", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+    })));
+    let fetches = 0;
+    const env = testEnv(kv, {
+      fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); },
+    });
+    await attachNamedAdmin(env, NAMED_ADMIN_KEY);
+    const res = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/send-updates", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-admin-key": NAMED_ADMIN_KEY },
+      body: JSON.stringify({ dry_run: false, date: "2026-10-15" }),
+    }), env);
+    const body = await res.json();
+    assert.equal(res.status, 409);
+    assert.equal(body.error, "release_version_missing");
+    assert.match(body.message, /updates-release-version/);
+    assert.equal(fetches, 0);
+    assert.equal(await kv.get("updates-sent:" + KEY), null);
+  });
+
+  it("rejects a display-name sender before any email goes out", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+    })));
+    let fetches = 0;
+    const env = testEnv(kv, {
+      UPDATES_FROM: "Fleetly Updates <updates@fleetlybots.com>",
+      fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); },
+    });
+    const res = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    }, namedAdmin());
+    const body = await res.json();
+    assert.equal(res.status, 400);
+    assert.equal(body.error, "bad_sender");
+    assert.equal(fetches, 0);
+  });
+
+  it("retries a failed part and reports the incomplete batch", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    await kv.put("skill-index", JSON.stringify(["alpha", "beta"]));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.2", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.2", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push({ body: JSON.parse(init.body), headers: init.headers });
+        if (calls.length === 2) return new Response("nope", { status: 500 });
+        return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
+      },
+    });
+    const headers = namedAdmin();
+    const first = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const firstBody = await first.json();
+    assert.equal(first.status, 200);
+    assert.equal(firstBody.sent, 1);
+    assert.equal(calls.length, 2);
+    assert.equal(firstBody.incomplete.length, 1);
+    const batch = firstBody.incomplete[0];
+    assert.equal(batch.recipient, "coord@example.com");
+    assert.equal(batch.parts.filter(part => part.status === "sent").length, 1);
+    assert.equal(batch.parts.filter(part => part.status === "failed").length, 1);
+    assert.equal(batch.parts.find(part => part.status === "sent").provider_message_id, "msg_1");
+    assert.equal(batch.parts.find(part => part.status === "sent").attempts, 1);
+    assert.equal(await kv.get("updates-sent:" + KEY), null);
+    const failedId = batch.parts.find(part => part.status === "failed").update_id;
+
+    const second = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const secondBody = await second.json();
+    assert.equal(second.status, 200);
+    assert.equal(calls.length, 3);
+    assert.equal(secondBody.sent, 1);
+    assert.equal(secondBody.emails[0].update_id, failedId);
+    assert.equal(secondBody.emails[0].retry, true);
+    assert.equal(secondBody.incomplete.length, 0);
+    assert.equal(calls[2].body.from, "updates@fleetlybots.com");
+    const stored = JSON.parse(await kv.get("updates-sent:" + KEY));
+    assert.equal(stored.versions["skill:alpha"], "1.2");
+    assert.equal(stored.versions["skill:beta"], "1.2");
+    const rows = await env.DB.prepare(
+      "SELECT part, status, attempts, provider_message_id FROM update_send_parts ORDER BY part"
+    ).all();
+    assert.equal(rows.results.every(row => row.status === "sent"), true);
+    assert.equal(rows.results.find(row => row.provider_message_id === "msg_3").attempts, 2);
+    assert.equal(calls[2].headers["Idempotency-Key"], calls[1].headers["Idempotency-Key"]);
+    assert.equal(JSON.stringify(secondBody).includes(KEY), false);
+  });
+
+  it("purges send-log rows when the license is revoked", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const env = testEnv(kv, {
+      fetch: async () => new Response(JSON.stringify({ id: "msg_purge" }), { status: 200 }),
+    });
+    const sent = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15", key: KEY,
+    }, namedAdmin());
+    assert.equal((await sent.json()).sent, 1);
+    const before = await env.DB.prepare("SELECT recipient FROM update_send_parts").all();
+    assert.equal(before.results[0].recipient, "coord@example.com");
+    const revoked = await post(env, "/api/admin/revoke", { key: KEY, reason: "deleted" }, namedAdmin());
+    assert.equal(revoked.status, 200);
+    const after = await env.DB.prepare("SELECT recipient FROM update_send_parts").all();
+    assert.equal(after.results.length, 0);
+  });
+
+  it("keeps send-log rows for another active license that shares the coordinator email", async () => {
+    const kv = memoryKv();
+    const shared = "coord@example.com";
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: shared, status: "revoked",
+    })));
+    await kv.put("license:" + OTHER, JSON.stringify(license({
+      coordinator_email: shared, status: "active",
+    })));
+    const env = testEnv(kv);
+    await ensureUpdateSendSchema(env.DB);
+    const hashA = await sha256Hex(KEY);
+    const hashB = await sha256Hex(OTHER);
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO update_send_parts (
+         batch_id, batch_hash, part, parts_total, update_id, recipient, license_key_hash,
+         status, attempts, queued_at, updated_at
+       ) VALUES ('batch-private', 'h', 1, 1, 'FU-1', 'only-a@example.com', ?, 'sent', 1, ?, ?)`
+    ).bind(hashA, now, now).run();
+    for (const [batch, hash] of [["batch-a", hashA], ["batch-b", hashB], ["batch-old", null]]) {
+      await env.DB.prepare(
+        `INSERT INTO update_send_parts (
+           batch_id, batch_hash, part, parts_total, update_id, recipient, license_key_hash,
+           status, attempts, queued_at, updated_at
+         ) VALUES (?, 'h', 1, 1, 'FU-1', ?, ?, 'sent', 1, ?, ?)`
+      ).bind(batch, shared, hash, now, now).run();
+    }
+    await rememberUpdateLicense(env.DB, {
+      license_key_hash: hashB, coordinator_email: shared, status: "active", now,
+    });
+    await purgeUpdateSendsForLicense(env.DB, {
+      license_key_hash: hashA,
+      emails: [shared, "only-a@example.com"],
+      emailUsedByActiveLicense: (email) => coordinatorUsedByActiveLicense(env.DB, email, hashA),
+    });
+    const left = await env.DB.prepare(
+      "SELECT batch_id FROM update_send_parts ORDER BY batch_id"
+    ).all();
+    assert.deepEqual(left.results.map(row => row.batch_id), ["batch-a", "batch-b", "batch-old"]);
+    await forgetUpdateLicense(env.DB, hashB);
+    await purgeUpdateSendsForLicense(env.DB, {
+      license_key_hash: hashB,
+      emails: [shared],
+      emailUsedByActiveLicense: (email) => coordinatorUsedByActiveLicense(env.DB, email, hashB),
+    });
+    const gone = await env.DB.prepare("SELECT batch_id FROM update_send_parts").all();
+    assert.equal(gone.results.length, 0);
+  });
+
+  it("does not send later parts until an in-flight part is confirmed sent", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    await kv.put("skill-index", JSON.stringify(["alpha", "beta"]));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.0", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.0", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push(JSON.parse(init.body).subject);
+        return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
+      },
+    });
+    const realPrepare = env.DB.prepare.bind(env.DB);
+    let failWrites = 1;
+    env.DB.prepare = (sql) => {
+      const stmt = realPrepare(sql);
+      if (failWrites > 0 && sql.includes("status = 'sent'")) {
+        return {
+          bind() {
+            return {
+              async run() {
+                failWrites -= 1;
+                throw new Error("sent write failed");
+              },
+            };
+          },
+        };
+      }
+      return stmt;
+    };
+    const headers = namedAdmin();
+    const first = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const firstBody = await first.json();
+    assert.equal(first.status, 200);
+    assert.equal(firstBody.skipped.some(row => row.reason === "part_in_flight" && row.retry === true), true);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], /FU-20261215-01$/);
+
+    const second = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const secondBody = await second.json();
+    assert.equal(second.status, 200);
+    assert.equal(secondBody.skipped.some(row => row.reason === "part_in_flight"), true);
+    assert.equal(calls.length, 1);
+
+    await realPrepare(
+      "UPDATE update_send_parts SET status = 'sent', claimed_by = NULL WHERE part = 1"
+    ).run();
+    const third = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    assert.equal(third.status, 200);
+    assert.equal(calls.length, 2);
+    assert.match(calls[1], /FU-20261215-02$/);
+  });
+
+  it("flags a sending lease older than 24 hours and does not resend it", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    await kv.put("skill-index", JSON.stringify(["alpha", "beta"]));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.0", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.0", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push(JSON.parse(init.body).subject);
+        return new Response(JSON.stringify({ id: "msg_stuck" }), { status: 200 });
+      },
+    });
+    const realPrepare = env.DB.prepare.bind(env.DB);
+    let failWrites = 1;
+    env.DB.prepare = (sql) => {
+      const stmt = realPrepare(sql);
+      if (failWrites > 0 && sql.includes("status = 'sent'")) {
+        return { bind() { return { async run() { failWrites -= 1; throw new Error("sent write failed"); } }; } };
+      }
+      return stmt;
+    };
+    const headers = namedAdmin();
+    const first = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    assert.equal((await first.json()).skipped.some(row => row.reason === "part_in_flight"), true);
+    assert.equal(calls.length, 1);
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    const fresh = new Date().toISOString();
+    await realPrepare(
+      "UPDATE update_send_parts SET claimed_at = ?, first_attempt_at = ? WHERE part = 1"
+    ).bind(fresh, old).run();
+    const warnings = [];
+    const orig = console.warn;
+    console.warn = (...args) => warnings.push(args.map(String).join(" "));
+    let stuckBody;
+    try {
+      const stuck = await post(env, "/api/admin/send-updates", {
+        dry_run: false, date: "2026-12-15", key: KEY,
+      }, headers);
+      stuckBody = await stuck.json();
+      assert.equal(stuck.status, 200);
+    } finally {
+      console.warn = orig;
+    }
+    assert.equal(stuckBody.skipped.some(row => row.reason === "part_stuck" && row.retry === false), true);
+    assert.equal(calls.length, 1);
+    const row = await realPrepare("SELECT status FROM update_send_parts WHERE part = 1").all();
+    assert.equal(row.results[0].status, "stuck");
+    assert.equal(warnings.some(line => {
+      try {
+        const event = JSON.parse(line);
+        return event.event === "update_part_stuck" && !JSON.stringify(event).includes("@");
+      } catch (e) {
+        return false;
+      }
+    }), true);
+    const again = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    assert.equal((await again.json()).skipped.some(row => row.reason === "part_stuck"), true);
+    assert.equal(calls.length, 1);
+  });
+
+  it("sends another license when one part is in flight or stuck", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    await kv.put("license:" + KEY, JSON.stringify(license({ coordinator_email: "a@example.com" })));
+    await kv.put("license:" + OTHER, JSON.stringify(license({ coordinator_email: "b@example.com" })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push(body.to[0]);
+        return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
+      },
+    });
+    const realPrepare = env.DB.prepare.bind(env.DB);
+    let failA = true;
+    env.DB.prepare = (sql) => {
+      const stmt = realPrepare(sql);
+      if (failA && sql.includes("status = 'sent'")) {
+        return {
+          bind(...params) {
+            return {
+              async run() {
+                if (params[4] === "a@example.com") {
+                  failA = false;
+                  throw new Error("sent write failed");
+                }
+                return stmt.bind(...params).run();
+              },
+            };
+          },
+        };
+      }
+      return stmt;
+    };
+    const headers = namedAdmin();
+    const first = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15",
+    }, headers);
+    const body = await first.json();
+    assert.equal(first.status, 200);
+    assert.equal(body.sent, 1);
+    assert.equal(body.skipped.some(row => row.reason === "part_in_flight"), true);
+    assert.equal(calls.filter(to => to === "b@example.com").length, 1);
+    assert.equal(calls.filter(to => to === "a@example.com").length, 1);
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    await realPrepare(
+      "UPDATE update_send_parts SET status = 'sending', claimed_at = ?, first_attempt_at = ? WHERE recipient = ?"
+    ).bind(new Date().toISOString(), old, "a@example.com").run();
+    const second = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15",
+    }, headers);
+    const secondBody = await second.json();
+    assert.equal(second.status, 200);
+    assert.equal(secondBody.skipped.some(row => row.reason === "part_stuck"), true);
+    assert.equal(calls.filter(to => to === "b@example.com").length, 1);
+    assert.equal(calls.filter(to => to === "a@example.com").length, 1);
+  });
+
+  it("re-queues or abandons a stuck part and writes an audit row", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    await kv.put("skill-index", JSON.stringify(["alpha", "beta"]));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.0", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.0", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push(JSON.parse(init.body).subject);
+        return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
+      },
+    });
+    const realPrepare = env.DB.prepare.bind(env.DB);
+    let failWrites = 1;
+    env.DB.prepare = (sql) => {
+      const stmt = realPrepare(sql);
+      if (failWrites > 0 && sql.includes("status = 'sent'")) {
+        return { bind() { return { async run() { failWrites -= 1; throw new Error("sent write failed"); } }; } };
+      }
+      return stmt;
+    };
+    const headers = namedAdmin();
+    await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    await realPrepare(
+      "UPDATE update_send_parts SET claimed_at = ?, first_attempt_at = ? WHERE part = 1"
+    ).bind(new Date().toISOString(), old).run();
+    const stuck = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    assert.equal((await stuck.json()).skipped.some(row => row.reason === "part_stuck"), true);
+    const part = await realPrepare(
+      "SELECT batch_id, recipient, status FROM update_send_parts WHERE part = 1"
+    ).all();
+    assert.equal(part.results[0].status, "stuck");
+    const requeued = await post(env, "/api/admin/update-part", {
+      batch_id: part.results[0].batch_id,
+      recipient: part.results[0].recipient,
+      part: 1,
+      action: "requeue",
+    }, headers);
+    const requeuedBody = await requeued.json();
+    assert.equal(requeued.status, 200);
+    assert.equal(requeuedBody.status, "queued");
+    const reset = await realPrepare(
+      "SELECT status, first_attempt_at FROM update_send_parts WHERE part = 1"
+    ).all();
+    assert.equal(reset.results[0].status, "queued");
+    assert.equal(reset.results[0].first_attempt_at, null);
+    const audit = await env.__testShared.db.all(
+      "SELECT action, result, target_ref FROM admin_audit WHERE action = 'legacy.clear-update-part'"
+    );
+    assert.equal(audit.some(row => row.result === "ok" && row.target_ref === part.results[0].batch_id + ":1"), true);
+    const abandoned = await post(env, "/api/admin/update-part", {
+      batch_id: part.results[0].batch_id,
+      recipient: part.results[0].recipient,
+      part: 1,
+      action: "abandon",
+    }, headers);
+    assert.equal((await abandoned.json()).status, "abandoned");
+    const sent = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const sentBody = await sent.json();
+    assert.equal(sent.status, 200);
+    assert.equal(sentBody.incomplete.length, 0);
+    assert.equal(sentBody.abandoned.some(row => row.part === 1 && row.status === "abandoned"), true);
+    assert.equal(calls.length, 2);
+    assert.match(calls[1], /FU-20261215-02$/);
+    const finalRows = await realPrepare(
+      "SELECT part, status FROM update_send_parts ORDER BY part"
+    ).all();
+    assert.equal(finalRows.results[0].status, "abandoned");
+    assert.equal(finalRows.results[1].status, "sent");
+  });
+
+  it("refuses to requeue a part inside a live sending lease", async () => {
+    const kv = memoryKv();
+    const env = testEnv(kv);
+    await ensureUpdateSendSchema(env.DB);
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO update_send_parts (
+         batch_id, batch_hash, part, parts_total, update_id, recipient, license_key_hash,
+         status, attempts, claimed_by, claimed_at, first_attempt_at, queued_at, updated_at
+       ) VALUES ('batch-live', 'h', 1, 1, 'FU-1', 'coord@example.com', 'abc', 'sending', 1, 'runner', ?, ?, ?, ?)`
+    ).bind(now, now, now, now).run();
+    const headers = namedAdmin();
+    const denied = await post(env, "/api/admin/update-part", {
+      batch_id: "batch-live", recipient: "coord@example.com", part: 1, action: "requeue",
+    }, headers);
+    assert.equal(denied.status, 409);
+    assert.equal((await denied.json()).error, "lease_active");
+    const held = await env.DB.prepare("SELECT status FROM update_send_parts WHERE part = 1").all();
+    assert.equal(held.results[0].status, "sending");
+    await env.DB.prepare("UPDATE update_send_parts SET status = 'failed' WHERE part = 1").run();
+    const allowed = await post(env, "/api/admin/update-part", {
+      batch_id: "batch-live", recipient: "coord@example.com", part: 1, action: "requeue",
+    }, headers);
+    assert.equal(allowed.status, 200);
+    assert.equal((await allowed.json()).status, "queued");
+  });
+
+  it("sends each license its own update when they share a coordinator", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    const shared = "shared-coord@example.com";
+    await kv.put("license:" + KEY, JSON.stringify(license({ coordinator_email: shared, email: "a-buyer@example.com" })));
+    await kv.put("license:" + OTHER, JSON.stringify(license({ coordinator_email: shared, email: "b-buyer@example.com" })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push(body.subject);
+        return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
+      },
+    });
+    const res = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15",
+    }, namedAdmin());
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.sent, 2);
+    assert.equal(calls.length, 2);
+    const rows = await env.DB.prepare(
+      "SELECT batch_id, license_key_hash, recipient FROM update_send_parts"
+    ).all();
+    assert.equal(rows.results.length, 2);
+    assert.equal(new Set(rows.results.map(row => row.batch_id)).size, 2);
+    assert.equal(new Set(rows.results.map(row => row.license_key_hash)).size, 2);
+    assert.equal(rows.results.every(row => row.recipient === shared), true);
+  });
+
+  it("keeps revoke successful when the send-log purge fails and retries it later", async () => {
+    const kv = memoryKv();
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      status: "active",
+    })));
+    const env = testEnv(kv);
+    await ensureUpdateSendSchema(env.DB);
+    const hash = await sha256Hex(KEY);
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO update_send_parts (
+         batch_id, batch_hash, part, parts_total, update_id, recipient, license_key_hash,
+         status, attempts, queued_at, updated_at
+       ) VALUES ('batch-revoke', 'h', 1, 1, 'FU-1', 'coord@example.com', ?, 'sent', 1, ?, ?)`
+    ).bind(hash, now, now).run();
+    const realPrepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (sql) => {
+      if (/DELETE FROM update_send_parts/i.test(sql)) {
+        return { bind() { return { async run() { throw new Error("d1 down"); } }; } };
+      }
+      return realPrepare(sql);
+    };
+    const warnings = [];
+    const orig = console.warn;
+    console.warn = (...args) => warnings.push(args.map(String).join(" "));
+    let revoked;
+    try {
+      revoked = await post(env, "/api/admin/revoke", { key: KEY, reason: "deleted" }, namedAdmin());
+    } finally {
+      console.warn = orig;
+    }
+    assert.equal(revoked.status, 200);
+    assert.equal((await revoked.json()).status, "revoked");
+    assert.match(await kv.get("license:" + KEY), /revoked/);
+    assert.equal(warnings.some(line => line.includes("update_send_purge_failed")), true);
+    assert.equal(warnings.some(line => line.includes(hash.slice(0, 8))), true);
+    assert.equal(warnings.some(line => line.includes(hash)), false);
+    assert.equal(warnings.some(line => line.includes("coord@example.com")), false);
+    const still = await realPrepare("SELECT batch_id FROM update_send_parts").all();
+    assert.equal(still.results.length, 1);
+    const retry = await realPrepare("SELECT license_key_hash FROM update_purge_retries").all();
+    assert.equal(retry.results[0].license_key_hash, hash);
+    env.DB.prepare = realPrepare;
+    await post(env, "/api/admin/send-updates", { dry_run: true }, namedAdmin());
+    const gone = await realPrepare("SELECT batch_id FROM update_send_parts").all();
+    assert.equal(gone.results.length, 0);
+    const retries = await realPrepare("SELECT license_key_hash FROM update_purge_retries").all();
+    assert.equal(retries.results.length, 0);
+  });
+
+  it("keeps a shared coordinator row using D1 and does not scan KV", async () => {
+    const kv = memoryKv();
+    const shared = "coord@example.com";
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: shared,
+      status: "active",
+    })));
+    const env = testEnv(kv);
+    const now = new Date().toISOString();
+    const hashA = await sha256Hex(KEY);
+    const hashB = await sha256Hex(OTHER);
+    await rememberUpdateLicense(env.DB, {
+      license_key_hash: hashB, coordinator_email: shared, status: "active", now,
+    });
+    await env.DB.prepare(
+      `INSERT INTO update_send_parts (
+         batch_id, batch_hash, part, parts_total, update_id, recipient, license_key_hash,
+         status, attempts, queued_at, updated_at
+       ) VALUES ('batch-shared', 'h', 1, 1, 'FU-1', ?, ?, 'sent', 1, ?, ?)`
+    ).bind(shared, hashA, now, now).run();
+    let listed = 0;
+    const origList = env.LICENSES.list.bind(env.LICENSES);
+    env.LICENSES.list = async (query) => {
+      listed += 1;
+      return origList(query);
+    };
+    const revoked = await post(env, "/api/admin/revoke", { key: KEY, reason: "deleted" }, namedAdmin());
+    assert.equal(revoked.status, 200);
+    assert.equal(listed, 0);
+    const left = await env.DB.prepare("SELECT batch_id FROM update_send_parts").all();
+    assert.deepEqual(left.results.map(row => row.batch_id), ["batch-shared"]);
   });
 
   it("skips opt-out and turns the flag on from the unsubscribe link", async () => {
@@ -766,9 +1966,7 @@ describe("endpoints", () => {
     })));
     let fetches = 0;
     const env = testEnv(kv, { fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); } });
-    const skipped = await post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const skipped = await post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-10-15" }, namedAdmin());
     const body = await skipped.json();
     assert.equal(body.sent, 0);
     assert.equal(body.skipped[0].reason, "opt_out");
@@ -803,9 +2001,7 @@ describe("endpoints", () => {
       coordinator_email: "coord@example.com",
     })));
     const env = testEnv(kv, { fetch: async () => { throw new Error("should not send"); } });
-    const res = await post(env, "/api/admin/send-updates", { date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const res = await post(env, "/api/admin/send-updates", { date: "2026-10-15" }, namedAdmin());
     const body = await res.json();
     assert.equal(body.emails.length, 0);
     assert.equal(body.skipped[0].reason, "render_blocked");
@@ -862,7 +2058,7 @@ describe("endpoints", () => {
         }), { status: 200 });
       },
     });
-    const res = await post(env, "/api/admin/sync-skills", {}, { "x-admin-secret": "s3cret" });
+    const res = await post(env, "/api/admin/sync-skills", {}, namedAdmin());
     const body = await res.json();
     assert.equal(body.ok, true);
     assert.equal(body.synced, 2);
@@ -912,7 +2108,7 @@ describe("endpoints", () => {
         has_more: false,
       }), { status: 200 }),
     });
-    const res = await post(env, "/api/admin/sync-kb", {}, { "x-admin-secret": "s3cret" });
+    const res = await post(env, "/api/admin/sync-kb", {}, namedAdmin());
     const body = await res.json();
     assert.equal(body.synced, 2);
     const index = JSON.parse(await kv.get("kb:index"));
@@ -959,7 +2155,7 @@ describe("endpoints", () => {
         has_more: false,
       }), { status: 200 }),
     });
-    const first = await (await post(env, "/api/admin/sync-kb", {}, { "x-admin-secret": "s3cret" })).json();
+    const first = await (await post(env, "/api/admin/sync-kb", {}, namedAdmin())).json();
     assert.equal(first.synced, 2);
     assert.equal(first.deleted, 1);
     const alpha = JSON.parse(await kv.get("kb:" + alphaId));
@@ -971,9 +2167,9 @@ describe("endpoints", () => {
     assert.deepEqual(JSON.parse(await kv.get("kb:index")).map(row => row.id), [alphaId, betaId]);
     // The migration records the old id as deprecated, so the following sync
     // clears that list. The sync after that writes nothing.
-    await post(env, "/api/admin/sync-kb", {}, { "x-admin-secret": "s3cret" });
+    await post(env, "/api/admin/sync-kb", {}, namedAdmin());
     puts = 0;
-    const settled = await (await post(env, "/api/admin/sync-kb", {}, { "x-admin-secret": "s3cret" })).json();
+    const settled = await (await post(env, "/api/admin/sync-kb", {}, namedAdmin())).json();
     assert.equal(settled.puts, 0);
     assert.equal(puts, 0);
     assert.equal((await kv.get("kb:" + alphaId, "json")).body, alpha.body);
@@ -1014,7 +2210,7 @@ describe("endpoints", () => {
         return new Response(JSON.stringify({ results: order, has_more: false }), { status: 200 });
       },
     });
-    const first = await (await post(env, "/api/admin/sync-skills", {}, { "x-admin-secret": "s3cret" })).json();
+    const first = await (await post(env, "/api/admin/sync-skills", {}, namedAdmin())).json();
     assert.equal(first.synced, 2);
     assert.equal(await kv.get("skill-added:my-tasks"), "2026-10-08");
     assert.equal(await kv.get("skill-added:clean"), "");
@@ -1023,7 +2219,7 @@ describe("endpoints", () => {
     assert.equal(history.length, 1);
     flip = true;
     puts = 0;
-    const second = await (await post(env, "/api/admin/sync-skills", {}, { "x-admin-secret": "s3cret" })).json();
+    const second = await (await post(env, "/api/admin/sync-skills", {}, namedAdmin())).json();
     assert.equal(second.puts, 0);
     assert.equal(puts, 0);
     assert.equal(await kv.get("skill-added:my-tasks"), "2026-10-08");
@@ -1062,9 +2258,9 @@ describe("endpoints", () => {
         has_more: false,
       }), { status: 200 }),
     });
-    await post(env, "/api/admin/sync-skills", {}, { "x-admin-secret": "s3cret" });
+    await post(env, "/api/admin/sync-skills", {}, namedAdmin());
     dropClean = true;
-    const body = await (await post(env, "/api/admin/sync-skills", {}, { "x-admin-secret": "s3cret" })).json();
+    const body = await (await post(env, "/api/admin/sync-skills", {}, namedAdmin())).json();
     assert.equal(body.synced, 1);
     assert.equal(body.deprecated, 1);
     assert.deepEqual(JSON.parse(await kv.get("skill-index")), ["my-tasks"]);
@@ -1114,9 +2310,7 @@ describe("endpoints", () => {
     assert.equal(await kv.get("test:updates-unsub:" + stored.updates_unsub_token), testKey);
     assert.equal(await kv.get("updates-unsub:" + stored.updates_unsub_token), null);
 
-    const broadcast = await post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const broadcast = await post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-10-15" }, namedAdmin());
     const broadcastBody = await broadcast.json();
     assert.equal(broadcastBody.sent, 0);
     assert.equal(broadcastBody.skipped.some(row => row.license_ending === "ED99" && row.reason === "inactive"), true);
@@ -1126,7 +2320,7 @@ describe("endpoints", () => {
       dry_run: false,
       date: "2026-10-15",
       key: testKey,
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     const targetedBody = await targeted.json();
     assert.equal(targetedBody.sent, 1);
     assert.equal(targetedBody.emails[0].to, "t@example.com");
@@ -1222,7 +2416,7 @@ describe("endpoints", () => {
     });
     let first;
     try {
-      first = await (await post(env, "/api/admin/sync-skills", {}, { "x-admin-secret": "s3cret" })).json();
+      first = await (await post(env, "/api/admin/sync-skills", {}, namedAdmin())).json();
     assert.equal(first.ok, true);
     assert.equal(first.synced, 3);
     assert.equal(first.collisions.length, 1);
@@ -1272,7 +2466,7 @@ describe("endpoints", () => {
     puts = 0;
     warnings.length = 0;
     flip = true;
-    const second = await (await post(env, "/api/admin/sync-skills", {}, { "x-admin-secret": "s3cret" })).json();
+    const second = await (await post(env, "/api/admin/sync-skills", {}, namedAdmin())).json();
     assert.equal(second.puts, 0);
     assert.equal(second.deleted, 0);
     assert.equal(puts, 0);
