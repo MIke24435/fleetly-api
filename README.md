@@ -18,8 +18,10 @@ The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.
 an OAuth bearer minted at `POST /api/v1/oauth/token`. Tool arguments do not
 select the license.
 
-Each license is one Durable Object (`LICENSE_SILO`) with its own SQLite
-database. Shared D1 (`FLEETLY_DB`) holds licenses, hashed keys, the AI
+Each license is one Durable Object (`LicenseSilo`) with its own SQLite
+database. The class is a wrangler export, reached as `ctx.exports.LicenseSilo`,
+so a pull-request version upload does not need a migration tag production
+does not have yet. Shared D1 (`FLEETLY_DB`) holds licenses, hashed keys, the AI
 catalog, `plan_features`, cron pointers, and content-free metrics. R2
 (`FLEETLY_BLOBS`) holds large results. KV (`OPEN_TASKS`) holds per-AI open
 counts for `GET /api/v1/open-tasks`.

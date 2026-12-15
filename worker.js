@@ -2161,8 +2161,19 @@ function isV1Path(path) {
   return path === "/mcp" || path.startsWith("/api/v1") || path.startsWith("/app/");
 }
 
+// Preview version uploads cannot bind a Durable Object class that production
+// has not provisioned. The class is declared in wrangler exports and reached
+// here. Tests inject env.LICENSE_SILO and skip this path.
+function withLicenseSilo(env, ctx) {
+  if (!env || env.LICENSE_SILO) return env || {};
+  const exported = ctx && ctx.exports && ctx.exports.LicenseSilo;
+  if (!exported) return env;
+  return Object.assign({}, env, { LICENSE_SILO: exported });
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    env = withLicenseSilo(env, ctx);
     if (stagingSecretRejected(env)) {
       return json({ ok: false, error: "staging_secret_rejected" }, 503);
     }
@@ -2315,6 +2326,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    env = withLicenseSilo(env, ctx);
     if (stagingSecretRejected(env)) {
       console.log(JSON.stringify({ event: "staging_secret_rejected" }));
       return;

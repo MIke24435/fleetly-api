@@ -6,16 +6,15 @@ compatibility_date = "2026-10-08"
 binding = "LICENSES"
 id = "1a030ff13c794e6fac854a8cb94cdb55"
 
-# One Durable Object class per license. The namespace is created on deploy.
-# D1, R2, and the open-task KV are not bound here until their ids exist.
-# See env.staging and the comments below. /mcp returns 503 until D1 is bound.
-[[durable_objects.bindings]]
-name = "LICENSE_SILO"
-class_name = "LicenseSilo"
-
-[[migrations]]
-tag = "v1-license-silo"
-new_sqlite_classes = ["LicenseSilo"]
+# One SQLite Durable Object class per license. Declared as an export, not a
+# migration tag: pull-request version uploads cannot apply a migration the
+# production script does not already have, and a binding to that class fails
+# until a production deploy provisions it. The Worker reads the namespace
+# from ctx.exports.LicenseSilo. D1, R2, and the open-task KV stay unbound
+# until their ids exist. /mcp returns 503 until D1 is bound.
+[exports.LicenseSilo]
+type = "durable-object"
+storage = "sqlite"
 
 [observability]
 enabled = true
@@ -106,13 +105,8 @@ database_id = "00000000-0000-4000-8000-0000000000b1"
 binding = "FLEETLY_BLOBS"
 bucket_name = "fleetly-blobs-staging"
 
-[[env.staging.durable_objects.bindings]]
-name = "LICENSE_SILO"
-class_name = "LicenseSilo"
-
-[[env.staging.migrations]]
-tag = "v1-license-silo"
-new_sqlite_classes = ["LicenseSilo"]
+# Inherits [exports.LicenseSilo] from the top level. No migration tag and no
+# Durable Object binding, for the same preview-upload reason as production.
 
 [[env.staging.ratelimits]]
 name = "RL_BEARER"
