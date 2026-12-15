@@ -2,6 +2,7 @@
 // pointers, and content-free metrics. No task text and no email column.
 
 import { METRIC_FIELDS } from "./metrics.js";
+import { sha256Hex } from "./crypto.js";
 
 export const SHARED_VERSION = 1;
 
@@ -37,7 +38,22 @@ function featureInserts(plan, features) {
   }));
 }
 
+const AUDIT_GENESIS = "genesis";
+
+function auditPayload(prev, row) {
+  return [
+    prev || AUDIT_GENESIS,
+    row.operator_name || "",
+    row.action || "",
+    row.target_ref || "",
+    row.result || "",
+    row.ip_hash || "",
+    row.created_at || "",
+  ].join("\n");
+}
+
 export async function migrateShared(db) {
+  try { await db.run(`PRAGMA recursive_triggers = ON`); } catch (e) { /* D1 may ignore */ }
   const statements = [
     `CREATE TABLE IF NOT EXISTS shared_schema (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -138,17 +154,6 @@ export async function migrateShared(db) {
       ip_hash TEXT,
       created_at TEXT NOT NULL
     )`,
-    // Append-only. Application code inserts rows and never updates or deletes them.
-    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_update
-      BEFORE UPDATE ON admin_audit
-      BEGIN
-        SELECT RAISE(ABORT, 'admin_audit_append_only');
-      END`,
-    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_delete
-      BEFORE DELETE ON admin_audit
-      BEGIN
-        SELECT RAISE(ABORT, 'admin_audit_append_only');
-      END`,
   ];
   for (const statement of statements) await db.run(statement);
   for (const extra of [
@@ -158,6 +163,10 @@ export async function migrateShared(db) {
     `ALTER TABLE api_keys ADD COLUMN scope TEXT`,
     `ALTER TABLE plan_features ADD COLUMN limit_value INTEGER`,
     `ALTER TABLE licenses ADD COLUMN shred_state TEXT`,
+    `ALTER TABLE licenses ADD COLUMN ended_at TEXT`,
+    `ALTER TABLE admin_audit ADD COLUMN seq INTEGER`,
+    `ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`,
+    `ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`,
   ]) {
     try { await db.run(extra); } catch (e) { /* column already present */ }
   }
@@ -182,8 +191,53 @@ export async function migrateShared(db) {
       [id, vendor, method, check, wakeable],
     );
   }
+  for (const guard of [
+    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_update
+      BEFORE UPDATE ON admin_audit
+      WHEN OLD.row_hash IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'admin_audit_append_only');
+      END`,
+    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_delete
+      BEFORE DELETE ON admin_audit
+      BEGIN
+        SELECT RAISE(ABORT, 'admin_audit_append_only');
+      END`,
+    `CREATE TRIGGER IF NOT EXISTS admin_audit_no_replace
+      BEFORE INSERT ON admin_audit
+      WHEN NEW.id IS NULL OR NEW.id = '' OR EXISTS (SELECT 1 FROM admin_audit WHERE id = NEW.id)
+      BEGIN
+        SELECT RAISE(ABORT, 'admin_audit_append_only');
+      END`,
+  ]) {
+    await db.run(guard);
+  }
+  await backfillAuditChain(db);
   await db.run(`UPDATE shared_schema SET version = ? WHERE id = 1`, [SHARED_VERSION]);
   return SHARED_VERSION;
+}
+
+async function backfillAuditChain(db) {
+  const rows = await db.all(
+    `SELECT id, operator_name, action, target_ref, result, ip_hash, created_at, seq, row_hash
+     FROM admin_audit ORDER BY COALESCE(seq, 0), created_at, id`,
+  );
+  let prev = AUDIT_GENESIS;
+  let n = 0;
+  for (const row of rows) {
+    if (row.row_hash && row.seq) {
+      n = Number(row.seq);
+      prev = row.row_hash;
+      continue;
+    }
+    n += 1;
+    const rowHash = await sha256Hex(auditPayload(prev, row));
+    await db.run(
+      `UPDATE admin_audit SET seq = ?, prev_hash = ?, row_hash = ? WHERE id = ? AND row_hash IS NULL`,
+      [n, prev, rowHash, row.id],
+    );
+    prev = rowHash;
+  }
 }
 
 export function createShared(db) {
@@ -198,7 +252,7 @@ export function createShared(db) {
                 l.plan_tier, l.updates_until, l.channel, l.addons_json,
                 l.notify_prefs_json, l.status AS license_status, l.internal,
                 l.wrapped_data_key, l.kek_version, l.dek_version,
-                k.expires_at, k.scope
+                k.expires_at, k.scope, l.ended_at
          FROM api_keys k
          JOIN licenses l ON l.id = k.license_id
          WHERE k.key_hash = ?`,
@@ -268,6 +322,50 @@ export function createShared(db) {
       if (status !== "active") {
         await db.run(`UPDATE api_keys SET status = ? WHERE license_id = ?`, ["inactive", licenseId]);
       }
+    },
+
+    async endLicense(licenseId, status, endedAt) {
+      const stamp = endedAt || new Date().toISOString();
+      await db.run(
+        `UPDATE licenses SET status = ?, ended_at = COALESCE(ended_at, ?) WHERE id = ?`,
+        [status, stamp, licenseId],
+      );
+      await db.run(`UPDATE api_keys SET status = 'inactive' WHERE license_id = ?`, [licenseId]);
+    },
+
+    async reactivateLicense(licenseId) {
+      await db.run(`UPDATE licenses SET status = 'active', ended_at = NULL WHERE id = ?`, [licenseId]);
+      await db.run(
+        `UPDATE api_keys SET status = 'active' WHERE license_id = ? AND kind = 'license_key'`,
+        [licenseId],
+      );
+    },
+
+    async rotateOwnerKey(row) {
+      await db.run(
+        `UPDATE api_keys SET status = 'inactive'
+         WHERE license_id = ? AND status = 'active'
+           AND (key_hash = ? OR kind = 'connection' OR kind = 'oauth')`,
+        [row.licenseId, row.oldHash],
+      );
+      await db.run(
+        `INSERT INTO api_keys (
+          key_hash, license_id, connection_id, kind, channel, status, created_at
+        ) VALUES (?, ?, NULL, 'license_key', NULL, 'active', ?)`,
+        [row.newHash, row.licenseId, row.now],
+      );
+    },
+
+    async listEndedLicenses(cutoffIso) {
+      return db.all(
+        `SELECT id, plan_tier, channel, internal, wrapped_data_key, dek_version, status, ended_at, shred_state
+         FROM licenses
+         WHERE ended_at IS NOT NULL AND ended_at <= ?
+           AND status != 'active'
+           AND (shred_state IS NULL OR shred_state != 'done')
+         ORDER BY ended_at`,
+        [cutoffIso],
+      );
     },
 
     async setPlanTier(licenseId, planTier) {
@@ -440,13 +538,49 @@ export function createShared(db) {
       return Number(result.changes || 0);
     },
 
-    // Insert only. UPDATE and DELETE are rejected by trigger.
+    // Insert only. UPDATE, DELETE, and REPLACE are rejected. Each row stores
+    // SHA-256(prev_hash + fields) so a console edit breaks verifyAudit.
     async audit(row) {
-      await db.run(
-        `INSERT INTO admin_audit (id, operator_name, action, target_ref, result, ip_hash, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [row.id, row.operator_name, row.action, row.target_ref || null, row.result, row.ip_hash || null, row.created_at],
+      const prevRows = await db.all(
+        `SELECT row_hash FROM admin_audit WHERE row_hash IS NOT NULL ORDER BY seq DESC LIMIT 1`,
       );
+      const prev = prevRows[0] && prevRows[0].row_hash ? prevRows[0].row_hash : AUDIT_GENESIS;
+      const seqRows = await db.all(`SELECT COALESCE(MAX(seq), 0) AS n FROM admin_audit`);
+      const seq = Number(seqRows[0] && seqRows[0].n || 0) + 1;
+      const stored = {
+        operator_name: row.operator_name,
+        action: row.action,
+        target_ref: row.target_ref || "",
+        result: row.result,
+        ip_hash: row.ip_hash || "",
+        created_at: row.created_at,
+      };
+      const rowHash = await sha256Hex(auditPayload(prev, stored));
+      await db.run(
+        `INSERT INTO admin_audit (
+          id, operator_name, action, target_ref, result, ip_hash, created_at, seq, prev_hash, row_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id, stored.operator_name, stored.action, stored.target_ref || null, stored.result,
+          stored.ip_hash || null, stored.created_at, seq, prev, rowHash,
+        ],
+      );
+    },
+
+    async verifyAudit() {
+      const rows = await db.all(
+        `SELECT id, seq, operator_name, action, target_ref, result, ip_hash, created_at, prev_hash, row_hash
+         FROM admin_audit ORDER BY seq`,
+      );
+      let prev = AUDIT_GENESIS;
+      for (const row of rows) {
+        const expect = await sha256Hex(auditPayload(prev, row));
+        if (row.prev_hash !== prev || row.row_hash !== expect) {
+          return { ok: false, checked: rows.length, broken_at: row.seq || row.id };
+        }
+        prev = row.row_hash;
+      }
+      return { ok: true, checked: rows.length };
     },
 
     categories() { return CATEGORY_LIST.slice(); },

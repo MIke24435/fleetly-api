@@ -20,6 +20,8 @@ const STALE_MS = 36 * 60 * 60 * 1000;
 
 const DEFAULT_STYLE = "Compact tables, no intro paragraph, phone-narrow columns, units named in the spec, and one example row to imitate.";
 export const STUCK_AFTER_MS = 30 * 60 * 1000;
+export const STUCK_GRACE_MS = 15 * 60 * 1000;
+export const KEY_ENDED_RETENTION_DAYS = 90;
 export const RETENTION_FALLBACK_DAYS = 90;
 export const RETENTION_WARNING_DAYS = 7;
 const VENDOR_ENUM = new Set(["claude", "chatgpt", "muse", "grok", "grok-bot"]);
@@ -967,15 +969,18 @@ export async function sweepLicense(ctx, options) {
   let expired = 0;
   let blobs = 0;
   if (opts.stuck !== false) {
-    const cutoff = new Date(Date.parse(now) - STUCK_AFTER_MS).toISOString();
+    let after = "";
     for (;;) {
       const rows = ctx.sql.all(
-        `SELECT * FROM tasks WHERE status = 'working' AND started_at IS NOT NULL AND started_at <= ?
+        `SELECT * FROM tasks WHERE status = 'working' AND started_at IS NOT NULL AND id > ?
          ORDER BY id LIMIT ?`,
-        [cutoff, SWEEP_PAGE],
+        [after, SWEEP_PAGE],
       );
       if (!rows.length) break;
       for (const task of rows) {
+        after = task.id;
+        const deadline = await stuckDeadline(ctx, task);
+        if (Date.parse(now) < deadline) continue;
         updateRow(ctx.sql, "tasks", task.id, {
           status: "inbox",
           claimed_by_connection: null,
@@ -1094,6 +1099,28 @@ async function syncCron(ctx, task) {
     status: task.status,
     next_run_at: due ? task.next_run_at : null,
   });
+}
+
+async function stuckDeadline(ctx, task) {
+  const started = Date.parse(task.started_at);
+  const fallback = (Number.isFinite(started) ? started : Date.parse(ctx.now())) + STUCK_AFTER_MS;
+  if (!task.claimed_by_connection) return fallback;
+  const conn = ctx.sql.all(
+    `SELECT id, schedule_json, last_check_at FROM connections WHERE id = ?`,
+    [task.claimed_by_connection],
+  )[0];
+  if (!conn) return fallback;
+  const raw = await openMaybe(ctx, "connections:" + conn.id + ":schedule_json", conn.schedule_json);
+  let schedule = null;
+  try { schedule = raw ? JSON.parse(raw) : null; } catch (e) { schedule = null; }
+  let nextMs = null;
+  if (schedule && schedule.next_check_at) nextMs = Date.parse(schedule.next_check_at);
+  const minutes = schedule && Number(schedule.every_minutes || schedule.interval_minutes);
+  if ((nextMs == null || !Number.isFinite(nextMs)) && minutes > 0 && conn.last_check_at) {
+    nextMs = Date.parse(conn.last_check_at) + minutes * 60 * 1000;
+  }
+  if (nextMs == null || !Number.isFinite(nextMs)) return fallback;
+  return nextMs + STUCK_GRACE_MS;
 }
 
 async function lookupHash(ctx, text) {

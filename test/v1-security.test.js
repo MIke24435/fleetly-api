@@ -191,7 +191,7 @@ describe("v1 security review", { concurrency: false }, () => {
     assert.equal((await mcp(env, token, "help", {})).status, 401);
   });
 
-  it("revokes connection keys and oauth tokens in D1 before KV, and a missing KV record is inactive", async () => {
+  it("revokes connection keys and oauth tokens in D1 before KV, and a missing KV record stays on D1", async () => {
     const { env, shared } = await makeEnv();
     const created = await register(env);
     const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
@@ -217,8 +217,43 @@ describe("v1 security review", { concurrency: false }, () => {
       body: JSON.stringify({ key: other }),
     }), env)).json();
     await env.LICENSES.store.delete("license:" + other);
-    assert.equal((await mcp(env, other, "help", {})).status, 401);
-    assert.equal((await shared.db.all("SELECT status FROM licenses WHERE id = ?", [second.license_id]))[0].status, "inactive");
+    assert.equal((await mcp(env, other, "help", {})).status, 200);
+    assert.equal((await shared.db.all("SELECT status FROM licenses WHERE id = ?", [second.license_id]))[0].status, "active");
+  });
+
+  it("does not lock a buyer out when KV errors, and returns 503 when D1 fails", async () => {
+    const { env, shared } = await makeEnv();
+    const created = await register(env);
+    const originalGet = env.LICENSES.get.bind(env.LICENSES);
+    env.LICENSES.get = async (key, type) => {
+      if (String(key).startsWith("license:")) throw new Error("kv_down");
+      return originalGet(key, type);
+    };
+    const started = Date.now();
+    const hung = await mcp(env, KEY, "help", {});
+    assert.equal(hung.status, 200);
+    assert.ok(Date.now() - started < 1000);
+    assert.equal((await shared.db.all("SELECT status, ended_at FROM licenses WHERE id = ?", [created.license_id]))[0].status, "active");
+    env.LICENSES.get = async (key, type) => {
+      if (String(key).startsWith("license:")) return new Promise(() => {});
+      return originalGet(key, type);
+    };
+    const slowStart = Date.now();
+    const slow = await mcp(env, KEY, "help", {});
+    assert.equal(slow.status, 200);
+    assert.ok(Date.now() - slowStart < 1200);
+    assert.equal((await shared.db.all("SELECT status FROM licenses WHERE id = ?", [created.license_id]))[0].status, "active");
+    const originalAuth = shared.getAuth.bind(shared);
+    shared.getAuth = async () => { throw new Error("d1_down"); };
+    const down = await mcp(env, KEY, "help", {});
+    assert.equal(down.status, 503);
+    assert.equal(down.body.error, "unavailable");
+    shared.getAuth = originalAuth;
+    env.LICENSES.get = originalGet;
+    await env.LICENSES.put("license:" + KEY, JSON.stringify({ ...licenseRecord(), status: "revoked" }));
+    assert.equal((await mcp(env, KEY, "help", {})).status, 401);
+    assert.equal((await shared.db.all("SELECT status, ended_at FROM licenses WHERE id = ?", [created.license_id]))[0].status, "revoked");
+    assert.ok((await shared.db.all("SELECT ended_at FROM licenses WHERE id = ?", [created.license_id]))[0].ended_at);
   });
 
   it("restores the previous status, requeues stuck work, and expires retained content", async () => {
@@ -607,6 +642,145 @@ describe("v1 security review", { concurrency: false }, () => {
     assert.match(toml, /storage = "sqlite"/);
     assert.equal(toml.includes("new_sqlite_classes"), false);
     assert.equal(toml.includes("durable_objects"), false);
+  });
+
+  it("shreds a license 90 days after it ends, including reports, notes, and settings", async () => {
+    const { env, shared, silos } = await makeEnv();
+    const { sqlOf } = await import("../v1/harness.js");
+    const { KEY_ENDED_RETENTION_DAYS } = await import("../v1/silo.js");
+    assert.equal(KEY_ENDED_RETENTION_DAYS, 90);
+    const created = await register(env);
+    await mcp(env, KEY, "tasks", { action: "queue", request: "keep until the key ends", assigned_ai: "Claude" });
+    await mcp(env, KEY, "tasks", { action: "note", task_no: 1, body: "a note" });
+    await mcp(env, KEY, "reports", { action: "save", name: "Ended report", spec: "spec", query: { q: "x" } });
+    await mcp(env, KEY, "reports", { action: "style", style: "narrow" });
+    const recent = new Date(Date.now() - 2 * 86400000).toISOString();
+    await shared.endLicense(created.license_id, "revoked", recent);
+    await runSweeps(env, { stuck: false, retention: false });
+    const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM tasks")[0].n, 1);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM notes")[0].n, 1);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM saved_reports")[0].n, 1);
+    await shared.reactivateLicense(created.license_id);
+    assert.equal((await shared.db.all("SELECT ended_at, status FROM licenses WHERE id = ?", [created.license_id]))[0].ended_at, null);
+    const old = new Date(Date.now() - 100 * 86400000).toISOString();
+    await shared.endLicense(created.license_id, "revoked", old);
+    const swept = await runSweeps(env, { stuck: false, retention: false });
+    assert.ok(swept.ended >= 1);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM tasks")[0].n, 0);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM notes")[0].n, 0);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM saved_reports")[0].n, 0);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM saved_queries")[0].n, 0);
+    assert.equal(sql.all("SELECT value FROM settings WHERE key = 'shredded'")[0].value, "1");
+    assert.equal(sql.all("SELECT value FROM settings WHERE key = 'report_style'").length, 0);
+    assert.equal((await shared.db.all("SELECT wrapped_data_key, shred_state FROM licenses WHERE id = ?", [created.license_id]))[0].wrapped_data_key, null);
+  });
+
+  it("revokes connection keys on dispute and carries the silo across a key rotation", async () => {
+    const { env, shared } = await makeEnv();
+    const created = await register(env);
+    const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    const minted = await (await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/oauth/token", {
+      method: "POST", headers: { authorization: "Bearer " + KEY },
+    }), env)).json();
+    await mcp(env, KEY, "tasks", { action: "queue", request: "survives rotation", assigned_ai: "Claude" });
+    await env.LICENSES.put("stripe-payment:pi_qa_dispute", JSON.stringify({ key: KEY, product: "template" }));
+    env.STRIPE_WEBHOOK_SECRET = "whsec_qa";
+    const payload = JSON.stringify({
+      id: "evt_qa_dispute",
+      livemode: true,
+      type: "charge.dispute.created",
+      data: { object: { payment_intent: "pi_qa_dispute" } },
+    });
+    const t = Math.floor(Date.now() / 1000);
+    const macKey = await crypto.subtle.importKey(
+      "raw", new TextEncoder().encode("whsec_qa"),
+      { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+    );
+    const mac = await crypto.subtle.sign("HMAC", macKey, new TextEncoder().encode(t + "." + payload));
+    const hex = [...new Uint8Array(mac)].map(b => b.toString(16).padStart(2, "0")).join("");
+    const dispute = await worker.fetch(new Request("https://api.fleetlybots.com/api/stripe-webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "t=" + t + ",v1=" + hex, "content-type": "application/json" },
+      body: payload,
+    }), env);
+    assert.equal(dispute.status, 200);
+    assert.equal((await mcp(env, connectionKey, "tasks", { action: "list" })).status, 401);
+    assert.equal((await mcp(env, minted.access_token, "help", {})).status, 401);
+    assert.equal((await shared.db.all("SELECT status FROM licenses WHERE id = ?", [created.license_id]))[0].status, "disputed");
+    assert.ok((await shared.db.all("SELECT ended_at FROM licenses WHERE id = ?", [created.license_id]))[0].ended_at);
+    await shared.reactivateLicense(created.license_id);
+    await env.LICENSES.put("license:" + KEY, JSON.stringify(licenseRecord()));
+    const rotated = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/rotate-key", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ key: KEY }),
+    }), env);
+    const body = await rotated.json();
+    assert.equal(rotated.status, 200);
+    assert.equal((await mcp(env, KEY, "tasks", { action: "list" })).status, 401);
+    assert.equal((await mcp(env, connectionKey, "tasks", { action: "list" })).status, 401);
+    const listed = await mcp(env, body.key, "tasks", { action: "list" });
+    assert.equal(listed.status, 200);
+    assert.match(listed.text, /survives rotation/);
+    const keys = await shared.db.all("SELECT kind, status FROM api_keys WHERE license_id = ?", [created.license_id]);
+    assert.equal(keys.filter(row => row.kind === "license_key" && row.status === "active").length, 1);
+    assert.equal(keys.filter(row => row.kind !== "license_key" && row.status === "active").length, 0);
+  });
+
+  it("requeues from the connection schedule and falls back to 30 minutes", async () => {
+    const { env, silos } = await makeEnv();
+    const { sqlOf } = await import("../v1/harness.js");
+    const created = await register(env);
+    const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    await mcp(env, KEY, "tasks", { action: "queue", request: "soon", assigned_ai: "Claude" });
+    await mcp(env, connectionKey, "tasks", { action: "claim", task_no: 1 });
+    await mcp(env, KEY, "tasks", { action: "queue", request: "late", assigned_ai: "Claude" });
+    await mcp(env, connectionKey, "tasks", { action: "claim", task_no: 2 });
+    const sql = sqlOf(silos, created.license_id);
+    const recent = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    const old = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    sql.run(`UPDATE tasks SET started_at = ? WHERE task_no = 1`, [recent]);
+    sql.run(`UPDATE tasks SET started_at = ? WHERE task_no = 2`, [old]);
+    sql.run(
+      `UPDATE connections SET schedule_json = ?, last_check_at = ?`,
+      [JSON.stringify({ every_minutes: 60 }), recent],
+    );
+    await runSweeps(env, { stuck: true, retention: false });
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "working");
+    sql.run(`UPDATE connections SET last_check_at = ?`, [old]);
+    sql.run(`UPDATE tasks SET started_at = ? WHERE task_no = 1`, [old]);
+    await runSweeps(env, { stuck: true, retention: false });
+    assert.equal(sql.all("SELECT status, routing_reason FROM tasks WHERE task_no = 1")[0].routing_reason, "stuck");
+  });
+
+  it("chains admin audit rows and rejects a replace", async () => {
+    const { env, shared } = await makeEnv();
+    await register(env);
+    const verified = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/audit/verify", {
+      method: "POST",
+      headers: { "x-admin-key": ADMIN_KEY },
+    }), env);
+    const report = await verified.json();
+    assert.equal(verified.status, 200);
+    assert.equal(report.ok, true);
+    assert.ok(report.checked >= 1);
+    const row = (await shared.db.all("SELECT id, result FROM admin_audit ORDER BY seq LIMIT 1"))[0];
+    await assert.rejects(() => shared.db.run(
+      `INSERT OR REPLACE INTO admin_audit (id, operator_name, action, target_ref, result, ip_hash, created_at, seq, prev_hash, row_hash)
+       VALUES (?, 'qa', 'register', '', 'tampered', '', '2026-12-15T00:00:00.000Z', 1, 'genesis', 'nope')`,
+      [row.id],
+    ));
+    await shared.db.run(`DROP TRIGGER admin_audit_no_update`);
+    await shared.db.run(`UPDATE admin_audit SET result = 'tampered' WHERE id = ?`, [row.id]);
+    const broken = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/audit/verify", {
+      method: "POST",
+      headers: { "x-admin-key": ADMIN_KEY },
+    }), env);
+    assert.equal(broken.status, 409);
+    assert.equal((await broken.json()).ok, false);
   });
 
   it("keys request and name hashes with the license data key and clears them", async () => {

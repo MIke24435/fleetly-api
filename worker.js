@@ -37,7 +37,7 @@ import {
 } from "./updates.js";
 
 import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
-import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, LicenseSilo, adminIpAllowed, recordLegacyAudit, ensureShared } from "./v1/server.js";
+import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, markLicenseActive, rotateStoredLicense, LicenseSilo, adminIpAllowed, recordLegacyAudit, ensureShared } from "./v1/server.js";
 import { sha256Hex, stagingSecretRejected } from "./v1/crypto.js";
 
 const SKILLS = {
@@ -81,21 +81,40 @@ function parseJson(raw, fallback) {
   try { return JSON.parse(raw); } catch (e) { return fallback; }
 }
 
+const KV_READ_MS = 800;
+
+async function readLicenseRecord(env, key) {
+  const live = await env.LICENSES.get("license:" + key, "json");
+  if (live) return { record: live, test: false, storageKey: "license:" + key };
+  const testRec = await env.LICENSES.get("test:license:" + key, "json");
+  if (testRec) return { record: testRec, test: true, storageKey: "test:license:" + key };
+  return null;
+}
+
 async function loadLicense(env, key) {
   if (!env || !env.LICENSES || !key) return null;
+  let timer;
   try {
-    const live = await env.LICENSES.get("license:" + key, "json");
-    if (live) return { record: live, test: false, storageKey: "license:" + key };
-    const testRec = await env.LICENSES.get("test:license:" + key, "json");
-    if (testRec) return { record: testRec, test: true, storageKey: "test:license:" + key };
-  } catch (e) { return null; }
-  return null;
+    return await Promise.race([
+      readLicenseRecord(env, key),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error("kv_timeout"), { code: "kv_timeout" })), KV_READ_MS);
+      }),
+    ]);
+  } catch (e) {
+    return { unknown: true };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // One gate for every buyer endpoint: the record must exist and be active.
 // Revoked, refunded, disputed, and deactivated keys all fail it.
 async function requireActiveLicense(env, key) {
   const found = await loadLicense(env, key);
+  if (found && found.unknown) {
+    return { ok: false, response: json({ ok: false, error: "unavailable", retry: true }, 503) };
+  }
   if (!isActiveLicense(found && found.record)) {
     return { ok: false, response: json({ ok: false, error: "license", message: LICENSE_MSG }, 403) };
   }
@@ -1401,6 +1420,9 @@ async function handleDisputeCreated(obj, env, testMode) {
     const record = await env.LICENSES.get(storageKey, "json");
     if (record) {
       record.status = "disputed";
+      record.disputed_at = new Date().toISOString();
+      // D1 first: connection keys and OAuth tokens stop before the KV write.
+      await markLicenseInactive(env, key, "disputed");
       // A dispute also cancels the pending $8/mo schedule, so the buyer
       // is not charged in 180 days. Best-effort; a cancel failure is
       // recorded for ops and never blocks the dispute handling.
@@ -1449,6 +1471,7 @@ async function handleSubscriptionCreated(obj, env, testMode) {
   if (obj.id) record.stripe_subscription = stripeId(obj.id);
   record.plan = "membership";
   record.status = "active";
+  await markLicenseActive(env, loaded.key);
   if (scheduleId && record.stripe_subscription_schedule === scheduleId && !record.updates_schedule_released) {
     const released = await releaseUpdatesSchedule(env, testMode, scheduleId);
     if (released.ok) {
@@ -1508,6 +1531,7 @@ async function handleSubscriptionUpdated(obj, env, testMode) {
   if (loaded && (obj.status === "active" || obj.status === "trialing") && loaded.record.plan !== "membership") {
     loaded.record.plan = "membership";
     loaded.record.status = "active";
+    await markLicenseActive(env, loaded.key);
     await env.LICENSES.put(loaded.storageKey, JSON.stringify(loaded.record));
     return json({ ok: true, membership_restored: true });
   }
@@ -1685,6 +1709,9 @@ async function handleRotate(request, env) {
   const testMode = found.test;
   const newKey = await issueUniqueLicenseKey(env, testMode);
   if (!newKey) return done(json({ ok: false, error: "key_collision" }, 500));
+  // D1 first: retire the old key, its connection keys, and its OAuth tokens,
+  // and point the new key at the same license so the silo is not orphaned.
+  await rotateStoredLicense(env, oldKey, newKey);
   const today = new Date().toISOString().split("T")[0];
   const fresh = {
     email: found.record.email || "",
@@ -2055,6 +2082,10 @@ async function runUpdates(env, options) {
   for (const key of keys) {
     const ending = licenseEnding(key);
     const found = await loadLicense(env, key);
+    if (found && found.unknown) {
+      skipped.push({ license_ending: ending, reason: "unavailable" });
+      continue;
+    }
     if (!isActiveLicense(found && found.record)) {
       skipped.push({ license_ending: ending, reason: "inactive" });
       continue;

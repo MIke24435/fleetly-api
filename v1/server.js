@@ -24,6 +24,7 @@ import {
   describeTask,
   migrateContentHashes,
   RETENTION_FALLBACK_DAYS,
+  KEY_ENDED_RETENTION_DAYS,
 } from "./silo.js";
 
 const OAUTH_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -54,20 +55,50 @@ export async function ensureShared(env) {
   return pending;
 }
 
+const EXPLICIT_END = new Set(["revoked", "expired", "refunded", "disputed"]);
+
+function unavailable(message) {
+  const err = new Error(message || "unavailable");
+  err.code = "unavailable";
+  return err;
+}
+
 export async function resolveCredential(shared, token, loadLicense) {
-  if (!token || !shared) return null;
-  const row = await shared.getAuth(await sha256Hex(token));
+  if (!token) return null;
+  if (!shared) throw unavailable("d1_unavailable");
+  let row;
+  try {
+    row = await shared.getAuth(await sha256Hex(token));
+  } catch (e) {
+    throw unavailable("d1_unavailable");
+  }
   if (!row || row.key_status !== "active" || row.license_status !== "active") return null;
   const nowIso = new Date().toISOString();
-  if (row.expires_at && row.expires_at <= nowIso) return null;
+  if (row.expires_at && row.expires_at <= nowIso) {
+    if (row.kind === "license_key") await shared.endLicense(row.license_id, "expired", nowIso);
+    return null;
+  }
   if (row.kind === "oauth" && row.scope && row.scope.split(",").indexOf("mcp") < 0) return null;
   if (row.kind === "license_key" && typeof loadLicense === "function") {
-    const found = await loadLicense(token);
-    if (!found || !found.record || found.record.status !== "active") {
-      await shared.setLicenseStatus(row.license_id, (found && found.record && found.record.status) || "inactive");
-      return null;
+    let found;
+    try {
+      found = await loadLicense(token);
+    } catch (e) {
+      found = { unknown: true };
     }
-    if (found.record.plan && found.record.plan !== row.plan_tier) {
+    if (!found || found.unknown) {
+      // KV miss from an error or timeout. D1 already says the key is active.
+    } else if (found.record && EXPLICIT_END.has(found.record.status)) {
+      await shared.endLicense(row.license_id, found.record.status, new Date().toISOString());
+      return null;
+    } else if (!found.record) {
+      // A deleted KV row is not an explicit revoke. Keep the D1 decision.
+    } else if (found.record.status === "active" && row.ended_at) {
+      await shared.reactivateLicense(row.license_id);
+      row.ended_at = null;
+      row.license_status = "active";
+    }
+    if (found && found.record && found.record.plan && found.record.plan !== row.plan_tier) {
       await shared.setPlanTier(row.license_id, found.record.plan);
       row.plan_tier = found.record.plan;
     }
@@ -315,9 +346,21 @@ export async function handleV1Request(request, env, deps) {
     if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
     return fanOut(request, env, shared);
   }
+  if (path === "/api/v1/admin/audit/verify") {
+    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    return verifyAuditRoute(request, env, shared);
+  }
 
   const token = credentialFrom(request);
-  const auth = await resolveCredential(shared, token, deps && deps.loadLicense);
+  let auth;
+  try {
+    auth = await resolveCredential(shared, token, deps && deps.loadLicense);
+  } catch (err) {
+    if (err && err.code === "unavailable") {
+      return v1Json({ ok: false, error: "unavailable", retry: true }, 503);
+    }
+    throw err;
+  }
   if (!auth) return v1Json({ ok: false, error: "unauthorized" }, 401);
 
   if (request.method === "GET" && path === "/api/v1/open-tasks") {
@@ -435,6 +478,10 @@ async function registerLicense(request, env, shared, deps) {
     return v1Json({ ok: false, error: "key_required" }, 400, { admin: true });
   }
   const found = await deps.loadLicense(key);
+  if (found && found.unknown) {
+    await writeAudit(request, env, shared, operator.operator, "register", "", "unavailable");
+    return v1Json({ ok: false, error: "unavailable", retry: true }, 503, { admin: true });
+  }
   if (!found || !found.record || found.record.status !== "active") {
     await writeAudit(request, env, shared, operator.operator, "register", "", "license");
     return v1Json({ ok: false, error: "license" }, 403, { admin: true });
@@ -747,9 +794,51 @@ export async function runSweeps(env, options) {
     }
     if (rows.length < pageSize) break;
   }
-  const counts = { licenses, pages, failed, stuck, warned, expired, blobs };
+  const endedCutoff = new Date(Date.now() - KEY_ENDED_RETENTION_DAYS * 86400000).toISOString();
+  const ended = await shared.listEndedLicenses(endedCutoff);
+  let endedSwept = 0;
+  for (const row of ended) {
+    try {
+      await shredStoredLicense(env, shared, row);
+      endedSwept += 1;
+    } catch (err) {
+      failed += 1;
+    }
+  }
+  const counts = { licenses, pages, failed, stuck, warned, expired, blobs, ended: endedSwept };
   console.log(JSON.stringify({ event: "sweep_complete", ...counts }));
   return { swept: licenses, ...counts };
+}
+
+async function shredStoredLicense(env, shared, row) {
+  await shared.clearWrappedKey(row.id);
+  await shared.setShredState(row.id, "key_cleared");
+  const id = env.LICENSE_SILO.idFromName(row.id);
+  const stub = env.LICENSE_SILO.get(id);
+  const response = await stub.fetch(new Request("https://silo.internal/shred", {
+    method: "POST",
+    body: JSON.stringify({
+      op: "shred",
+      license_id: row.id,
+      key_cleared: true,
+      plan_tier: row.plan_tier,
+      channel: row.channel,
+      internal: !!row.internal,
+    }),
+  }));
+  const payload = await response.json();
+  if (!payload.ok) throw new Error(payload.error || "shred_failed");
+  await deleteOpenCounts(buildKv(env), row.id);
+  await shared.purgeLicenseResidue(row.id);
+  await shared.setShredState(row.id, "done");
+}
+
+async function verifyAuditRoute(request, env, shared) {
+  const operator = await requireOperator(request, env, shared);
+  if (!operator.ok) return v1Json(operator.body, operator.status, { admin: true });
+  const report = await shared.verifyAudit();
+  await writeAudit(request, env, shared, operator.operator, "audit-verify", "", report.ok ? "ok" : "broken");
+  return v1Json({ ok: report.ok, checked: report.checked, broken_at: report.broken_at || null }, report.ok ? 200 : 409, { admin: true });
 }
 
 export async function markLicenseInactive(env, key, status) {
@@ -757,7 +846,30 @@ export async function markLicenseInactive(env, key, status) {
   if (!shared || !key) return false;
   const row = await shared.getAuth(await sha256Hex(key));
   if (!row) return false;
-  await shared.setLicenseStatus(row.license_id, status || "inactive");
+  await shared.endLicense(row.license_id, status || "revoked", new Date().toISOString());
+  return true;
+}
+
+export async function markLicenseActive(env, key) {
+  const shared = await ensureShared(env || {});
+  if (!shared || !key) return false;
+  const row = await shared.getAuth(await sha256Hex(key));
+  if (!row) return false;
+  await shared.reactivateLicense(row.license_id);
+  return true;
+}
+
+export async function rotateStoredLicense(env, oldKey, newKey) {
+  const shared = await ensureShared(env || {});
+  if (!shared || !oldKey || !newKey) return false;
+  const row = await shared.getAuth(await sha256Hex(oldKey));
+  if (!row) return false;
+  await shared.rotateOwnerKey({
+    licenseId: row.license_id,
+    oldHash: row.key_hash,
+    newHash: await sha256Hex(newKey),
+    now: new Date().toISOString(),
+  });
   return true;
 }
 
