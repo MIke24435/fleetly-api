@@ -134,12 +134,22 @@ describe("v1 security review", { concurrency: false }, () => {
     await ensureUpdateSendSchema(env.DB);
     const hash = await sha256Hex(KEY);
     const now = new Date().toISOString();
+    const buyer = "buyer-shred@example.com";
+    const coordinator = "coord-shred@example.com";
+    await env.DB.prepare(
+      `INSERT INTO update_licenses (license_key_hash, coordinator_email, email, status, updated_at)
+       VALUES (?, ?, ?, 'active', ?)`
+    ).bind(hash, coordinator, buyer, now).run();
+    await env.DB.prepare(
+      `INSERT INTO update_purge_retries (license_key_hash, coordinator_email, email, status, updated_at)
+       VALUES (?, ?, ?, 'active', ?)`
+    ).bind(hash, coordinator, buyer, now).run();
     await env.DB.prepare(
       `INSERT INTO update_send_parts (
          batch_id, batch_hash, part, parts_total, update_id, recipient, license_key_hash,
          status, attempts, queued_at, updated_at
-       ) VALUES ('batch-shred', 'h', 1, 1, 'FU-1', 'buyer@example.com', ?, 'sent', 1, ?, ?)`
-    ).bind(hash, now, now).run();
+       ) VALUES ('batch-shred', 'h', 1, 1, 'FU-1', ?, ?, 'sent', 1, ?, ?)`
+    ).bind(coordinator, hash, now, now).run();
     await env.DB.prepare(
       `INSERT INTO update_send_parts (
          batch_id, batch_hash, part, parts_total, update_id, recipient, license_key_hash,
@@ -154,6 +164,13 @@ describe("v1 security review", { concurrency: false }, () => {
     assert.equal((await shred.json()).shredded, true);
     const left = await env.DB.prepare("SELECT batch_id FROM update_send_parts ORDER BY batch_id").all();
     assert.deepEqual(left.results.map(row => row.batch_id), ["batch-keep"]);
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+    for (const table of tables) {
+      const rows = db.prepare("SELECT * FROM " + table.name).all();
+      const dump = JSON.stringify(rows);
+      assert.equal(dump.includes(buyer), false, table.name);
+      assert.equal(dump.includes(coordinator), false, table.name);
+    }
   });
 
   it("clears the wrapped key before blob deletion and a retry finishes", async () => {

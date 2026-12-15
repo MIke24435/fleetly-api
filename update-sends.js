@@ -109,13 +109,13 @@ export async function ensureUpdateSendSchema(db) {
   await db.prepare(UPDATE_PURGE_RETRIES_TABLE).run();
 }
 
-export async function findRecipientBatch(db, recipient, batchHash) {
+export async function findRecipientBatch(db, recipient, batchHash, licenseKeyHash) {
   const res = await db.prepare(
-    `SELECT ${PART_COLUMNS}
+    `SELECT ${PART_COLUMNS}, license_key_hash
      FROM update_send_parts
-     WHERE recipient = ? AND batch_hash = ?
+     WHERE recipient = ? AND batch_hash = ? AND license_key_hash = ?
      ORDER BY part`
-  ).bind(recipient, batchHash).all();
+  ).bind(recipient, batchHash, licenseKeyHash || "").all();
   return res.results || [];
 }
 
@@ -274,6 +274,22 @@ export async function purgeUpdateSendsForLicense(db, row) {
   }
 }
 
+export async function getUpdateLicense(db, hash) {
+  if (!db || !hash) return null;
+  await ensureUpdateSendSchema(db);
+  return db.prepare(
+    `SELECT license_key_hash, coordinator_email, email, status
+     FROM update_licenses WHERE license_key_hash = ?`
+  ).bind(hash).first();
+}
+
+// Drops this license's contact row so its addresses are not kept.
+export async function forgetUpdateLicense(db, hash) {
+  if (!db || !hash) return;
+  await ensureUpdateSendSchema(db);
+  await db.prepare(`DELETE FROM update_licenses WHERE license_key_hash = ?`).bind(hash).run();
+}
+
 export async function rememberUpdateLicense(db, row) {
   await ensureUpdateSendSchema(db);
   await db.prepare(
@@ -344,14 +360,7 @@ export async function retryPendingPurges(db) {
   ).all();
   for (const row of pending.results || []) {
     try {
-      const now = new Date().toISOString();
-      await rememberUpdateLicense(db, {
-        license_key_hash: row.license_key_hash,
-        coordinator_email: row.coordinator_email,
-        email: row.email,
-        status: row.status,
-        now,
-      });
+      await forgetUpdateLicense(db, row.license_key_hash);
       await purgeUpdateSendsForLicense(db, {
         license_key_hash: row.license_key_hash,
         emails: [row.email, row.coordinator_email].filter(Boolean),
@@ -364,7 +373,20 @@ export async function retryPendingPurges(db) {
   }
 }
 
+// Requeue is for stuck or failed parts, or a sending part whose clock is
+// already past the 24h stuck threshold. A live sending lease is refused.
+export function requeueAllowed(part, nowMs) {
+  if (!part) return false;
+  if (part.status === "stuck" || part.status === "failed") return true;
+  if (part.status !== "sending") return false;
+  const started = Date.parse(part.first_attempt_at || part.claimed_at || "");
+  if (!Number.isFinite(started)) return false;
+  return nowMs - started >= STUCK_SENDING_MS;
+}
+
 export async function requeueUpdatePart(db, row) {
+  const current = await getSendPart(db, row.batch_id, row.recipient, row.part);
+  if (!requeueAllowed(current, Date.parse(row.now))) return 0;
   const result = await db.prepare(
     `UPDATE update_send_parts
      SET status = 'queued',
@@ -403,7 +425,7 @@ export async function listIncompleteBatches(db) {
   const open = await db.prepare(
     `SELECT DISTINCT batch_id, recipient
      FROM update_send_parts
-     WHERE status != 'sent'
+     WHERE status NOT IN ('sent', 'abandoned')
      ORDER BY recipient, batch_id`
   ).all();
   const batches = [];
@@ -423,6 +445,21 @@ export async function listIncompleteBatches(db) {
     });
   }
   return batches;
+}
+
+export async function listAbandonedParts(db) {
+  const res = await db.prepare(
+    `SELECT batch_id, part, update_id, status
+     FROM update_send_parts
+     WHERE status = 'abandoned'
+     ORDER BY batch_id, part`
+  ).all();
+  return (res.results || []).map(row => ({
+    batch_id: row.batch_id,
+    part: row.part,
+    update_id: row.update_id,
+    status: "abandoned",
+  }));
 }
 
 function publicPart(row) {

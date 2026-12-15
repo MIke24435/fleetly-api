@@ -515,12 +515,15 @@ export async function hashUpdateBatch(changes) {
   return sha256Hex(canonicalJson(changes || []));
 }
 
-// Stable per recipient and change list, so a retry finds the same batch.
-export async function batchIdFor(recipient, batchHash) {
-  const hex = await sha256Hex(canonicalJson({
+// Stable per license, recipient, and change list, so a retry finds the same
+// batch and a second license that shares the inbox gets its own.
+export async function batchIdFor(recipient, batchHash, licenseKeyHash) {
+  const body = {
     batch_hash: batchHash,
     recipient: String(recipient || ""),
-  }));
+  };
+  if (licenseKeyHash) body.license_key_hash = String(licenseKeyHash);
+  const hex = await sha256Hex(canonicalJson(body));
   return hex.slice(0, 32);
 }
 

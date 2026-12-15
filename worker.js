@@ -58,6 +58,8 @@ import {
   findRecipientBatch,
   getSendPart,
   insertQueuedPart,
+  forgetUpdateLicense,
+  listAbandonedParts,
   listIncompleteBatches,
   markPartFailed,
   markPartSent,
@@ -65,6 +67,7 @@ import {
   purgeUpdateSendsForLicense,
   releaseBatchClaim,
   rememberUpdateLicense,
+  requeueAllowed,
   requeueUpdatePart,
   retryPendingPurges,
 } from "./update-sends.js";
@@ -173,9 +176,9 @@ async function requireNamedAdmin(request, env) {
   return { operator };
 }
 
-async function finishAdmin(request, env, operator, action, response) {
+async function finishAdmin(request, env, operator, action, response, targetRef) {
   const result = response.status >= 200 && response.status < 300 ? "ok" : "failed";
-  await recordLegacyAudit(request, env, operator, action, result);
+  await recordLegacyAudit(request, env, operator, action, result, targetRef || "");
   return response;
 }
 
@@ -1944,13 +1947,7 @@ async function purgeLicenseSends(env, licenseKey, record) {
   const buyer = (record && record.email) || null;
   try {
     await retryPendingPurges(env.DB);
-    await rememberUpdateLicense(env.DB, {
-      license_key_hash: hash,
-      coordinator_email: coordinator,
-      email: buyer,
-      status: status,
-      now: new Date().toISOString(),
-    });
+    await forgetUpdateLicense(env.DB, hash);
     await purgeUpdateSendsForLicense(env.DB, {
       license_key_hash: hash,
       emails: [buyer, coordinator].filter(Boolean),
@@ -1958,7 +1955,10 @@ async function purgeLicenseSends(env, licenseKey, record) {
     });
     await clearPurgeRetry(env.DB, hash);
   } catch (e) {
-    console.warn(JSON.stringify({ event: "update_send_purge_failed", license_key_hash: hash }));
+    console.warn(JSON.stringify({
+      event: "update_send_purge_failed",
+      license_key_prefix: String(hash).slice(0, 8),
+    }));
     try {
       await enqueuePurgeRetry(env.DB, {
         license_key_hash: hash,
@@ -1983,12 +1983,14 @@ async function flagStuckSending(db, row, stuckBefore, now) {
     recipient: row.recipient,
     part: row.part,
   });
-  console.warn(JSON.stringify({
+  const stuckEvent = {
     event: "update_part_stuck",
     batch_id: row.batch_id,
     part: row.part,
     update_id: row.update_id,
-  }));
+  };
+  if (row.license_key_hash) stuckEvent.license_key_prefix = String(row.license_key_hash).slice(0, 8);
+  console.warn(JSON.stringify(stuckEvent));
   return true;
 }
 
@@ -2216,13 +2218,18 @@ async function runUpdates(env, options) {
     }
     if (env.DB && found && found.record) {
       try {
-        await rememberUpdateLicense(env.DB, {
-          license_key_hash: await sha256Hex(key),
-          coordinator_email: found.record.coordinator_email || null,
-          email: found.record.email || null,
-          status: found.record.status || "active",
-          now: new Date().toISOString(),
-        });
+        const hash = await sha256Hex(key);
+        if (isActiveLicense(found.record)) {
+          await rememberUpdateLicense(env.DB, {
+            license_key_hash: hash,
+            coordinator_email: found.record.coordinator_email || null,
+            email: found.record.email || null,
+            status: "active",
+            now: new Date().toISOString(),
+          });
+        } else {
+          await forgetUpdateLicense(env.DB, hash);
+        }
       } catch (e) {
         console.warn(JSON.stringify({ event: "update_license_remember_failed" }));
       }
@@ -2339,9 +2346,10 @@ async function runUpdates(env, options) {
     const ending = licenseEnding(row.key);
     const batchChanges = changesForItems(groups.flat());
     const batchHash = await hashUpdateBatch(batchChanges);
-    const batchId = await batchIdFor(row.to, batchHash);
+    const licenseKeyHash = await sha256Hex(row.key);
+    const batchId = await batchIdFor(row.to, batchHash, licenseKeyHash);
     let stored = [];
-    if (env.DB) stored = await findRecipientBatch(env.DB, row.to, batchHash);
+    if (env.DB) stored = await findRecipientBatch(env.DB, row.to, batchHash, licenseKeyHash);
     if (stored.length && stored.length !== groups.length) {
       return {
         ok: false,
@@ -2354,7 +2362,6 @@ async function runUpdates(env, options) {
 
     const reusing = stored.length > 0;
     let partIds = reusing ? stored.map(entry => entry.update_id) : null;
-    const licenseKeyHash = await sha256Hex(row.key);
     if (!reusing) {
       const freshIds = await allocateIds(groups.length);
       if (!dryRun) {
@@ -2371,7 +2378,7 @@ async function runUpdates(env, options) {
             now: now,
           });
         }
-        stored = await findRecipientBatch(env.DB, row.to, batchHash);
+        stored = await findRecipientBatch(env.DB, row.to, batchHash, licenseKeyHash);
         partIds = stored.map(entry => entry.update_id);
       } else {
         partIds = freshIds;
@@ -2590,8 +2597,9 @@ async function runUpdates(env, options) {
     }
     if (renderFailed || dryRun) continue;
 
-    const after = await findRecipientBatch(env.DB, row.to, batchHash);
-    if (after.length && after.every(entry => entry.status === "sent")) {
+    const after = await findRecipientBatch(env.DB, row.to, batchHash, licenseKeyHash);
+    const terminal = after.length && after.every(entry => entry.status === "sent" || entry.status === "abandoned");
+    if (terminal) {
       anyComplete = true;
       await env.LICENSES.put(row.sentKey, JSON.stringify({
         update_id: partIds[partIds.length - 1],
@@ -2608,6 +2616,7 @@ async function runUpdates(env, options) {
   if (anyComplete) await env.LICENSES.put("updates-release-version", fleetlyUpdate);
 
   const incomplete = env.DB ? await listIncompleteBatches(env.DB) : [];
+  const abandoned = env.DB ? await listAbandonedParts(env.DB) : [];
 
   return {
     ok: true,
@@ -2621,6 +2630,7 @@ async function runUpdates(env, options) {
     emails: emails,
     skipped: skipped,
     incomplete: incomplete,
+    abandoned: abandoned,
     catalog_empty: catalog.length === 0,
   };
 }
@@ -2629,14 +2639,15 @@ async function handleClearUpdatePart(request, env) {
   if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
   const gate = await requireNamedAdmin(request, env);
   if (gate.denied) return gate.denied;
-  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.clear-update-part", response);
-  if (!env.DB) return done(json({ ok: false, error: "not_configured" }, 503));
+  if (!env.DB) return finishAdmin(request, env, gate.operator, "legacy.clear-update-part", json({ ok: false, error: "not_configured" }, 503));
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const batchId = String(body.batch_id || "").trim();
   const recipient = String(body.recipient || "").trim();
   const part = Number(body.part);
   const action = body.action === "abandon" ? "abandon" : (body.action === "requeue" ? "requeue" : "");
+  const targetRef = batchId && Number.isInteger(part) && part > 0 ? batchId + ":" + part : "";
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.clear-update-part", response, targetRef);
   if (!batchId || !recipient || !Number.isInteger(part) || part < 1 || !action) {
     return done(json({ ok: false, error: "invalid" }, 400));
   }
@@ -2645,6 +2656,9 @@ async function handleClearUpdatePart(request, env) {
   if (!current) return done(json({ ok: false, error: "not_found" }, 404));
   if (current.status === "sent") return done(json({ ok: false, error: "already_sent" }, 409));
   const now = new Date().toISOString();
+  if (action === "requeue" && !requeueAllowed(current, Date.parse(now))) {
+    return done(json({ ok: false, error: "lease_active" }, 409));
+  }
   const changed = action === "requeue"
     ? await requeueUpdatePart(env.DB, { now, batch_id: batchId, recipient, part })
     : await abandonUpdatePart(env.DB, { now, batch_id: batchId, recipient, part });

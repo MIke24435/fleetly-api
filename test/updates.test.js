@@ -6,6 +6,7 @@ import worker from "../worker.js";
 import {
   coordinatorUsedByActiveLicense,
   ensureUpdateSendSchema,
+  forgetUpdateLicense,
   purgeUpdateSendsForLicense,
   rememberUpdateLicense,
 } from "../update-sends.js";
@@ -893,6 +894,19 @@ describe("update email splitting", () => {
     assert.equal(/\bDROP\b/i.test(sql), false);
     assert.equal(/\bDELETE\b/i.test(sql), false);
     assert.equal(/\bALTER\b/i.test(sql), false);
+    const contacts = readFileSync(new URL("../migrations/0002_update_license_contacts.sql", import.meta.url), "utf8");
+    const contactSql = contacts.replace(/--.*$/gm, "");
+    assert.match(contactSql, /CREATE TABLE IF NOT EXISTS update_licenses/);
+    assert.match(contactSql, /CREATE TABLE IF NOT EXISTS update_purge_retries/);
+    assert.equal(/\bDROP\b/i.test(contactSql), false);
+    assert.equal(/\bDELETE\b/i.test(contactSql), false);
+    assert.equal(/\bALTER\b/i.test(contactSql), false);
+    const fresh = new DatabaseSync(":memory:");
+    fresh.exec(contactSql);
+    const created = fresh.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('update_licenses', 'update_purge_retries') ORDER BY name"
+    ).all();
+    assert.deepEqual(created.map(row => row.name), ["update_licenses", "update_purge_retries"]);
     const db = memoryD1();
     await ensureUpdateSendSchema(db);
     await ensureUpdateSendSchema(db);
@@ -1488,9 +1502,6 @@ describe("endpoints", () => {
       ).bind(batch, shared, hash, now, now).run();
     }
     await rememberUpdateLicense(env.DB, {
-      license_key_hash: hashA, coordinator_email: shared, status: "revoked", now,
-    });
-    await rememberUpdateLicense(env.DB, {
       license_key_hash: hashB, coordinator_email: shared, status: "active", now,
     });
     await purgeUpdateSendsForLicense(env.DB, {
@@ -1502,9 +1513,7 @@ describe("endpoints", () => {
       "SELECT batch_id FROM update_send_parts ORDER BY batch_id"
     ).all();
     assert.deepEqual(left.results.map(row => row.batch_id), ["batch-a", "batch-b", "batch-old"]);
-    await rememberUpdateLicense(env.DB, {
-      license_key_hash: hashB, coordinator_email: shared, status: "revoked", now,
-    });
+    await forgetUpdateLicense(env.DB, hashB);
     await purgeUpdateSendsForLicense(env.DB, {
       license_key_hash: hashB,
       emails: [shared],
@@ -1644,7 +1653,14 @@ describe("endpoints", () => {
     assert.equal(calls.length, 1);
     const row = await realPrepare("SELECT status FROM update_send_parts WHERE part = 1").all();
     assert.equal(row.results[0].status, "stuck");
-    assert.equal(warnings.some(line => line.includes("update_part_stuck")), true);
+    assert.equal(warnings.some(line => {
+      try {
+        const event = JSON.parse(line);
+        return event.event === "update_part_stuck" && !JSON.stringify(event).includes("@");
+      } catch (e) {
+        return false;
+      }
+    }), true);
     const again = await post(env, "/api/admin/send-updates", {
       dry_run: false, date: "2026-12-15", key: KEY,
     }, headers);
@@ -1773,9 +1789,9 @@ describe("endpoints", () => {
     assert.equal(reset.results[0].status, "queued");
     assert.equal(reset.results[0].first_attempt_at, null);
     const audit = await env.__testShared.db.all(
-      "SELECT action, result FROM admin_audit WHERE action = 'legacy.clear-update-part'"
+      "SELECT action, result, target_ref FROM admin_audit WHERE action = 'legacy.clear-update-part'"
     );
-    assert.equal(audit.some(row => row.result === "ok"), true);
+    assert.equal(audit.some(row => row.result === "ok" && row.target_ref === part.results[0].batch_id + ":1"), true);
     const abandoned = await post(env, "/api/admin/update-part", {
       batch_id: part.results[0].batch_id,
       recipient: part.results[0].recipient,
@@ -1786,7 +1802,10 @@ describe("endpoints", () => {
     const sent = await post(env, "/api/admin/send-updates", {
       dry_run: false, date: "2026-12-15", key: KEY,
     }, headers);
+    const sentBody = await sent.json();
     assert.equal(sent.status, 200);
+    assert.equal(sentBody.incomplete.length, 0);
+    assert.equal(sentBody.abandoned.some(row => row.part === 1 && row.status === "abandoned"), true);
     assert.equal(calls.length, 2);
     assert.match(calls[1], /FU-20261215-02$/);
     const finalRows = await realPrepare(
@@ -1794,6 +1813,63 @@ describe("endpoints", () => {
     ).all();
     assert.equal(finalRows.results[0].status, "abandoned");
     assert.equal(finalRows.results[1].status, "sent");
+  });
+
+  it("refuses to requeue a part inside a live sending lease", async () => {
+    const kv = memoryKv();
+    const env = testEnv(kv);
+    await ensureUpdateSendSchema(env.DB);
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO update_send_parts (
+         batch_id, batch_hash, part, parts_total, update_id, recipient, license_key_hash,
+         status, attempts, claimed_by, claimed_at, first_attempt_at, queued_at, updated_at
+       ) VALUES ('batch-live', 'h', 1, 1, 'FU-1', 'coord@example.com', 'abc', 'sending', 1, 'runner', ?, ?, ?, ?)`
+    ).bind(now, now, now, now).run();
+    const headers = namedAdmin();
+    const denied = await post(env, "/api/admin/update-part", {
+      batch_id: "batch-live", recipient: "coord@example.com", part: 1, action: "requeue",
+    }, headers);
+    assert.equal(denied.status, 409);
+    assert.equal((await denied.json()).error, "lease_active");
+    const held = await env.DB.prepare("SELECT status FROM update_send_parts WHERE part = 1").all();
+    assert.equal(held.results[0].status, "sending");
+    await env.DB.prepare("UPDATE update_send_parts SET status = 'failed' WHERE part = 1").run();
+    const allowed = await post(env, "/api/admin/update-part", {
+      batch_id: "batch-live", recipient: "coord@example.com", part: 1, action: "requeue",
+    }, headers);
+    assert.equal(allowed.status, 200);
+    assert.equal((await allowed.json()).status, "queued");
+  });
+
+  it("sends each license its own update when they share a coordinator", async () => {
+    const kv = memoryKv();
+    await seedCatalog(kv);
+    const shared = "shared-coord@example.com";
+    await kv.put("license:" + KEY, JSON.stringify(license({ coordinator_email: shared, email: "a-buyer@example.com" })));
+    await kv.put("license:" + OTHER, JSON.stringify(license({ coordinator_email: shared, email: "b-buyer@example.com" })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push(body.subject);
+        return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
+      },
+    });
+    const res = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15",
+    }, namedAdmin());
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.sent, 2);
+    assert.equal(calls.length, 2);
+    const rows = await env.DB.prepare(
+      "SELECT batch_id, license_key_hash, recipient FROM update_send_parts"
+    ).all();
+    assert.equal(rows.results.length, 2);
+    assert.equal(new Set(rows.results.map(row => row.batch_id)).size, 2);
+    assert.equal(new Set(rows.results.map(row => row.license_key_hash)).size, 2);
+    assert.equal(rows.results.every(row => row.recipient === shared), true);
   });
 
   it("keeps revoke successful when the send-log purge fails and retries it later", async () => {
@@ -1832,6 +1908,8 @@ describe("endpoints", () => {
     assert.equal((await revoked.json()).status, "revoked");
     assert.match(await kv.get("license:" + KEY), /revoked/);
     assert.equal(warnings.some(line => line.includes("update_send_purge_failed")), true);
+    assert.equal(warnings.some(line => line.includes(hash.slice(0, 8))), true);
+    assert.equal(warnings.some(line => line.includes(hash)), false);
     assert.equal(warnings.some(line => line.includes("coord@example.com")), false);
     const still = await realPrepare("SELECT batch_id FROM update_send_parts").all();
     assert.equal(still.results.length, 1);
