@@ -38,6 +38,7 @@ import {
 } from "./updates.js";
 
 import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
+import { handleV1Request, runDueCrons, LicenseSilo } from "./v1/server.js";
 
 const SKILLS = {
  "agent": "Dispatch a task. When Mike says 'Agent <name>: <prompt>' (e.g. 'Agent muse: draft the memo', 'Agent Grok Bot: summarize this'): create a row in the AI Task Queue with Task=<about five words from the prompt>, Status=Routed, Assigned AI=<named AI>, Assigned by=<your own name, or Mike if Mike said it>, Priority=Medium (High/Low if he says so), Prompt=<the prompt verbatim>; confirm in one line: 'Sent to <AI>.' Any fleet member can be named, including Grok Bot \u2014 upward delegation works exactly like downward delegation. When he says 'Agent: <prompt>' (no name): recommend the best agent yourself \u2014 strength match from the AI Fleet roster first, then quota headroom vs reset from the Usage Log, then least recently used; never invent quota figures (if stale or missing, decide on strength alone and say so) \u2014 then present your recommendation PLUS the other suitable AIs as tappable choices (only AIs suitable for this task: strength match and quota headroom, no unsuitable options); dispatch to Mike's pick and confirm 'Sent to <AI> \u2014 your pick.' or 'Sent to <AI> \u2014 my recommendation.' Efficiency: prefer free-tier AIs for suitable tasks; reserve Grok for what only it does well (real-time X/news, heavy research, Finance connector). If the request looks wasteful for the remaining quota (oversized job, re-run of settled work), say so briefly and suggest the cheaper path before dispatching.",
@@ -2125,11 +2126,18 @@ function json(data, status) {
   });
 }
 
+function isV1Path(path) {
+  return path === "/mcp" || path.startsWith("/api/v1") || path.startsWith("/app/");
+}
+
 export default {
   async fetch(request, env) {
-    if (request.method === "OPTIONS") return json(null, 204);
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
+    if (request.method === "OPTIONS") {
+      if (isV1Path(path)) return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key) });
+      return json(null, 204);
+    }
 
     if (request.method === "GET" && path === new URL(SETUP_MAP_URL).pathname) {
       return new Response(SETUP_MAP_BYTES, {
@@ -2265,6 +2273,10 @@ export default {
       return json(resp);
     }
 
+    if (isV1Path(path)) {
+      return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key) });
+    }
+
     return json({ ok: false, error: "not_found" }, 404);
   },
 
@@ -2272,11 +2284,17 @@ export default {
     // Every 6 hours (wrangler.toml). Pull skills and KB articles into KV.
     // Update emails are not sent from this job; an admin triggers those
     // and dry-run is the default. Manual sync: POST /api/admin/sync-kb
-    // and POST /api/admin/sync-skills.
+    // and POST /api/admin/sync-skills. Due license crons wake each silo
+    // with a content-free pointer from D1.
     ctx.waitUntil(syncSkillsFromRegistry(env));
     ctx.waitUntil(syncKBFromNotion(env));
+    ctx.waitUntil(runDueCrons(env).catch(() => {
+      console.log(JSON.stringify({ event: "cron_failed" }));
+    }));
   },
 };
+
+export { LicenseSilo };
 
 // Only a function may be a named export: workerd (wrangler 4.169) rejects
 // a worker whose entrypoint exports a non-function value at startup

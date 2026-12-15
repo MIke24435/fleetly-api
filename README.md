@@ -10,3 +10,32 @@ Cloudflare Worker behind `api.fleetlybots.com`.
 Skill content is embedded in `worker.js` (seeded from the Fleet Skills
 registry). License keys live in KV as `license:<KEY>` →
 `{"email","status":"active","created"}`. Deploys automatically on push.
+
+## Fleetly V1 server
+
+The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.
+`POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key or
+an OAuth bearer minted at `POST /api/v1/oauth/token`. Tool arguments do not
+select the license.
+
+Each license is one Durable Object (`LICENSE_SILO`) with its own SQLite
+database. Shared D1 (`FLEETLY_DB`) holds licenses, hashed keys, the AI
+catalog, `plan_features`, cron pointers, and content-free metrics. R2
+(`FLEETLY_BLOBS`) holds large results. KV (`OPEN_TASKS`) holds per-AI open
+counts for `GET /api/v1/open-tasks`.
+
+Stable licenses answer `Fleetly 1.0`. A license or key with `channel=beta`
+answers `Fleetly 1.1 beta`. `wrangler deploy --env staging` is a separate
+Worker with its own D1 database and Durable Object namespace. Replace the
+placeholder ids in `wrangler.toml` before that deploy.
+
+Until `FLEETLY_DB` is bound, `/mcp` returns 503 and the existing license
+routes are unchanged. Register a live KV key into D1 with
+`POST /api/v1/admin/register` and the `x-admin-secret` header. The body
+is `{ "key", "channel": "stable"|"beta" }`. The response includes the last
+four characters of the key, not the key.
+
+Tests need Node 22 (`node:sqlite`). Run `npm test`.
+
+Secrets are wrangler secrets, never committed. Names: `DATA_KEY_MASTER`
+(base64 32 bytes) and `METRICS_PEPPER`. See `.dev.vars.example`.

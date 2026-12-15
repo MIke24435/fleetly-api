@@ -1,0 +1,95 @@
+// Test-only. The Worker does not import this file. node:sqlite stands in for
+// Durable Object SQLite and D1.
+
+import { DatabaseSync } from "node:sqlite";
+import { sqlFromNodeDatabase, asyncSql } from "./sql.js";
+import { createShared } from "./shared.js";
+import { memoryBlobs } from "./blobs.js";
+import { memoryKv } from "./counts.js";
+import { bytesToB64 } from "./crypto.js";
+import { LicenseSilo } from "./server.js";
+
+export const MASTER = bytesToB64(new Uint8Array(32).fill(7));
+export const PEPPER = "test-pepper";
+export const ADMIN = "test-admin-secret";
+
+export function memoryLicenseKv() {
+  const store = new Map();
+  return {
+    store,
+    async get(key, type) {
+      if (!store.has(key)) return null;
+      const value = store.get(key);
+      if (type === "json") return JSON.parse(value);
+      return value;
+    },
+    async put(key, value) { store.set(key, String(value)); },
+    async delete(key) { store.delete(key); },
+  };
+}
+
+function fakeCtx(db) {
+  const sync = sqlFromNodeDatabase(db);
+  return {
+    storage: {
+      sql: {
+        exec(query, ...params) {
+          if (/^\s*(select|pragma|with)\b/i.test(query)) {
+            const rows = sync.all(query, params);
+            return { toArray() { return rows; }, rowsWritten: 0 };
+          }
+          const info = sync.run(query, params);
+          return { toArray() { return []; }, rowsWritten: info.changes || 0 };
+        },
+      },
+      transactionSync(fn) { return sync.transaction(fn); },
+    },
+    blockConcurrencyWhile(fn) { return Promise.resolve(fn()); },
+  };
+}
+
+export async function makeEnv() {
+  const sharedDb = new DatabaseSync(":memory:");
+  const sharedSql = sqlFromNodeDatabase(sharedDb);
+  const shared = createShared(asyncSql(sharedSql));
+  await shared.migrate();
+  const kv = memoryKv();
+  const blobs = memoryBlobs();
+  const licenses = memoryLicenseKv();
+  const silos = new Map();
+  const fetches = { n: 0 };
+  const env = {
+    LICENSES: licenses,
+    ADMIN_SECRET: ADMIN,
+    DATA_KEY_MASTER: MASTER,
+    METRICS_PEPPER: PEPPER,
+    FLEETLY_PUBLIC_BASE: "https://mcp.fleetlybots.com",
+    __testShared: shared,
+    __testKv: kv,
+    __testBlobs: blobs,
+  };
+  env.LICENSE_SILO = {
+    idFromName(name) { return { name: String(name), toString() { return String(name); } }; },
+    get(id) {
+      const name = id.name || String(id);
+      if (!silos.has(name)) {
+        const db = new DatabaseSync(":memory:");
+        silos.set(name, { db, silo: new LicenseSilo(fakeCtx(db), env) });
+      }
+      const silo = silos.get(name).silo;
+      return {
+        fetch(request) {
+          fetches.n += 1;
+          return silo.fetch(request);
+        },
+      };
+    },
+  };
+  return { env, shared, sharedSql, kv, blobs, silos, fetches };
+}
+
+export function sqlOf(silos, licenseId) {
+  const entry = silos.get(licenseId);
+  if (!entry) return null;
+  return sqlFromNodeDatabase(entry.db);
+}

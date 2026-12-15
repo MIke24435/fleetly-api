@@ -6,5 +6,92 @@ compatibility_date = "2026-10-08"
 binding = "LICENSES"
 id = "1a030ff13c794e6fac854a8cb94cdb55"
 
+# One Durable Object class per license. The namespace is created on deploy.
+# D1, R2, and the open-task KV are not bound here until their ids exist.
+# See env.staging and the comments below. /mcp returns 503 until D1 is bound.
+[[durable_objects.bindings]]
+name = "LICENSE_SILO"
+class_name = "LicenseSilo"
+
+[[migrations]]
+tag = "v1-license-silo"
+new_sqlite_classes = ["LicenseSilo"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[vars]
+FLEETLY_ENV = "production"
+FLEETLY_PUBLIC_BASE = "https://mcp.fleetlybots.com"
+
+# Production resources to create before uncommenting. Names only; no secrets.
+# wrangler kv namespace create FLEETLY_OPEN_TASKS
+# [[kv_namespaces]]
+# binding = "OPEN_TASKS"
+# id = "<OPEN_TASKS namespace id>"
+#
+# wrangler d1 create fleetly
+# [[d1_databases]]
+# binding = "FLEETLY_DB"
+# database_name = "fleetly"
+# database_id = "<fleetly database id>"
+#
+# wrangler r2 bucket create fleetly-blobs
+# [[r2_buckets]]
+# binding = "FLEETLY_BLOBS"
+# bucket_name = "fleetly-blobs"
+#
+# Secrets (values never belong in this file):
+# wrangler secret put DATA_KEY_MASTER
+# wrangler secret put METRICS_PEPPER
+
 [triggers]
+crons = ["0 */6 * * *"]
+
+# Internal QA. Separate Worker name, so its D1 and Durable Object namespace
+# are not the production ones. Replace the placeholder ids before
+# `wrangler deploy --env staging`. Do not point these at production ids.
+[env.staging]
+name = "fleetly-api-staging"
+
+[env.staging.vars]
+FLEETLY_ENV = "staging"
+FLEETLY_PUBLIC_BASE = "https://mcp.fleetlybots.com"
+BLOB_BACKEND = "binding"
+
+[env.staging.observability]
+enabled = true
+
+[env.staging.observability.traces]
+enabled = true
+
+[[env.staging.kv_namespaces]]
+binding = "LICENSES"
+id = "000000000000000000000000000000a1"
+
+[[env.staging.kv_namespaces]]
+binding = "OPEN_TASKS"
+id = "000000000000000000000000000000a2"
+
+[[env.staging.d1_databases]]
+binding = "FLEETLY_DB"
+database_name = "fleetly-staging"
+database_id = "00000000-0000-4000-8000-0000000000b1"
+
+[[env.staging.r2_buckets]]
+binding = "FLEETLY_BLOBS"
+bucket_name = "fleetly-blobs-staging"
+
+[[env.staging.durable_objects.bindings]]
+name = "LICENSE_SILO"
+class_name = "LicenseSilo"
+
+[[env.staging.migrations]]
+tag = "v1-license-silo"
+new_sqlite_classes = ["LicenseSilo"]
+
+[env.staging.triggers]
 crons = ["0 */6 * * *"]

@@ -1,0 +1,60 @@
+// Open-task counts in KV. The poll route reads this and does not wake a
+// Durable Object. Values are integers keyed by vendor, never task text.
+
+export function vendorSlug(vendor) {
+  return String(vendor || "unassigned").trim().toLowerCase().replace(/\s+/g, "-") || "unassigned";
+}
+
+export function formatOpenSummary(counts) {
+  const rows = Object.entries(counts || {})
+    .map(([vendor, count]) => ({ vendor, count: Number(count) || 0 }))
+    .filter(row => row.count > 0)
+    .sort((a, b) => a.vendor.localeCompare(b.vendor));
+  const total = rows.reduce((sum, row) => sum + row.count, 0);
+  if (total === 0) return "0 tasks";
+  if (rows.length === 1) {
+    const n = rows[0].count;
+    return n + (n === 1 ? " task" : " tasks") + " for " + rows[0].vendor;
+  }
+  return total + " tasks — " + rows.map(row => row.vendor + " " + row.count).join(", ");
+}
+
+export async function writeOpenCounts(kv, licenseId, counts) {
+  if (!kv) return;
+  const previous = await readOpenCounts(kv, licenseId);
+  const summary = {};
+  for (const [vendor, count] of Object.entries(counts || {})) summary[vendor] = Number(count) || 0;
+  await kv.put("open:" + licenseId, JSON.stringify(summary));
+  const vendors = new Set([...Object.keys(previous), ...Object.keys(summary)]);
+  for (const vendor of vendors) {
+    await kv.put("open:" + licenseId + ":" + vendorSlug(vendor), String(summary[vendor] || 0));
+  }
+}
+
+export async function readOpenCounts(kv, licenseId) {
+  if (!kv) return {};
+  const raw = await kv.get("open:" + licenseId);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+export function kvFromBinding(kv) {
+  return {
+    async get(key) { return kv.get(key); },
+    async put(key, value) { return kv.put(key, String(value)); },
+  };
+}
+
+export function memoryKv() {
+  const store = new Map();
+  return {
+    store,
+    async get(key) { return store.has(key) ? store.get(key) : null; },
+    async put(key, value) { store.set(key, String(value)); },
+  };
+}
