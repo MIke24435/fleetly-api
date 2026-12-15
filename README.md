@@ -39,10 +39,12 @@ no operators exist. Register, shred, and fan-out each write an `admin_audit`
 row. A connection key from onboard or rotate is shown once.
 
 Due tasks and stuck claims run every minute. Retention runs at 03:00 UTC.
-Staging links use `https://staging.mcp.fleetlybots.com`. Staging needs its
-own `DATA_KEY_MASTER`, `METRICS_PEPPER`, and `ADMIN_BOOTSTRAP_KEY`
-(`wrangler secret put <NAME> --env staging`). It rejects the QA fixture
-key (32 bytes of `0x07`) and the test pepper.
+The audit chain is checked every hour. Staging links use
+`https://staging.mcp.fleetlybots.com`. Staging needs its own
+`DATA_KEY_MASTER`, `METRICS_PEPPER`, `ADMIN_BOOTSTRAP_KEY`, and
+`AUDIT_CHAIN_KEY` (`wrangler secret put <NAME> --env staging`). It rejects
+the QA fixture key (32 bytes of `0x07`), the test pepper, a missing
+`AUDIT_CHAIN_KEY`, and the QA audit-chain fixture.
 
 Legacy `POST /api/admin/*` routes use the named operator key
 (`x-admin-key`), `admin_audit`, and `RL_ADMIN`. `x-admin-secret` does not
@@ -51,7 +53,15 @@ authorize them.
 `request_hash` and `name_hash` are an HMAC of the normalized text under a
 per-license subkey (`HKDF` info `fleetly-hash-v1` from that license's data
 key). The sweeper and shred clear those hashes. Production and staging
-refuse the QA master-key and pepper fingerprints.
+refuse the QA master-key and pepper fingerprints, and they refuse a
+missing or QA `AUDIT_CHAIN_KEY`.
+
+`admin_audit.row_hash` is an HMAC-SHA256 under `AUDIT_CHAIN_KEY`. That
+secret is not stored in D1. After the hash-chain backfill, a seal row
+closes updates. The hourly cron writes the chain head (seq and hash) to
+KV and includes it in the admin log. When `RESEND_API_KEY` and
+`AUDIT_DIGEST_TO` are set, the same line is emailed. A broken chain is
+logged as `audit_chain_broken`.
 
 Sealed free-text metadata, same AES-GCM scheme as task content:
 `tasks.external_ref`, `tasks.required_tags`, `connections.account_label`,
@@ -64,4 +74,5 @@ names are looked up by `name_hash`.
 Tests need Node 22 (`node:sqlite`). Run `npm test`.
 
 Secrets are wrangler secrets, never committed. Names: `DATA_KEY_MASTER`
-(base64 32 bytes) and `METRICS_PEPPER`. See `.dev.vars.example`.
+(base64 32 bytes), `METRICS_PEPPER`, and `AUDIT_CHAIN_KEY`. See
+`.dev.vars.example`.

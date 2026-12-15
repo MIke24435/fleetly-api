@@ -369,6 +369,7 @@ function claimTask(ctx, args) {
     status: "working",
     assigned_ai: task.assigned_ai || ctx.actor.vendor,
     claimed_by_connection: ctx.actor.connection_id,
+    claimed_at: now,
     retrieved_at: now,
     started_at: now,
     retain_until: addDaysIso(now, days),
@@ -981,13 +982,7 @@ export async function sweepLicense(ctx, options) {
         after = task.id;
         const deadline = await stuckDeadline(ctx, task);
         if (Date.parse(now) < deadline) continue;
-        updateRow(ctx.sql, "tasks", task.id, {
-          status: "inbox",
-          claimed_by_connection: null,
-          reassigned_from: task.assigned_ai || task.reassigned_from || null,
-          routing_reason: "stuck",
-        });
-        stuck += 1;
+        if (requeueStuckTask(ctx.sql, task)) stuck += 1;
       }
     }
   }
@@ -1099,6 +1094,28 @@ async function syncCron(ctx, task) {
     status: task.status,
     next_run_at: due ? task.next_run_at : null,
   });
+}
+
+// status 'working' is the claimed state. claimed_by_connection and claimed_at
+// are the claim. A completion or a newer claim changes one of them, so this
+// update does not steal the task.
+export function requeueStuckTask(sql, task) {
+  const result = sql.run(
+    `UPDATE tasks
+     SET status = 'inbox', claimed_by_connection = NULL, claimed_at = NULL,
+         reassigned_from = ?, routing_reason = 'stuck'
+     WHERE id = ?
+       AND status = 'working'
+       AND claimed_by_connection IS ?
+       AND claimed_at IS ?`,
+    [
+      task.assigned_ai || task.reassigned_from || null,
+      task.id,
+      task.claimed_by_connection,
+      task.claimed_at,
+    ],
+  );
+  return Number(result && result.changes || 0);
 }
 
 async function stuckDeadline(ctx, task) {

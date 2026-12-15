@@ -604,6 +604,7 @@ describe("v1 security review", { concurrency: false }, () => {
     const fresh = Object.assign({}, staging, {
       DATA_KEY_MASTER: "09".repeat(32),
       METRICS_PEPPER: "staging-pepper-not-the-fixture",
+      AUDIT_CHAIN_KEY: "staging-audit-chain-key",
     });
     const ok = await worker.fetch(new Request("https://staging.mcp.fleetlybots.com/api/v1/health"), fresh);
     assert.equal(ok.status, 200);
@@ -622,9 +623,16 @@ describe("v1 security review", { concurrency: false }, () => {
       FLEETLY_ENV: "production",
       DATA_KEY_MASTER: "09".repeat(32),
       METRICS_PEPPER: "production-pepper-not-the-fixture",
+      AUDIT_CHAIN_KEY: "production-audit-chain-key",
     });
     const open = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), live);
     assert.equal(open.status, 200);
+    const missingAudit = Object.assign({}, live, { AUDIT_CHAIN_KEY: "" });
+    const missing = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), missingAudit);
+    assert.equal(missing.status, 503);
+    const qaAudit = Object.assign({}, live, { AUDIT_CHAIN_KEY: "qa-audit-chain-key" });
+    const qaAuditBlocked = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), qaAudit);
+    assert.equal(qaAuditBlocked.status, 503);
     const garbage = Object.assign({}, env, {
       FLEETLY_ENV: "production",
       DATA_KEY_MASTER: "not-a-key",
@@ -760,6 +768,7 @@ describe("v1 security review", { concurrency: false }, () => {
     const { DatabaseSync } = await import("node:sqlite");
     const { sqlFromNodeDatabase, asyncSql } = await import("../v1/sql.js");
     const { migrateShared, createShared } = await import("../v1/shared.js");
+    const { QA_AUDIT_CHAIN_KEY } = await import("../v1/crypto.js");
     const raw = new DatabaseSync(":memory:");
     const db = asyncSql(sqlFromNodeDatabase(raw));
     await db.run(`CREATE TABLE admin_audit (
@@ -786,24 +795,38 @@ describe("v1 security review", { concurrency: false }, () => {
        VALUES ('old-1', 'qa', 'register', 'ref', 'ok', 'ip', '2026-12-15T00:00:00.000Z')`,
     );
     await assert.rejects(() => db.run(`UPDATE admin_audit SET result = 'x' WHERE id = 'old-1'`));
-    await migrateShared(db);
+    await db.run(`ALTER TABLE admin_audit ADD COLUMN seq INTEGER`);
+    await db.run(`ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`);
+    await db.run(`ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`);
+    await db.run(
+      `INSERT INTO admin_audit (id, operator_name, action, target_ref, result, ip_hash, created_at, seq, prev_hash, row_hash)
+       VALUES ('kept-2', 'qa', 'later', 'ref', 'ok', 'ip', '2026-12-15T02:00:00.000Z', 2, 'pending', 'abc')`,
+    );
+    await db.run(
+      `INSERT INTO admin_audit (id, operator_name, action, target_ref, result, ip_hash, created_at)
+       VALUES ('early-null', 'qa', 'early', 'ref', 'ok', 'ip', '2026-12-14T00:00:00.000Z')`,
+    );
+    await migrateShared(db, QA_AUDIT_CHAIN_KEY);
     const upgraded = (await db.all(`SELECT seq, prev_hash, row_hash, result FROM admin_audit WHERE id = 'old-1'`))[0];
     assert.equal(upgraded.result, "ok");
-    assert.equal(upgraded.seq, 1);
-    assert.equal(upgraded.prev_hash, "genesis");
     assert.equal(typeof upgraded.row_hash, "string");
     assert.equal(upgraded.row_hash.length, 64);
+    const order = await db.all(`SELECT id, seq FROM admin_audit ORDER BY seq`);
+    assert.deepEqual(order.map(row => row.id), ["kept-2", "early-null", "old-1"]);
+    assert.deepEqual(order.map(row => row.seq), [2, 3, 4]);
     const trigger = (await db.all(`SELECT sql FROM sqlite_master WHERE name = 'admin_audit_no_update'`))[0].sql;
-    assert.match(trigger, /OLD\.row_hash IS NOT NULL/);
+    assert.match(trigger, /audit_seal/);
+    assert.equal((await db.all(`SELECT sealed FROM audit_seal WHERE id = 1`))[0].sealed, 1);
     await assert.rejects(() => db.run(`UPDATE admin_audit SET result = 'tampered' WHERE id = 'old-1'`));
-    await migrateShared(db);
+    await assert.rejects(() => db.run(`UPDATE admin_audit SET row_hash = NULL WHERE id = 'early-null'`));
+    await migrateShared(db, QA_AUDIT_CHAIN_KEY);
     const again = (await db.all(`SELECT row_hash, result FROM admin_audit WHERE id = 'old-1'`))[0];
     assert.equal(again.row_hash, upgraded.row_hash);
     assert.equal(again.result, "ok");
-    const shared = createShared(db);
+    const shared = createShared(db, { auditKey: QA_AUDIT_CHAIN_KEY });
     const report = await shared.verifyAudit();
     assert.equal(report.ok, true);
-    assert.equal(report.checked, 1);
+    assert.equal(report.checked, 3);
   });
 
   it("chains admin audit rows and rejects a replace", async () => {
@@ -947,5 +970,156 @@ describe("v1 security review", { concurrency: false }, () => {
     const audits = await shared.db.all("SELECT action, result FROM admin_audit WHERE action = 'legacy.ticket-notify'");
     assert.equal(audits.some(row => row.result === "ok"), true);
     assert.equal(JSON.stringify(audits).includes(buyer), false);
+  });
+
+  it("keeps a rotated key dead after a subscription update", async () => {
+    const { env, shared } = await makeEnv();
+    const created = await register(env);
+    const record = Object.assign(licenseRecord(), { stripe_customer: "cus_rotate", plan: "template", status: "active" });
+    await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+    await env.LICENSES.put("license-customer:cus_rotate", KEY);
+    const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    const rotated = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/rotate-key", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ key: KEY }),
+    }), env);
+    const body = await rotated.json();
+    assert.equal(rotated.status, 200);
+    env.STRIPE_WEBHOOK_SECRET = "whsec_qa";
+    const payload = JSON.stringify({
+      id: "evt_sub_after_rotate",
+      livemode: true,
+      type: "customer.subscription.updated",
+      data: { object: { customer: "cus_rotate", status: "active" } },
+    });
+    const t = Math.floor(Date.now() / 1000);
+    const macKey = await crypto.subtle.importKey(
+      "raw", new TextEncoder().encode("whsec_qa"),
+      { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+    );
+    const mac = await crypto.subtle.sign("HMAC", macKey, new TextEncoder().encode(t + "." + payload));
+    const hex = [...new Uint8Array(mac)].map(b => b.toString(16).padStart(2, "0")).join("");
+    const updated = await worker.fetch(new Request("https://api.fleetlybots.com/api/stripe-webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "t=" + t + ",v1=" + hex, "content-type": "application/json" },
+      body: payload,
+    }), env);
+    assert.equal(updated.status, 200);
+    assert.equal((await updated.json()).membership_restored, true);
+    assert.equal((await mcp(env, KEY, "tasks", { action: "list" })).status, 401);
+    assert.equal((await mcp(env, connectionKey, "tasks", { action: "list" })).status, 401);
+    assert.equal((await mcp(env, body.key, "tasks", { action: "list" })).status, 200);
+    const keys = await shared.db.all(
+      `SELECT kind, status FROM api_keys WHERE license_id = ?`,
+      [created.license_id],
+    );
+    assert.equal(keys.filter(row => row.kind === "license_key" && row.status === "active").length, 1);
+    assert.equal(keys.filter(row => row.kind === "license_key" && row.status === "retired").length, 1);
+    assert.equal(keys.filter(row => row.kind === "connection" && row.status === "active").length, 0);
+    await shared.db.run(
+      `UPDATE api_keys SET status = 'active' WHERE license_id = ? AND kind = 'license_key' AND status = 'retired'`,
+      [created.license_id],
+    );
+    assert.equal((await mcp(env, KEY, "tasks", { action: "list" })).status, 401);
+    const retiredAgain = await shared.db.all(
+      `SELECT status FROM api_keys WHERE license_id = ? AND kind = 'license_key' AND status = 'retired'`,
+      [created.license_id],
+    );
+    assert.equal(retiredAgain.length, 1);
+  });
+
+  it("does not requeue a task that was completed or claimed again", async () => {
+    const { env, silos } = await makeEnv();
+    const { sqlOf } = await import("../v1/harness.js");
+    const { requeueStuckTask } = await import("../v1/silo.js");
+    const created = await register(env);
+    const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    await mcp(env, KEY, "tasks", { action: "queue", request: "finish first", assigned_ai: "Claude" });
+    await mcp(env, connectionKey, "tasks", { action: "claim", task_no: 1 });
+    const sql = sqlOf(silos, created.license_id);
+    const claimed = sql.all("SELECT * FROM tasks WHERE task_no = 1")[0];
+    assert.equal(claimed.status, "working");
+    assert.ok(claimed.claimed_at);
+    await mcp(env, connectionKey, "tasks", { action: "complete", task_no: 1, result_md: "done" });
+    assert.equal(requeueStuckTask(sql, claimed), 0);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+    await mcp(env, KEY, "tasks", { action: "queue", request: "claim again", assigned_ai: "Claude" });
+    await mcp(env, connectionKey, "tasks", { action: "claim", task_no: 2 });
+    const firstClaim = sql.all("SELECT * FROM tasks WHERE task_no = 2")[0];
+    const later = new Date(Date.now() + 60000).toISOString();
+    sql.run(
+      `UPDATE tasks SET claimed_by_connection = ?, claimed_at = ? WHERE id = ?`,
+      ["other-connection", later, firstClaim.id],
+    );
+    assert.equal(requeueStuckTask(sql, firstClaim), 0);
+    const kept = sql.all("SELECT status, claimed_by_connection, claimed_at FROM tasks WHERE task_no = 2")[0];
+    assert.equal(kept.status, "working");
+    assert.equal(kept.claimed_by_connection, "other-connection");
+    assert.equal(kept.claimed_at, later);
+  });
+
+  it("seals the audit chain with an HMAC and retries a seq clash", async () => {
+    const { env, shared } = await makeEnv();
+    const { sha256Hex } = await import("../v1/crypto.js");
+    const { anchorAuditChain } = await import("../v1/server.js");
+    await register(env);
+    const row = (await shared.db.all(`SELECT seq, prev_hash, row_hash, operator_name, action, target_ref, result, ip_hash, created_at FROM admin_audit ORDER BY seq LIMIT 1`))[0];
+    const plain = [row.prev_hash, row.operator_name, row.action, row.target_ref || "", row.result, row.ip_hash || "", row.created_at].join("\n");
+    assert.notEqual(row.row_hash, await sha256Hex(plain));
+    const index = await shared.db.all(`SELECT name FROM sqlite_master WHERE name = 'idx_admin_audit_seq'`);
+    assert.equal(index.length, 1);
+    await assert.rejects(() => shared.db.run(
+      `INSERT INTO admin_audit (id, operator_name, action, target_ref, result, ip_hash, created_at, seq, prev_hash, row_hash)
+       VALUES ('dup-seq', 'qa', 'x', '', 'ok', '', '2026-12-15T00:00:00.000Z', ?, 'genesis', 'abc')`,
+      [row.seq],
+    ));
+    let clashes = 0;
+    const orig = shared.db.run.bind(shared.db);
+    shared.db.run = async (sql, params) => {
+      if (clashes === 0 && String(sql).includes("INSERT INTO admin_audit")) {
+        clashes += 1;
+        throw new Error("UNIQUE constraint failed: admin_audit.seq");
+      }
+      return orig(sql, params);
+    };
+    await shared.audit({
+      id: "retry-row",
+      operator_name: "qa",
+      action: "retry",
+      target_ref: "",
+      result: "ok",
+      ip_hash: "",
+      created_at: "2026-12-15T03:00:00.000Z",
+    });
+    shared.db.run = orig;
+    assert.equal(clashes, 1);
+    const report = await shared.verifyAudit();
+    assert.equal(report.ok, true);
+    const calls = [];
+    env.RESEND_API_KEY = "re_test";
+    env.AUDIT_DIGEST_TO = "ops@fleetlybots.com";
+    env.fetch = async (url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response("{}", { status: 200 });
+    };
+    const anchored = await anchorAuditChain(env);
+    assert.equal(anchored.ok, true);
+    assert.equal(anchored.digest.sent, true);
+    assert.match(calls[0].text, new RegExp("seq: " + anchored.seq));
+    assert.equal(calls[0].text.includes(anchored.row_hash), true);
+    const stored = await env.LICENSES.get("audit-chain-head", "json");
+    assert.equal(stored.seq, anchored.seq);
+    assert.equal(stored.row_hash, anchored.row_hash);
+    await shared.db.run(`DROP TRIGGER admin_audit_no_update`);
+    await shared.db.run(`UPDATE admin_audit SET result = 'tampered' WHERE seq = ?`, [row.seq]);
+    const broken = await anchorAuditChain(env);
+    assert.equal(broken.ok, false);
+    assert.match(calls[1].subject, /broken/);
+    const toml = (await import("node:fs")).readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+    assert.match(toml, /0 \* \* \* \*/);
+    assert.match(toml, /AUDIT_CHAIN_KEY/);
   });
 });

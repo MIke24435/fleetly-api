@@ -1,7 +1,9 @@
 # Copy to .dev.vars for `wrangler dev`. Values stay on your machine.
 # DATA_KEY_MASTER is base64 for 32 bytes. METRICS_PEPPER is any long random string.
-# Staging (`wrangler secret put ... --env staging`) needs a different master
-# and pepper. Do not reuse the QA fixture (32 bytes of 0x07 / "test-pepper").
+# AUDIT_CHAIN_KEY is the HMAC key for admin_audit. It stays out of D1.
+# Staging (`wrangler secret put ... --env staging`) needs its own master,
+# pepper, and audit key. Do not reuse the QA fixtures.
 DATA_KEY_MASTER=
 METRICS_PEPPER=
 ADMIN_BOOTSTRAP_KEY=
+AUDIT_CHAIN_KEY=

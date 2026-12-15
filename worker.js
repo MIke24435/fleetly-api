@@ -37,7 +37,7 @@ import {
 } from "./updates.js";
 
 import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
-import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, markLicenseActive, rotateStoredLicense, LicenseSilo, adminIpAllowed, recordLegacyAudit, ensureShared } from "./v1/server.js";
+import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, markLicenseActive, rotateStoredLicense, anchorAuditChain, LicenseSilo, adminIpAllowed, recordLegacyAudit, ensureShared } from "./v1/server.js";
 import { sha256Hex, stagingSecretRejected } from "./v1/crypto.js";
 
 const SKILLS = {
@@ -2411,6 +2411,12 @@ export default {
     if (cron === "0 3 * * *") {
       ctx.waitUntil(runSweeps(env, { stuck: false, retention: true }).catch(() => {
         console.log(JSON.stringify({ event: "retention_failed" }));
+      }));
+      return;
+    }
+    if (cron === "0 * * * *") {
+      ctx.waitUntil(anchorAuditChain(env).catch(() => {
+        console.log(JSON.stringify({ event: "audit_chain_broken", error: "anchor_failed" }));
       }));
       return;
     }

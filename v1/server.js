@@ -45,7 +45,7 @@ export async function ensureShared(env) {
   if (!env || !env.FLEETLY_DB) return null;
   let pending = readySchemas.get(env.FLEETLY_DB);
   if (!pending) {
-    const shared = createShared(sqlFromD1(env.FLEETLY_DB));
+    const shared = createShared(sqlFromD1(env.FLEETLY_DB), { auditKey: env.AUDIT_CHAIN_KEY || "" });
     pending = shared.migrate().then(() => shared).catch(err => {
       readySchemas.delete(env.FLEETLY_DB);
       throw err;
@@ -88,8 +88,16 @@ export async function resolveCredential(shared, token, loadLicense) {
     }
     if (!found || found.unknown) {
       // KV miss from an error or timeout. D1 already says the key is active.
-    } else if (found.record && EXPLICIT_END.has(found.record.status)) {
-      await shared.endLicense(row.license_id, found.record.status, new Date().toISOString());
+    } else if (found.record && found.record.status !== "active") {
+      // Any KV status other than active ends this credential. An account-level
+      // ending on the current key ends the license. A rotated-out key
+      // (deactivated) retires only that key, so the replacement keeps working.
+      const current = row.kind === "license_key" && row.current_key_hash && row.key_hash === row.current_key_hash;
+      if (current && EXPLICIT_END.has(found.record.status)) {
+        await shared.endLicense(row.license_id, found.record.status, new Date().toISOString());
+      } else if (row.key_status === "active") {
+        await shared.retireKey(row.key_hash);
+      }
       return null;
     } else if (!found.record) {
       // A deleted KV row is not an explicit revoke. Keep the D1 decision.
@@ -831,6 +839,74 @@ async function shredStoredLicense(env, shared, row) {
   await deleteOpenCounts(buildKv(env), row.id);
   await shared.purgeLicenseResidue(row.id);
   await shared.setShredState(row.id, "done");
+}
+
+export async function anchorAuditChain(env) {
+  const shared = await ensureShared(env || {});
+  if (!shared) return { skipped: true };
+  const report = await shared.verifyAudit();
+  const head = await shared.auditHead();
+  const anchoredAt = new Date().toISOString();
+  let prior = null;
+  if (env && env.LICENSES && typeof env.LICENSES.get === "function") {
+    try { prior = await env.LICENSES.get("audit-chain-head", "json"); } catch (e) { prior = null; }
+  }
+  let ok = !!report.ok;
+  if (prior && prior.seq != null && prior.row_hash && prior.seq > 0) {
+    const row = await shared.auditAtSeq(prior.seq);
+    if (!row || row.row_hash !== prior.row_hash) ok = false;
+  }
+  const payload = {
+    seq: head.seq,
+    row_hash: head.row_hash,
+    anchored_at: anchoredAt,
+    ok,
+    checked: report.checked,
+    broken_at: ok ? null : (report.broken_at || prior && prior.seq || "anchor"),
+  };
+  if (ok && env && env.LICENSES) {
+    await env.LICENSES.put("audit-chain-head", JSON.stringify(payload));
+  }
+  console.log(JSON.stringify({
+    event: ok ? "audit_chain_anchor" : "audit_chain_broken",
+    seq: payload.seq,
+    anchored_at: anchoredAt,
+    ok,
+    broken_at: payload.broken_at,
+  }));
+  const digest = await sendAuditDigest(env, payload);
+  return Object.assign(payload, { digest });
+}
+
+async function sendAuditDigest(env, payload) {
+  const to = env && env.AUDIT_DIGEST_TO;
+  if (!env || !env.RESEND_API_KEY || !to) return { sent: false };
+  const http = typeof env.fetch === "function" ? env.fetch : fetch;
+  const text = [
+    "Fleetly audit chain",
+    "ok: " + (payload.ok ? "yes" : "no"),
+    "seq: " + payload.seq,
+    "row_hash: " + (payload.row_hash || ""),
+    "anchored_at: " + payload.anchored_at,
+  ].join("\n");
+  try {
+    const res = await http("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer " + env.RESEND_API_KEY,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: "Fleetly Updates <updates@fleetlybots.com>",
+        to: [to],
+        subject: payload.ok ? "Fleetly audit chain" : "Fleetly audit chain broken",
+        text,
+      }),
+    });
+    return { sent: !!(res && res.ok) };
+  } catch (e) {
+    return { sent: false };
+  }
 }
 
 async function verifyAuditRoute(request, env, shared) {

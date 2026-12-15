@@ -6,13 +6,14 @@ import { sqlFromNodeDatabase, asyncSql } from "./sql.js";
 import { createShared } from "./shared.js";
 import { memoryBlobs } from "./blobs.js";
 import { memoryKv } from "./counts.js";
-import { bytesToB64, sha256Hex } from "./crypto.js";
+import { bytesToB64, sha256Hex, QA_AUDIT_CHAIN_KEY } from "./crypto.js";
 import { LicenseSilo } from "./server.js";
 
 export const MASTER = bytesToB64(new Uint8Array(32).fill(7));
 export const PEPPER = "test-pepper";
 export const ADMIN = "test-admin-secret";
 export const ADMIN_KEY = "named-admin-key-for-tests";
+export const AUDIT_CHAIN_KEY = QA_AUDIT_CHAIN_KEY;
 export const BOOTSTRAP = "bootstrap-admin-key-for-tests";
 
 function memoryLimit(max) {
@@ -64,7 +65,7 @@ function fakeCtx(db) {
 export async function makeEnv() {
   const sharedDb = new DatabaseSync(":memory:");
   const sharedSql = sqlFromNodeDatabase(sharedDb);
-  const shared = createShared(asyncSql(sharedSql));
+  const shared = createShared(asyncSql(sharedSql), { auditKey: AUDIT_CHAIN_KEY });
   await shared.migrate();
   await shared.insertOperator({
     name: "qa",
@@ -86,6 +87,7 @@ export async function makeEnv() {
     RL_OAUTH: memoryLimit(1000),
     DATA_KEY_MASTER: MASTER,
     METRICS_PEPPER: PEPPER,
+    AUDIT_CHAIN_KEY,
     FLEETLY_PUBLIC_BASE: "https://mcp.fleetlybots.com",
     __testShared: shared,
     __testKv: kv,
@@ -114,7 +116,7 @@ export async function makeEnv() {
 export async function attachNamedAdmin(env, key = ADMIN_KEY, name = "qa") {
   if (!env.__testShared) {
     const db = new DatabaseSync(":memory:");
-    env.__testShared = createShared(asyncSql(sqlFromNodeDatabase(db)));
+    env.__testShared = createShared(asyncSql(sqlFromNodeDatabase(db)), { auditKey: env.AUDIT_CHAIN_KEY || AUDIT_CHAIN_KEY });
     await env.__testShared.migrate();
   }
   const hash = await sha256Hex(key);

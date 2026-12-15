@@ -60,6 +60,8 @@ export async function hmacHex(secret, message) {
 
 export const CONTENT_HASH_INFO = "fleetly-hash-v1";
 export const QA_PEPPER = "test-pepper";
+// Test fixture only. Production and staging must set their own AUDIT_CHAIN_KEY.
+export const QA_AUDIT_CHAIN_KEY = "qa-audit-chain-key";
 
 // The QA fixture is 32 bytes of 0x07. Production and staging must not boot with it.
 export function isQaMasterKey(secret) {
@@ -91,6 +93,7 @@ export function deployedSecretRejected(env) {
   if (stage !== "production" && stage !== "staging") return false;
   if (masterFingerprintRejected(env.DATA_KEY_MASTER)) return true;
   if (env.METRICS_PEPPER === QA_PEPPER) return true;
+  if (!env.AUDIT_CHAIN_KEY || env.AUDIT_CHAIN_KEY === QA_AUDIT_CHAIN_KEY) return true;
   return false;
 }
 

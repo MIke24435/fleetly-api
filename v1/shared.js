@@ -2,7 +2,7 @@
 // pointers, and content-free metrics. No task text and no email column.
 
 import { METRIC_FIELDS } from "./metrics.js";
-import { sha256Hex } from "./crypto.js";
+import { sha256Hex, hmacHex } from "./crypto.js";
 
 export const SHARED_VERSION = 1;
 
@@ -52,7 +52,7 @@ function auditPayload(prev, row) {
   ].join("\n");
 }
 
-export async function migrateShared(db) {
+export async function migrateShared(db, auditKey) {
   try { await db.run(`PRAGMA recursive_triggers = ON`); } catch (e) { /* D1 may ignore */ }
   const statements = [
     `CREATE TABLE IF NOT EXISTS shared_schema (
@@ -164,6 +164,7 @@ export async function migrateShared(db) {
     `ALTER TABLE plan_features ADD COLUMN limit_value INTEGER`,
     `ALTER TABLE licenses ADD COLUMN shred_state TEXT`,
     `ALTER TABLE licenses ADD COLUMN ended_at TEXT`,
+    `ALTER TABLE licenses ADD COLUMN current_key_hash TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN seq INTEGER`,
     `ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`,
@@ -191,16 +192,35 @@ export async function migrateShared(db) {
       [id, vendor, method, check, wakeable],
     );
   }
-  // CREATE TRIGGER IF NOT EXISTS keeps the pre-hash-chain trigger, which
-  // rejects every UPDATE. Drop and recreate before the backfill so an
-  // already-migrated database (including staging) gets the same definitions.
+  await db.run(
+    `CREATE TABLE IF NOT EXISTS audit_seal (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      sealed INTEGER NOT NULL,
+      sealed_at TEXT
+    )`,
+  );
+  // Point each license at its live key so a later reactivation cannot
+  // revive a rotated or retired key. Already-set pointers stay put.
+  await db.run(
+    `UPDATE licenses SET current_key_hash = (
+       SELECT key_hash FROM api_keys
+       WHERE api_keys.license_id = licenses.id
+         AND kind = 'license_key' AND status = 'active'
+       ORDER BY created_at DESC LIMIT 1
+     )
+     WHERE current_key_hash IS NULL`,
+  );
+  // Drop first. CREATE TRIGGER IF NOT EXISTS kept the pre-hash-chain
+  // trigger, and that rejected the backfill. While audit_seal is unset,
+  // the update trigger allows the one backfill. After the seal row exists,
+  // every UPDATE is rejected.
   await db.transaction([
     `DROP TRIGGER IF EXISTS admin_audit_no_update`,
     `DROP TRIGGER IF EXISTS admin_audit_no_delete`,
     `DROP TRIGGER IF EXISTS admin_audit_no_replace`,
     `CREATE TRIGGER admin_audit_no_update
       BEFORE UPDATE ON admin_audit
-      WHEN OLD.row_hash IS NOT NULL
+      WHEN EXISTS (SELECT 1 FROM audit_seal WHERE id = 1 AND sealed = 1)
       BEGIN
         SELECT RAISE(ABORT, 'admin_audit_append_only');
       END`,
@@ -216,38 +236,66 @@ export async function migrateShared(db) {
         SELECT RAISE(ABORT, 'admin_audit_append_only');
       END`,
   ]);
-  await backfillAuditChain(db);
+  await backfillAuditChain(db, auditKey);
+  await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_audit_seq ON admin_audit(seq)`);
   await db.run(`UPDATE shared_schema SET version = ? WHERE id = 1`, [SHARED_VERSION]);
   return SHARED_VERSION;
 }
 
-async function backfillAuditChain(db) {
+function isSeqConflict(err) {
+  return /unique constraint failed/i.test(String(err && err.message || err));
+}
+
+// Rows that already have a seq and a hash keep that seq. Rows with a null
+// seq or hash are appended after the highest seq, so an older timestamp
+// cannot land in the middle of the chain. The seal row then closes updates.
+async function backfillAuditChain(db, auditKey) {
+  const seal = await db.all(`SELECT sealed FROM audit_seal WHERE id = 1`);
+  if (seal[0] && Number(seal[0].sealed) === 1) return;
   const rows = await db.all(
-    `SELECT id, operator_name, action, target_ref, result, ip_hash, created_at, seq, row_hash
-     FROM admin_audit ORDER BY COALESCE(seq, 0), created_at, id`,
+    `SELECT id, operator_name, action, target_ref, result, ip_hash, created_at, seq, prev_hash, row_hash
+     FROM admin_audit`,
   );
+  if (rows.length && !auditKey) throw new Error("audit_chain_key_missing");
+  const chained = rows
+    .filter(row => row.seq != null && row.row_hash)
+    .sort((a, b) => Number(a.seq) - Number(b.seq) || String(a.id).localeCompare(String(b.id)));
+  const pending = rows
+    .filter(row => row.seq == null || !row.row_hash)
+    .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")) || String(a.id).localeCompare(String(b.id)));
   let prev = AUDIT_GENESIS;
-  let n = 0;
-  for (const row of rows) {
-    if (row.row_hash && row.seq) {
-      n = Number(row.seq);
-      prev = row.row_hash;
-      continue;
+  for (const row of chained) {
+    const rowHash = auditKey ? await hmacHex(auditKey, auditPayload(prev, row)) : row.row_hash;
+    if (row.prev_hash !== prev || row.row_hash !== rowHash) {
+      await db.run(
+        `UPDATE admin_audit SET prev_hash = ?, row_hash = ? WHERE id = ?`,
+        [prev, rowHash, row.id],
+      );
     }
+    prev = rowHash;
+  }
+  let n = chained.reduce((max, row) => Math.max(max, Number(row.seq) || 0), 0);
+  for (const row of pending) {
     n += 1;
-    const rowHash = await sha256Hex(auditPayload(prev, row));
+    const rowHash = await hmacHex(auditKey, auditPayload(prev, row));
     await db.run(
-      `UPDATE admin_audit SET seq = ?, prev_hash = ?, row_hash = ? WHERE id = ? AND row_hash IS NULL`,
+      `UPDATE admin_audit SET seq = ?, prev_hash = ?, row_hash = ? WHERE id = ? AND (seq IS NULL OR row_hash IS NULL)`,
       [n, prev, rowHash, row.id],
     );
     prev = rowHash;
   }
+  await db.run(
+    `INSERT INTO audit_seal (id, sealed, sealed_at) VALUES (1, 1, ?)
+     ON CONFLICT(id) DO UPDATE SET sealed = 1, sealed_at = COALESCE(audit_seal.sealed_at, excluded.sealed_at)`,
+    [new Date().toISOString()],
+  );
 }
 
-export function createShared(db) {
+export function createShared(db, options) {
+  const auditKey = options && options.auditKey ? String(options.auditKey) : "";
   return {
     db,
-    migrate() { return migrateShared(db); },
+    migrate() { return migrateShared(db, auditKey); },
 
     async getAuth(keyHash) {
       const rows = await db.all(
@@ -256,7 +304,7 @@ export function createShared(db) {
                 l.plan_tier, l.updates_until, l.channel, l.addons_json,
                 l.notify_prefs_json, l.status AS license_status, l.internal,
                 l.wrapped_data_key, l.kek_version, l.dek_version,
-                k.expires_at, k.scope, l.ended_at
+                k.expires_at, k.scope, l.ended_at, l.current_key_hash
          FROM api_keys k
          JOIN licenses l ON l.id = k.license_id
          WHERE k.key_hash = ?`,
@@ -292,6 +340,12 @@ export function createShared(db) {
           row.expires_at || null, row.scope || null,
         ],
       );
+      if (row.kind === "license_key" && row.status === "active") {
+        await db.run(
+          `UPDATE licenses SET current_key_hash = ? WHERE id = ?`,
+          [row.key_hash, row.license_id],
+        );
+      }
     },
 
     async countOauth(licenseId, nowIso) {
@@ -306,16 +360,24 @@ export function createShared(db) {
 
     async revokeKey(licenseId, keyHash) {
       const result = await db.run(
-        `UPDATE api_keys SET status = 'inactive'
-         WHERE key_hash = ? AND license_id = ? AND kind = 'oauth'`,
+        `UPDATE api_keys SET status = 'retired'
+         WHERE key_hash = ? AND license_id = ? AND kind = 'oauth' AND status = 'active'`,
         [keyHash, licenseId],
+      );
+      return Number(result.changes || 0);
+    },
+
+    async retireKey(keyHash) {
+      const result = await db.run(
+        `UPDATE api_keys SET status = 'retired' WHERE key_hash = ? AND status = 'active'`,
+        [keyHash],
       );
       return Number(result.changes || 0);
     },
 
     async revokeConnectionKeys(licenseId, connectionId) {
       await db.run(
-        `UPDATE api_keys SET status = 'inactive'
+        `UPDATE api_keys SET status = 'retired'
          WHERE license_id = ? AND connection_id = ? AND status = 'active'`,
         [licenseId, connectionId],
       );
@@ -324,7 +386,10 @@ export function createShared(db) {
     async setLicenseStatus(licenseId, status) {
       await db.run(`UPDATE licenses SET status = ? WHERE id = ?`, [status, licenseId]);
       if (status !== "active") {
-        await db.run(`UPDATE api_keys SET status = ? WHERE license_id = ?`, ["inactive", licenseId]);
+        await db.run(
+          `UPDATE api_keys SET status = 'inactive' WHERE license_id = ? AND status = 'active'`,
+          [licenseId],
+        );
       }
     },
 
@@ -334,21 +399,36 @@ export function createShared(db) {
         `UPDATE licenses SET status = ?, ended_at = COALESCE(ended_at, ?) WHERE id = ?`,
         [status, stamp, licenseId],
       );
-      await db.run(`UPDATE api_keys SET status = 'inactive' WHERE license_id = ?`, [licenseId]);
+      await db.run(
+        `UPDATE api_keys SET status = 'retired'
+         WHERE license_id = ? AND kind IN ('connection', 'oauth') AND status = 'active'`,
+        [licenseId],
+      );
+      await db.run(
+        `UPDATE api_keys SET status = 'inactive'
+         WHERE license_id = ? AND kind = 'license_key' AND status = 'active'`,
+        [licenseId],
+      );
     },
 
+    // Only the license's current key. Retired, rotated, and revoked keys
+    // stay retired, and connection keys and OAuth tokens are not restored.
     async reactivateLicense(licenseId) {
       await db.run(`UPDATE licenses SET status = 'active', ended_at = NULL WHERE id = ?`, [licenseId]);
+      const rows = await db.all(`SELECT current_key_hash FROM licenses WHERE id = ?`, [licenseId]);
+      const hash = rows[0] && rows[0].current_key_hash;
+      if (!hash) return;
       await db.run(
-        `UPDATE api_keys SET status = 'active' WHERE license_id = ? AND kind = 'license_key'`,
-        [licenseId],
+        `UPDATE api_keys SET status = 'active'
+         WHERE license_id = ? AND key_hash = ? AND kind = 'license_key' AND status = 'inactive'`,
+        [licenseId, hash],
       );
     },
 
     async rotateOwnerKey(row) {
       await db.run(
-        `UPDATE api_keys SET status = 'inactive'
-         WHERE license_id = ? AND status = 'active'
+        `UPDATE api_keys SET status = 'retired'
+         WHERE license_id = ? AND status != 'retired'
            AND (key_hash = ? OR kind = 'connection' OR kind = 'oauth')`,
         [row.licenseId, row.oldHash],
       );
@@ -357,6 +437,10 @@ export function createShared(db) {
           key_hash, license_id, connection_id, kind, channel, status, created_at
         ) VALUES (?, ?, NULL, 'license_key', NULL, 'active', ?)`,
         [row.newHash, row.licenseId, row.now],
+      );
+      await db.run(
+        `UPDATE licenses SET current_key_hash = ? WHERE id = ?`,
+        [row.newHash, row.licenseId],
       );
     },
 
@@ -420,8 +504,8 @@ export function createShared(db) {
       );
       if (status !== "active") {
         await db.run(
-          `UPDATE api_keys SET status = ? WHERE connection_id = ? AND license_id = ?`,
-          ["inactive", connectionId, licenseId],
+          `UPDATE api_keys SET status = 'retired' WHERE connection_id = ? AND license_id = ? AND status = 'active'`,
+          [connectionId, licenseId],
         );
       }
     },
@@ -542,15 +626,11 @@ export function createShared(db) {
       return Number(result.changes || 0);
     },
 
-    // Insert only. UPDATE, DELETE, and REPLACE are rejected. Each row stores
-    // SHA-256(prev_hash + fields) so a console edit breaks verifyAudit.
+    // Insert only. The seal closes UPDATE. Each row stores
+    // HMAC-SHA256(prev_hash + fields) under AUDIT_CHAIN_KEY, which is not in D1.
+    // A unique seq plus a retry keeps two writers from forking the chain.
     async audit(row) {
-      const prevRows = await db.all(
-        `SELECT row_hash FROM admin_audit WHERE row_hash IS NOT NULL ORDER BY seq DESC LIMIT 1`,
-      );
-      const prev = prevRows[0] && prevRows[0].row_hash ? prevRows[0].row_hash : AUDIT_GENESIS;
-      const seqRows = await db.all(`SELECT COALESCE(MAX(seq), 0) AS n FROM admin_audit`);
-      const seq = Number(seqRows[0] && seqRows[0].n || 0) + 1;
+      if (!auditKey) throw new Error("audit_chain_key_missing");
       const stored = {
         operator_name: row.operator_name,
         action: row.action,
@@ -559,32 +639,73 @@ export function createShared(db) {
         ip_hash: row.ip_hash || "",
         created_at: row.created_at,
       };
-      const rowHash = await sha256Hex(auditPayload(prev, stored));
-      await db.run(
-        `INSERT INTO admin_audit (
-          id, operator_name, action, target_ref, result, ip_hash, created_at, seq, prev_hash, row_hash
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          row.id, stored.operator_name, stored.action, stored.target_ref || null, stored.result,
-          stored.ip_hash || null, stored.created_at, seq, prev, rowHash,
-        ],
+      let lastErr;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const prevRows = await db.all(
+          `SELECT seq, row_hash FROM admin_audit
+           WHERE seq IS NOT NULL AND row_hash IS NOT NULL
+           ORDER BY seq DESC LIMIT 1`,
+        );
+        const prev = prevRows[0] && prevRows[0].row_hash ? prevRows[0].row_hash : AUDIT_GENESIS;
+        const seq = Number(prevRows[0] && prevRows[0].seq || 0) + 1;
+        const rowHash = await hmacHex(auditKey, auditPayload(prev, stored));
+        try {
+          await db.run(
+            `INSERT INTO admin_audit (
+              id, operator_name, action, target_ref, result, ip_hash, created_at, seq, prev_hash, row_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              row.id, stored.operator_name, stored.action, stored.target_ref || null, stored.result,
+              stored.ip_hash || null, stored.created_at, seq, prev, rowHash,
+            ],
+          );
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (!isSeqConflict(err) || attempt === 7) throw err;
+        }
+      }
+      throw lastErr;
+    },
+
+    async auditHead() {
+      const rows = await db.all(
+        `SELECT seq, row_hash FROM admin_audit
+         WHERE seq IS NOT NULL AND row_hash IS NOT NULL
+         ORDER BY seq DESC LIMIT 1`,
       );
+      if (!rows[0]) return { seq: 0, row_hash: AUDIT_GENESIS };
+      return { seq: Number(rows[0].seq), row_hash: rows[0].row_hash };
+    },
+
+    async auditAtSeq(seq) {
+      const rows = await db.all(
+        `SELECT seq, row_hash FROM admin_audit WHERE seq = ?`,
+        [seq],
+      );
+      return rows[0] || null;
     },
 
     async verifyAudit() {
+      if (!auditKey) return { ok: false, checked: 0, broken_at: "audit_chain_key_missing" };
       const rows = await db.all(
         `SELECT id, seq, operator_name, action, target_ref, result, ip_hash, created_at, prev_hash, row_hash
          FROM admin_audit ORDER BY seq`,
       );
       let prev = AUDIT_GENESIS;
+      let previousSeq = 0;
       for (const row of rows) {
-        const expect = await sha256Hex(auditPayload(prev, row));
+        if (row.seq == null || Number(row.seq) <= previousSeq) {
+          return { ok: false, checked: rows.length, broken_at: row.seq || row.id };
+        }
+        const expect = await hmacHex(auditKey, auditPayload(prev, row));
         if (row.prev_hash !== prev || row.row_hash !== expect) {
           return { ok: false, checked: rows.length, broken_at: row.seq || row.id };
         }
         prev = row.row_hash;
+        previousSeq = Number(row.seq);
       }
-      return { ok: true, checked: rows.length };
+      return { ok: true, checked: rows.length, head_seq: previousSeq, head_hash: prev };
     },
 
     categories() { return CATEGORY_LIST.slice(); },

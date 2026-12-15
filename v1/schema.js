@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const TABLES = new Set([
   "tasks",
@@ -181,12 +181,19 @@ const V5 = [
   )`,
 ];
 
+const V6 = [
+  `ALTER TABLE tasks ADD COLUMN claimed_at TEXT`,
+  `UPDATE tasks SET claimed_at = started_at
+   WHERE claimed_at IS NULL AND started_at IS NOT NULL AND status = 'working'`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
   { version: 3, statements: V3 },
   { version: 4, statements: V4 },
   { version: 5, statements: V5 },
+  { version: 6, statements: V6 },
 ];
 
 export function ensureMeta(sql) {

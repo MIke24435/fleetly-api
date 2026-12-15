@@ -63,7 +63,7 @@ namespace_id = "1003"
 simple = { limit = 5, period = 60 }
 
 [triggers]
-crons = ["0 */6 * * *", "* * * * *", "0 3 * * *"]
+crons = ["0 */6 * * *", "* * * * *", "0 3 * * *", "0 * * * *"]
 
 # Pull-request previews run `wrangler preview`, which stops when this block
 # is missing. Keep production KV, D1, and R2 out of it. The license class
@@ -96,6 +96,7 @@ simple = { limit = 5, period = 60 }
 #   wrangler secret put DATA_KEY_MASTER --env staging
 #   wrangler secret put METRICS_PEPPER --env staging
 #   wrangler secret put ADMIN_BOOTSTRAP_KEY --env staging
+#   wrangler secret put AUDIT_CHAIN_KEY --env staging
 [env.staging]
 name = "fleetly-api-staging"
 
@@ -146,4 +147,4 @@ namespace_id = "2003"
 simple = { limit = 5, period = 60 }
 
 [env.staging.triggers]
-crons = ["0 */6 * * *", "* * * * *", "0 3 * * *"]
+crons = ["0 */6 * * *", "* * * * *", "0 3 * * *", "0 * * * *"]
