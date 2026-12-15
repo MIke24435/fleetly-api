@@ -16,14 +16,90 @@ registry). License keys live in KV as `license:<KEY>` →
 `update_send_parts` (D1 binding `DB`) records each part of an update email.
 `recipient` is the coordinator inbox address, so the table holds personal
 data. It does not store the license key. `license_key_hash` is the SHA-256
-of that key. Revoking a license, refunding the template, or shredding a
-license must delete these rows. This worker does that from revoke and
-refund through `purgeUpdateSendsForLicense`. Rows for this license are
-always removed by `license_key_hash`. The coordinator email is removed
-only when no other active license still uses it. A shred path has to call
-the same function. A part left `sending` for more than 24 hours is marked
-`stuck`, logged as `update_part_stuck`, and is not sent again.
+of that key. `update_licenses` records that hash, the coordinator address,
+and the license status. Revoke, refund, and shred call
+`purgeUpdateSendsForLicense`. Rows for a recipient are kept when another
+active license in `update_licenses` still uses that coordinator address,
+including a shared row stored under this license's key hash. The guard is
+that D1 query. It does not scan KV. If the purge throws, revoke still
+succeeds: the failure is logged as `update_send_purge_failed` and retried
+on a later revoke or send.
 
-`POST /api/admin/send-updates` accepts only a named operator key in
-`x-admin-key`. `x-admin-secret` does not authorize it. When `RL_ADMIN` is
-bound, the route uses that limiter. Each call writes an `admin_audit` row.
+A part's 24 hour stuck clock is `first_attempt_at`, set on the first claim.
+A lease takeover refreshes `claimed_at` only. A stuck or in-flight part
+stops that license's later parts and the run continues with the other
+licenses. `POST /api/admin/update-part` re-queues a part or marks it
+`abandoned`. Abandoned parts are not sent. The route uses the named
+operator key, `RL_ADMIN`, and an `admin_audit` row.
+
+`POST /api/admin/send-updates` uses the same named operator key as
+`/api/v1/admin` (`x-admin-key`). `x-admin-secret` does not authorize it.
+`RL_ADMIN` is required. A missing limiter fails closed. Each call writes
+an `admin_audit` row on the v1 audit chain.
+
+## Fleetly V1 server
+
+The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.
+`POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key or
+an OAuth bearer minted at `POST /api/v1/oauth/token`. Tool arguments do not
+select the license.
+
+Each license is one Durable Object (`LicenseSilo`) with its own SQLite
+database. The class is a wrangler export, reached as `ctx.exports.LicenseSilo`,
+so a pull-request version upload does not need a migration tag production
+does not have yet. Shared D1 (`FLEETLY_DB`) holds licenses, hashed keys, the AI
+catalog, `plan_features`, cron pointers, and content-free metrics. R2
+(`FLEETLY_BLOBS`) holds large results. KV (`OPEN_TASKS`) holds per-AI open
+counts for `GET /api/v1/open-tasks`.
+
+Stable licenses answer `Fleetly 1.0`. A license or key with `channel=beta`
+answers `Fleetly 1.1 beta`. `wrangler deploy --env staging` is a separate
+Worker with its own D1 database and Durable Object namespace. Replace the
+placeholder ids in `wrangler.toml` before that deploy.
+
+Until `FLEETLY_DB` is bound, `/mcp` returns 503 and the existing license
+routes are unchanged. V1 admin calls use a named operator key in the
+`x-admin-key` header, stored only as a hash. The first operator is created
+with `POST /api/v1/admin/operators` while `ADMIN_BOOTSTRAP_KEY` matches and
+no operators exist. Register, shred, and fan-out each write an `admin_audit`
+row. A connection key from onboard or rotate is shown once.
+
+Due tasks and stuck claims run every minute. Retention runs at 03:00 UTC.
+The audit chain is checked every hour. Staging links use
+`https://staging.mcp.fleetlybots.com`. Staging needs its own
+`DATA_KEY_MASTER`, `METRICS_PEPPER`, `ADMIN_BOOTSTRAP_KEY`, and
+`AUDIT_CHAIN_KEY` (`wrangler secret put <NAME> --env staging`). It rejects
+the QA fixture key (32 bytes of `0x07`), the test pepper, a missing
+`AUDIT_CHAIN_KEY`, and the QA audit-chain fixture.
+
+Legacy `POST /api/admin/*` routes use the named operator key
+(`x-admin-key`), `admin_audit`, and `RL_ADMIN`. `x-admin-secret` does not
+authorize them.
+
+`request_hash` and `name_hash` are an HMAC of the normalized text under a
+per-license subkey (`HKDF` info `fleetly-hash-v1` from that license's data
+key). The sweeper and shred clear those hashes. Production and staging
+refuse the QA master-key and pepper fingerprints, and they refuse a
+missing or QA `AUDIT_CHAIN_KEY`.
+
+`admin_audit.row_hash` is an HMAC-SHA256 under `AUDIT_CHAIN_KEY`. That
+secret is not stored in D1. After the hash-chain backfill, a seal row
+closes updates. The hourly cron writes the chain head (seq and hash) to
+KV and includes it in the admin log. When `RESEND_API_KEY` and
+`AUDIT_DIGEST_TO` are set, the same line is emailed. `AUDIT_DIGEST_TO`
+stays optional. Production logs a warning when it is unset. A broken chain is
+logged as `audit_chain_broken`.
+
+Sealed free-text metadata, same AES-GCM scheme as task content:
+`tasks.external_ref`, `tasks.required_tags`, `connections.account_label`,
+`connections.webhook_url`, `connections.schedule_json`,
+`connections.capability_tags`, `saved_reports.name`, `saved_queries.name`,
+`attachments.filename`, and the `report_style` setting. Status, timestamps,
+hashes, vendor, plan, and other enums stay plaintext. Report and query
+names are looked up by `name_hash`.
+
+Tests need Node 22 (`node:sqlite`). Run `npm test`.
+
+Secrets are wrangler secrets, never committed. Names: `DATA_KEY_MASTER`
+(base64 32 bytes), `METRICS_PEPPER`, and `AUDIT_CHAIN_KEY`. See
+`.dev.vars.example`.

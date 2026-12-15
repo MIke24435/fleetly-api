@@ -4,7 +4,6 @@
 // email, customer, or payment indexes with live keys.
 
 import {
-  adminAuthorized,
   cancellationHtml,
   classifyRefund,
   isActiveLicense,
@@ -36,7 +35,6 @@ import {
   makeUnsubToken,
   hashUpdateBatch,
   nextFleetlyVersion,
-  sha256Hex,
   nextVersionMap,
   pinnedUpdatesFrom,
   renderUpdateEmail,
@@ -50,8 +48,12 @@ import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
 import {
   CLAIM_LEASE_MS,
   STUCK_SENDING_MS,
+  abandonUpdatePart,
   claimBatch,
   claimPart,
+  clearPurgeRetry,
+  coordinatorUsedByActiveLicense,
+  enqueuePurgeRetry,
   ensureUpdateSendSchema,
   findRecipientBatch,
   getSendPart,
@@ -62,8 +64,12 @@ import {
   markPartStuck,
   purgeUpdateSendsForLicense,
   releaseBatchClaim,
+  rememberUpdateLicense,
+  requeueUpdatePart,
+  retryPendingPurges,
 } from "./update-sends.js";
-import { finishAdmin, requireNamedAdmin } from "./legacy-admin.js";
+import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, markLicenseActive, rotateStoredLicense, anchorAuditChain, LicenseSilo, adminIpAllowed, recordLegacyAudit, ensureShared } from "./v1/server.js";
+import { sha256Hex, stagingSecretRejected } from "./v1/crypto.js";
 
 const SKILLS = {
  "agent": "Dispatch a task. When Mike says 'Agent <name>: <prompt>' (e.g. 'Agent muse: draft the memo', 'Agent Grok Bot: summarize this'): create a row in the AI Task Queue with Task=<about five words from the prompt>, Status=Routed, Assigned AI=<named AI>, Assigned by=<your own name, or Mike if Mike said it>, Priority=Medium (High/Low if he says so), Prompt=<the prompt verbatim>; confirm in one line: 'Sent to <AI>.' Any fleet member can be named, including Grok Bot \u2014 upward delegation works exactly like downward delegation. When he says 'Agent: <prompt>' (no name): recommend the best agent yourself \u2014 strength match from the AI Fleet roster first, then quota headroom vs reset from the Usage Log, then least recently used; never invent quota figures (if stale or missing, decide on strength alone and say so) \u2014 then present your recommendation PLUS the other suitable AIs as tappable choices (only AIs suitable for this task: strength match and quota headroom, no unsuitable options); dispatch to Mike's pick and confirm 'Sent to <AI> \u2014 your pick.' or 'Sent to <AI> \u2014 my recommendation.' Efficiency: prefer free-tier AIs for suitable tasks; reserve Grok for what only it does well (real-time X/news, heavy research, Finance connector). If the request looks wasteful for the remaining quota (oversized job, re-run of settled work), say so briefly and suggest the cheaper path before dispatching.",
@@ -106,33 +112,71 @@ function parseJson(raw, fallback) {
   try { return JSON.parse(raw); } catch (e) { return fallback; }
 }
 
+const KV_READ_MS = 800;
+
+async function readLicenseRecord(env, key) {
+  const live = await env.LICENSES.get("license:" + key, "json");
+  if (live) return { record: live, test: false, storageKey: "license:" + key };
+  const testRec = await env.LICENSES.get("test:license:" + key, "json");
+  if (testRec) return { record: testRec, test: true, storageKey: "test:license:" + key };
+  return null;
+}
+
 async function loadLicense(env, key) {
   if (!env || !env.LICENSES || !key) return null;
+  let timer;
   try {
-    const live = await env.LICENSES.get("license:" + key, "json");
-    if (live) return { record: live, test: false, storageKey: "license:" + key };
-    const testRec = await env.LICENSES.get("test:license:" + key, "json");
-    if (testRec) return { record: testRec, test: true, storageKey: "test:license:" + key };
-  } catch (e) { return null; }
-  return null;
+    return await Promise.race([
+      readLicenseRecord(env, key),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error("kv_timeout"), { code: "kv_timeout" })), KV_READ_MS);
+      }),
+    ]);
+  } catch (e) {
+    return { unknown: true };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // One gate for every buyer endpoint: the record must exist and be active.
 // Revoked, refunded, disputed, and deactivated keys all fail it.
 async function requireActiveLicense(env, key) {
   const found = await loadLicense(env, key);
+  if (found && found.unknown) {
+    return { ok: false, response: json({ ok: false, error: "unavailable", retry: true }, 503) };
+  }
   if (!isActiveLicense(found && found.record)) {
     return { ok: false, response: json({ ok: false, error: "license", message: LICENSE_MSG }, 403) };
   }
   return { ok: true, record: found.record, test: found.test, storageKey: found.storageKey };
 }
 
-async function requireAdmin(request, env) {
-  const provided = request.headers.get("x-admin-secret") || "";
-  if (!await adminAuthorized(provided, env && env.ADMIN_SECRET)) {
-    return json({ ok: false, error: "unauthorized" }, 401);
+// Legacy /api/admin/* uses the same named operator keys, audit log, and
+// RL_ADMIN limit as /api/v1/admin. x-admin-secret is not accepted here.
+async function requireNamedAdmin(request, env) {
+  const limiter = env && env.RL_ADMIN;
+  if (!limiter || typeof limiter.limit !== "function") {
+    return { denied: json({ ok: false, error: "not_configured", message: "RL_ADMIN is required" }, 503) };
   }
-  return null;
+  if (!(await adminIpAllowed(request, env))) {
+    return { denied: json({ ok: false, error: "rate_limited" }, 429) };
+  }
+  const shared = await ensureShared(env || {});
+  if (!shared) return { denied: json({ ok: false, error: "v1_not_configured" }, 503) };
+  const presented = request.headers.get("x-admin-key") || "";
+  const operator = presented ? await shared.getOperator(await sha256Hex(presented)) : null;
+  if (!operator || operator.status !== "active") {
+    await recordLegacyAudit(request, env, { name: "unknown" }, "legacy.auth", "unauthorized");
+    return { denied: json({ ok: false, error: "unauthorized" }, 401) };
+  }
+  return { operator };
+}
+
+async function finishAdmin(request, env, operator, action, response) {
+  const result = response.status >= 200 && response.status < 300 ? "ok" : "failed";
+  await recordLegacyAudit(request, env, operator, action, result);
+  return response;
 }
 
 async function issueUniqueLicenseKey(env, testMode) {
@@ -225,16 +269,19 @@ async function handleTicket(request, env) {
 
 // ---- Ticket resolution email: notify the buyer when their ticket is closed ----
 async function handleTicketNotify(request, env) {
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.ticket-notify", response);
   let body;
-  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "bad_json" }, 400); }
+  try { body = await request.json(); } catch (e) { return done(json({ ok: false, error: "bad_json" }, 400)); }
   const ticketNo = (body.ticket || "").trim().toUpperCase();
-  if (!ticketNo) return json({ ok: false, error: "ticket_required" }, 400);
-  if (!env.NOTION_TOKEN || !env.RESEND_API_KEY) return json({ ok: false, error: "not_configured" }, 503);
+  if (!ticketNo) return done(json({ ok: false, error: "ticket_required" }, 400));
+  if (!env.NOTION_TOKEN || !env.RESEND_API_KEY) return done(json({ ok: false, error: "not_configured" }, 503));
 
   // Find the ticket in Notion by number.
   let page = null;
   try {
-    const q = await fetch("https://api.notion.com/v1/databases/a9b6f458-a3e5-4664-8780-c85d3cc6a237/query", {
+    const q = await http(env)("https://api.notion.com/v1/databases/a9b6f458-a3e5-4664-8780-c85d3cc6a237/query", {
       method: "POST",
       headers: {
         "Authorization": "Bearer " + env.NOTION_TOKEN,
@@ -246,11 +293,11 @@ async function handleTicketNotify(request, env) {
         page_size: 1,
       }),
     });
-    if (!q.ok) return json({ ok: false, error: "notion_query_failed" }, 502);
+    if (!q.ok) return done(json({ ok: false, error: "not_sent" }, 502));
     const qj = await q.json();
     page = (qj.results && qj.results[0]) || null;
-  } catch (e) { return json({ ok: false, error: "notion_query_failed" }, 502); }
-  if (!page) return json({ ok: false, error: "ticket_not_found" }, 404);
+  } catch (e) { return done(json({ ok: false, error: "not_sent" }, 502)); }
+  if (!page) return done(json({ ok: false, error: "not_sent" }, 404));
 
   const props = page.properties || {};
   const rich = (p) => (props[p] && props[p].rich_text || []).map(x => x.plain_text).join("");
@@ -259,11 +306,11 @@ async function handleTicketNotify(request, env) {
   const buyerEmail = (buyerField.match(/[^\s()]+@[^\s()]+/) || [""])[0];
   const resolution = rich("Resolution");
   const customMessage = (body.message || "").trim().slice(0, 2000);
-  if (!buyerEmail) return json({ ok: false, error: "missing_email" }, 400);
-  if (!resolution && !customMessage) return json({ ok: false, error: "missing_resolution_or_message" }, 400);
+  if (!buyerEmail) return done(json({ ok: false, error: "not_sent" }, 400));
+  if (!resolution && !customMessage) return done(json({ ok: false, error: "not_sent" }, 400));
 
   try {
-    const r = await fetch("https://api.resend.com/emails", {
+    const r = await http(env)("https://api.resend.com/emails", {
       method: "POST",
       headers: {
         "Authorization": "Bearer " + env.RESEND_API_KEY,
@@ -283,8 +330,8 @@ async function handleTicketNotify(request, env) {
             + "<p>— The Fleetly team</p>",
       }),
     });
-    if (!r.ok) return json({ ok: false, error: "email_failed" }, 502);
-  } catch (e) { return json({ ok: false, error: "email_failed" }, 502); }
+    if (!r.ok) return done(json({ ok: false, error: "not_sent" }, 502));
+  } catch (e) { return done(json({ ok: false, error: "not_sent" }, 502)); }
 
   // Log the message on the ticket page as administrator-feedback history.
   try {
@@ -292,7 +339,7 @@ async function handleTicketNotify(request, env) {
     const logText = customMessage
       ? "[" + now + "] Administrator update sent: " + customMessage
       : "[" + now + "] Resolution email sent: " + resolution;
-    await fetch("https://api.notion.com/v1/blocks/" + page.id + "/children", {
+    await http(env)("https://api.notion.com/v1/blocks/" + page.id + "/children", {
       method: "PATCH",
       headers: {
         "Authorization": "Bearer " + env.NOTION_TOKEN,
@@ -306,7 +353,7 @@ async function handleTicketNotify(request, env) {
     });
   } catch (e) { /* history is a courtesy */ }
 
-  return json({ ok: true, notified: buyerEmail, ticket: ticketNo });
+  return done(json({ ok: true }));
 }
 
 // ---- EmailOnly delivery (Task #234, V1.x): assign a task to an AI that
@@ -318,20 +365,60 @@ async function handleTicketNotify(request, env) {
 // EmailOnly delivery is fleetlybots@gmail.com (the account the EmailOnly
 // AI reads); a task is open while no "Done: Task #N" exists in that
 // inbox's Sent mail.
+const EMAIL_TASK_INTERNAL = [
+  "fleetlybots@gmail.com",
+  "hello@fleetlybots.com",
+  "fleetly+done@mail.grokbot.com",
+];
+
+function mailboxKey(email) {
+  const parts = String(email || "").trim().toLowerCase().split("@");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return "";
+  return parts[0].split("+")[0] + "@" + parts[1];
+}
+
+function emailTaskAllowed(to, extras) {
+  const target = String(to || "").trim().toLowerCase();
+  const allowed = new Set();
+  for (const item of extras) {
+    const text = String(item || "").trim().toLowerCase();
+    if (text) allowed.add(text);
+  }
+  if (allowed.has(target)) return true;
+  const key = mailboxKey(target);
+  if (!key) return false;
+  for (const item of allowed) if (mailboxKey(item) === key) return true;
+  return false;
+}
+
+async function emailTaskRecipients(request, env, body) {
+  const configured = String(env && env.EMAIL_TASK_ALLOWLIST || "").split(/[\s,]+/).filter(Boolean);
+  const extras = configured.length ? configured : EMAIL_TASK_INTERNAL.slice();
+  const key = String(body.key || "").trim();
+  if (key) {
+    const found = await loadLicense(env, key);
+    if (found && found.record && found.record.email) extras.push(found.record.email);
+  }
+  return extras;
+}
+
 async function handleEmailTask(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.email-task", response);
   let body;
-  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "bad_json" }, 400); }
+  try { body = await request.json(); } catch (e) { return done(json({ ok: false, error: "bad_json" }, 400)); }
   const taskNumber = parseInt(body.taskNumber, 10);
-  if (!Number.isInteger(taskNumber) || taskNumber < 1) return json({ ok: false, error: "task_number_required" }, 400);
+  if (!Number.isInteger(taskNumber) || taskNumber < 1) return done(json({ ok: false, error: "task_number_required" }, 400));
   const to = String(body.to || "").trim();
-  if (!/^[^\s()]+@[^\s()]+$/.test(to)) return json({ ok: false, error: "to_required" }, 400);
+  if (!/^[^\s()]+@[^\s()]+$/.test(to)) return done(json({ ok: false, error: "to_required" }, 400));
   const prompt = String(body.prompt || "").trim();
-  if (!prompt) return json({ ok: false, error: "prompt_required" }, 400);
-  if (prompt.length > 20000) return json({ ok: false, error: "prompt_too_long" }, 400);
+  if (!prompt) return done(json({ ok: false, error: "prompt_required" }, 400));
+  if (prompt.length > 20000) return done(json({ ok: false, error: "prompt_too_long" }, 400));
+  const allowed = await emailTaskRecipients(request, env, body);
+  if (!emailTaskAllowed(to, allowed)) return done(json({ ok: false, error: "recipient_rejected" }, 403));
   const title = String(body.title || "").trim().slice(0, 200);
-  if (!env.RESEND_API_KEY) return json({ ok: false, error: "not_configured" }, 503);
+  if (!env.RESEND_API_KEY) return done(json({ ok: false, error: "not_configured" }, 503));
   const subject = "Task #" + taskNumber;
   const replyLine = "When you are done, reply with a NEW email to fleetly+done@mail.grokbot.com, subject exactly \"Done: Task #" + taskNumber + "\", body = the full result.";
   const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -355,9 +442,9 @@ async function handleEmailTask(request, env) {
         text: text,
       }),
     });
-    if (!r.ok) return json({ ok: false, error: "email_failed" }, 502);
-  } catch (e) { return json({ ok: false, error: "email_failed" }, 502); }
-  return json({ ok: true, task: taskNumber, to: to });
+    if (!r.ok) return done(json({ ok: false, error: "email_failed" }, 502));
+  } catch (e) { return done(json({ ok: false, error: "email_failed" }, 502)); }
+  return done(json({ ok: true, task: taskNumber }));
 }
 
 // ---- Waitlist: form signup -> Beta Testers database ----
@@ -579,9 +666,9 @@ async function handleKBSearch(request, env) {
 }
 
 async function handleKBSync(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  return json(await syncKBFromNotion(env));
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  return finishAdmin(request, env, gate.operator, "legacy.sync-kb", json(await syncKBFromNotion(env)));
 }
 
 // ---- Skill sync: pull from the administrator's Notion registry into KV ----
@@ -804,9 +891,9 @@ async function syncSkillsFromRegistry(env) {
 }
 
 async function handleSkillSync(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  return json(await syncSkillsFromRegistry(env));
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  return finishAdmin(request, env, gate.operator, "legacy.sync-skills", json(await syncSkillsFromRegistry(env)));
 }
 
 // ---- Stripe webhook: automatic license issuance ----
@@ -1325,6 +1412,7 @@ async function handleChargeRefunded(obj, env, testMode) {
     record.status = "revoked";
     record.revoked_at = new Date().toISOString().split("T")[0];
     record.revoke_reason = "full refund of template purchase";
+    await markLicenseInactive(env, target.key, "revoked");
     // A full refund also cancels the pending $8/mo schedule, so the
     // buyer is not charged in 180 days. Best-effort: a cancel failure
     // never blocks the revoke; it is recorded for ops.
@@ -1368,6 +1456,9 @@ async function handleDisputeCreated(obj, env, testMode) {
     const record = await env.LICENSES.get(storageKey, "json");
     if (record) {
       record.status = "disputed";
+      record.disputed_at = new Date().toISOString();
+      // D1 first: connection keys and OAuth tokens stop before the KV write.
+      await markLicenseInactive(env, key, "disputed");
       // A dispute also cancels the pending $8/mo schedule, so the buyer
       // is not charged in 180 days. Best-effort; a cancel failure is
       // recorded for ops and never blocks the dispute handling.
@@ -1416,6 +1507,7 @@ async function handleSubscriptionCreated(obj, env, testMode) {
   if (obj.id) record.stripe_subscription = stripeId(obj.id);
   record.plan = "membership";
   record.status = "active";
+  await markLicenseActive(env, loaded.key);
   if (scheduleId && record.stripe_subscription_schedule === scheduleId && !record.updates_schedule_released) {
     const released = await releaseUpdatesSchedule(env, testMode, scheduleId);
     if (released.ok) {
@@ -1475,6 +1567,7 @@ async function handleSubscriptionUpdated(obj, env, testMode) {
   if (loaded && (obj.status === "active" || obj.status === "trialing") && loaded.record.plan !== "membership") {
     loaded.record.plan = "membership";
     loaded.record.status = "active";
+    await markLicenseActive(env, loaded.key);
     await env.LICENSES.put(loaded.storageKey, JSON.stringify(loaded.record));
     return json({ ok: true, membership_restored: true });
   }
@@ -1552,16 +1645,17 @@ async function handleStripeWebhook(request, env) {
 }
 
 async function handleCreateKey(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  if (!env.LICENSES) return json({ ok: false, error: "not_configured" }, 503);
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.create-key", response);
+  if (!env.LICENSES) return done(json({ ok: false, error: "not_configured" }, 503));
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const testMode = body.test === true;
   const email = String(body.email || "manual@fleetlybots.com").trim();
   const plan = body.plan === "membership" ? "membership" : "template";
   const key = await issueUniqueLicenseKey(env, testMode);
-  if (!key) return json({ ok: false, error: "key_collision" }, 500);
+  if (!key) return done(json({ ok: false, error: "key_collision" }, 500));
   const today = new Date().toISOString().split("T")[0];
   const rec = {
     email: email,
@@ -1578,46 +1672,58 @@ async function handleCreateKey(request, env) {
   if (email) {
     await env.LICENSES.put(nsPrefix(testMode) + "license-email:" + email.toLowerCase(), key);
   }
-  return json({ ok: true, key: key, test: testMode });
+  return done(json({ ok: true, key: key, test: testMode }));
 }
 
 async function handleLookup(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.lookup", response);
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const key = String(body.key || "").trim();
-  if (!key) return json({ ok: false, error: "key_required" }, 400);
+  if (!key) return done(json({ ok: false, error: "key_required" }, 400));
   const found = await loadLicense(env, key);
-  if (!found) return json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404);
+  if (found && found.unknown) return done(json({ ok: false, error: "unavailable", retry: true }, 503));
+  if (!found || !found.record) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404));
   try {
-    return json(publicLicenseView(found.record, key, found.test));
+    return done(json(publicLicenseView(found.record, key, found.test)));
   } catch (e) {
-    return json({ ok: false, error: "redaction_failed", license_ending: licenseEnding(key) }, 500);
+    return done(json({ ok: false, error: "redaction_failed", license_ending: licenseEnding(key) }, 500));
   }
 }
 
 async function handleRevoke(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.revoke", response);
   let body;
-  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "bad_json" }, 400); }
+  try { body = await request.json(); } catch (e) { return done(json({ ok: false, error: "bad_json" }, 400)); }
   const key = String(body.key || "").trim();
   const reason = String(body.reason || "").trim().slice(0, 500);
-  if (!key) return json({ ok: false, error: "key_required" }, 400);
+  if (!key) return done(json({ ok: false, error: "key_required" }, 400));
   const found = await loadLicense(env, key);
-  if (!found) return json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404);
+  if (found && found.unknown) return done(json({ ok: false, error: "unavailable", retry: true }, 503));
+  if (!found || !found.record) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(key) }, 404));
   if (!reason && found.record.status !== "revoked") {
-    return json({ ok: false, error: "reason_required" }, 400);
+    return done(json({ ok: false, error: "reason_required" }, 400));
   }
   const today = new Date().toISOString().split("T")[0];
+  const steps = {};
+  const started = performance.now();
   if (found.record.status !== "revoked") {
     found.record.status = "revoked";
     found.record.revoked_at = today;
     found.record.revoke_reason = reason;
+    const d1Started = performance.now();
+    await markLicenseInactive(env, key, "revoked");
+    steps.d1 = Math.round(performance.now() - d1Started);
+    const kvStarted = performance.now();
     await env.LICENSES.put(found.storageKey, JSON.stringify(found.record));
+    steps.kv = Math.round(performance.now() - kvStarted);
     await purgeLicenseSends(env, key, found.record);
   }
+  steps.total = Math.round(performance.now() - started);
   const payload = {
     ok: true,
     license_ending: licenseEnding(key),
@@ -1627,27 +1733,34 @@ async function handleRevoke(request, env) {
     test: found.test,
   };
   if (key.length > 4 && JSON.stringify(payload).includes(key)) {
-    return json({ ok: false, error: "redaction_failed" }, 500);
+    return done(json({ ok: false, error: "redaction_failed" }, 500));
   }
-  return json(payload);
+  return done(json(payload, 200, {
+    "X-Fleetly-Timing": Object.keys(steps).map(name => name + "=" + steps[name] + "ms").join(", "),
+  }));
 }
 
 async function handleRotate(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
-  if (!env.LICENSES) return json({ ok: false, error: "not_configured" }, 503);
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.rotate-key", response);
+  if (!env.LICENSES) return done(json({ ok: false, error: "not_configured" }, 503));
   let body;
-  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "bad_json" }, 400); }
+  try { body = await request.json(); } catch (e) { return done(json({ ok: false, error: "bad_json" }, 400)); }
   const oldKey = String(body.key || "").trim();
-  if (!oldKey) return json({ ok: false, error: "key_required" }, 400);
+  if (!oldKey) return done(json({ ok: false, error: "key_required" }, 400));
   const found = await loadLicense(env, oldKey);
-  if (!found) return json({ ok: false, error: "not_found", license_ending: licenseEnding(oldKey) }, 404);
+  if (found && found.unknown) return done(json({ ok: false, error: "unavailable", retry: true }, 503));
+  if (!found || !found.record) return done(json({ ok: false, error: "not_found", license_ending: licenseEnding(oldKey) }, 404));
   if (found.record.status === "revoked") {
-    return json({ ok: false, error: "revoked", license_ending: licenseEnding(oldKey) }, 409);
+    return done(json({ ok: false, error: "revoked", license_ending: licenseEnding(oldKey) }, 409));
   }
   const testMode = found.test;
   const newKey = await issueUniqueLicenseKey(env, testMode);
-  if (!newKey) return json({ ok: false, error: "key_collision" }, 500);
+  if (!newKey) return done(json({ ok: false, error: "key_collision" }, 500));
+  // D1 first: retire the old key, its connection keys, and its OAuth tokens,
+  // and point the new key at the same license so the silo is not orphaned.
+  await rotateStoredLicense(env, oldKey, newKey);
   const today = new Date().toISOString().split("T")[0];
   const fresh = {
     email: found.record.email || "",
@@ -1688,14 +1801,14 @@ async function handleRotate(request, env) {
       JSON.stringify({ key: newKey, product: "membership" }));
   }
   const mail = await sendKeyEmail(env, fresh.email, newKey, fresh.plan, true, testMode);
-  return json({
+  return done(json({
     ok: true,
     key: newKey,
     license_ending: licenseEnding(newKey),
     previous_ending: licenseEnding(oldKey),
     email_sent: mail.sent,
     test: testMode,
-  });
+  }));
 }
 
 // ---- OTA skill/KB update emails ----
@@ -1817,61 +1930,53 @@ async function ensureUnsubToken(env, key, lic, testMode) {
   return token;
 }
 
-async function emailUsedByOtherActiveLicense(env, email, exceptKey) {
-  const want = String(email || "").trim().toLowerCase();
-  if (!want || !env || !env.LICENSES || !env.LICENSES.list) return false;
-  for (const prefix of ["license:", "test:license:"]) {
-    let cursor;
-    do {
-      const page = await env.LICENSES.list({ prefix: prefix, cursor: cursor, limit: 1000 });
-      for (const entry of page.keys || []) {
-        const name = entry.name || "";
-        if (!name.startsWith(prefix)) continue;
-        const key = name.slice(prefix.length);
-        if (!key || key === exceptKey) continue;
-        const rec = await env.LICENSES.get(name, "json");
-        if (!rec || rec.status !== "active") continue;
-        const owned = [rec.email, rec.coordinator_email]
-          .filter(Boolean)
-          .map(value => String(value).trim().toLowerCase());
-        if (owned.includes(want)) return true;
-      }
-      cursor = page.list_complete ? undefined : page.cursor;
-    } while (cursor);
-  }
-  return false;
-}
-
 async function purgeLicenseSends(env, licenseKey, record) {
-  if (!env || !env.DB) return;
-  const emails = [];
-  if (record && record.email) emails.push(record.email);
-  if (record && record.coordinator_email) emails.push(record.coordinator_email);
-  await purgeUpdateSendsForLicense(env.DB, {
-    license_key_hash: await sha256Hex(licenseKey),
-    emails: emails,
-    emailUsedByActiveLicense: (email) => emailUsedByOtherActiveLicense(env, email, licenseKey),
-  });
-}
-
-function partStopped(dryRun, error, retry, batchId, part, updateId) {
-  return {
-    ok: false,
-    error: error,
-    retry: retry,
-    dry_run: dryRun,
-    status: retry ? 503 : 409,
-    batch_id: batchId,
-    part: part,
-    update_id: updateId,
-    message: error === "part_in_flight"
-      ? "A part is in flight and is not confirmed sent. Later parts were not sent."
-      : "A part has been sending for more than 24 hours and will not be retried automatically.",
-  };
+  if (!env || !env.DB || !licenseKey) return;
+  let hash = "";
+  try {
+    hash = await sha256Hex(licenseKey);
+  } catch (e) {
+    console.warn(JSON.stringify({ event: "update_send_purge_failed" }));
+    return;
+  }
+  const status = (record && record.status) || "revoked";
+  const coordinator = (record && record.coordinator_email) || null;
+  const buyer = (record && record.email) || null;
+  try {
+    await retryPendingPurges(env.DB);
+    await rememberUpdateLicense(env.DB, {
+      license_key_hash: hash,
+      coordinator_email: coordinator,
+      email: buyer,
+      status: status,
+      now: new Date().toISOString(),
+    });
+    await purgeUpdateSendsForLicense(env.DB, {
+      license_key_hash: hash,
+      emails: [buyer, coordinator].filter(Boolean),
+      emailUsedByActiveLicense: (email) => coordinatorUsedByActiveLicense(env.DB, email, hash),
+    });
+    await clearPurgeRetry(env.DB, hash);
+  } catch (e) {
+    console.warn(JSON.stringify({ event: "update_send_purge_failed", license_key_hash: hash }));
+    try {
+      await enqueuePurgeRetry(env.DB, {
+        license_key_hash: hash,
+        coordinator_email: coordinator,
+        email: buyer,
+        status: status,
+        now: new Date().toISOString(),
+      });
+    } catch (e2) {
+      console.warn(JSON.stringify({ event: "update_send_purge_retry_failed" }));
+    }
+  }
 }
 
 async function flagStuckSending(db, row, stuckBefore, now) {
-  if (!row || row.status !== "sending" || !row.claimed_at || row.claimed_at >= stuckBefore) return false;
+  if (!row || row.status !== "sending") return false;
+  const started = row.first_attempt_at;
+  if (!started || started >= stuckBefore) return false;
   await markPartStuck(db, {
     now: now,
     batch_id: row.batch_id,
@@ -2088,6 +2193,13 @@ async function handleUnsubscribe(request, env) {
 }
 
 async function runUpdates(env, options) {
+  if (env && env.DB) {
+    try {
+      await retryPendingPurges(env.DB);
+    } catch (e) {
+      console.warn(JSON.stringify({ event: "update_send_purge_retry_failed" }));
+    }
+  }
   const dryRun = options.dryRun !== false;
   const date = options.date || new Date().toISOString().slice(0, 10);
   const catalog = await loadUpdateCatalog(env);
@@ -2098,6 +2210,23 @@ async function runUpdates(env, options) {
   for (const key of keys) {
     const ending = licenseEnding(key);
     const found = await loadLicense(env, key);
+    if (found && found.unknown) {
+      skipped.push({ license_ending: ending, reason: "unavailable" });
+      continue;
+    }
+    if (env.DB && found && found.record) {
+      try {
+        await rememberUpdateLicense(env.DB, {
+          license_key_hash: await sha256Hex(key),
+          coordinator_email: found.record.coordinator_email || null,
+          email: found.record.email || null,
+          status: found.record.status || "active",
+          now: new Date().toISOString(),
+        });
+      } catch (e) {
+        console.warn(JSON.stringify({ event: "update_license_remember_failed" }));
+      }
+    }
     if (!isActiveLicense(found && found.record)) {
       skipped.push({ license_ending: ending, reason: "inactive" });
       continue;
@@ -2252,26 +2381,31 @@ async function runUpdates(env, options) {
     const runner = crypto.randomUUID();
     const stale = new Date(Date.now() - CLAIM_LEASE_MS).toISOString();
     const stuckBefore = new Date(Date.now() - STUCK_SENDING_MS).toISOString();
+    let halt = null;
     let held = !!dryRun;
     if (!dryRun) {
       const now = new Date().toISOString();
       for (let i = 0; i < stored.length; i++) {
-        const row = stored[i];
-        if (row.status === "stuck" || await flagStuckSending(env.DB, row, stuckBefore, now)) {
-          return partStopped(dryRun, "part_stuck", false, batchId, row.part, row.update_id);
+        const partRow = stored[i];
+        if (partRow.status === "sent" || partRow.status === "abandoned") continue;
+        if (partRow.status === "stuck" || await flagStuckSending(env.DB, partRow, stuckBefore, now)) {
+          halt = { error: "part_stuck", retry: false, part: partRow.part, updateId: partRow.update_id };
+          break;
         }
       }
-      const claimed = await claimBatch(env.DB, {
-        runner: runner,
-        now: new Date().toISOString(),
-        stale: stale,
-        batch_id: batchId,
-        recipient: row.to,
-      });
-      held = claimed > 0;
-      if (!held) {
-        skipped.push({ license_ending: ending, reason: "batch_claimed", batch_id: batchId });
-        continue;
+      if (!halt) {
+        const claimed = await claimBatch(env.DB, {
+          runner: runner,
+          now: new Date().toISOString(),
+          stale: stale,
+          batch_id: batchId,
+          recipient: row.to,
+        });
+        held = claimed > 0;
+        if (!held) {
+          skipped.push({ license_ending: ending, reason: "batch_claimed", batch_id: batchId });
+          continue;
+        }
       }
     }
 
@@ -2284,9 +2418,9 @@ async function runUpdates(env, options) {
     let renderFailed = false;
     let blocked = false;
     try {
-    for (let i = 0; i < groups.length; i++) {
+    if (!halt) for (let i = 0; i < groups.length; i++) {
       const prior = stored[i];
-      if (prior && prior.status === "sent") continue;
+      if (prior && (prior.status === "sent" || prior.status === "abandoned")) continue;
       if (blocked) continue;
       let rendered;
       try {
@@ -2341,13 +2475,15 @@ async function runUpdates(env, options) {
 
       const now = new Date().toISOString();
       const current = await getSendPart(env.DB, batchId, row.to, i + 1);
-      if (current && current.status === "sent") continue;
+      if (current && (current.status === "sent" || current.status === "abandoned")) continue;
       if (current && current.status === "stuck") {
-        return partStopped(dryRun, "part_stuck", false, batchId, i + 1, partIds[i]);
+        halt = { error: "part_stuck", retry: false, part: i + 1, updateId: partIds[i] };
+        break;
       }
       const stuck = await flagStuckSending(env.DB, current, stuckBefore, now);
       if (stuck) {
-        return partStopped(dryRun, "part_stuck", false, batchId, i + 1, partIds[i]);
+        halt = { error: "part_stuck", retry: false, part: i + 1, updateId: partIds[i] };
+        break;
       }
       const won = await claimPart(env.DB, {
         runner: runner,
@@ -2359,15 +2495,18 @@ async function runUpdates(env, options) {
       });
       if (won !== 1) {
         const afterClaim = await getSendPart(env.DB, batchId, row.to, i + 1);
-        if (afterClaim && afterClaim.status === "sent") continue;
+        if (afterClaim && (afterClaim.status === "sent" || afterClaim.status === "abandoned")) continue;
         if (afterClaim && afterClaim.status === "stuck") {
-          return partStopped(dryRun, "part_stuck", false, batchId, i + 1, partIds[i]);
+          halt = { error: "part_stuck", retry: false, part: i + 1, updateId: partIds[i] };
+          break;
         }
         const stuckAfter = await flagStuckSending(env.DB, afterClaim, stuckBefore, now);
         if (stuckAfter) {
-          return partStopped(dryRun, "part_stuck", false, batchId, i + 1, partIds[i]);
+          halt = { error: "part_stuck", retry: false, part: i + 1, updateId: partIds[i] };
+          break;
         }
-        return partStopped(dryRun, "part_in_flight", true, batchId, i + 1, partIds[i]);
+        halt = { error: "part_in_flight", retry: true, part: i + 1, updateId: partIds[i] };
+        break;
       }
       let result;
       try {
@@ -2408,7 +2547,8 @@ async function runUpdates(env, options) {
           part: i + 1,
           update_id: partIds[i],
         }));
-        return partStopped(dryRun, "part_in_flight", true, batchId, i + 1, partIds[i]);
+        halt = { error: "part_in_flight", retry: true, part: i + 1, updateId: partIds[i] };
+        break;
       }
       emails.push({
         to: row.to,
@@ -2436,6 +2576,17 @@ async function runUpdates(env, options) {
           runner: runner,
         });
       }
+    }
+    if (halt) {
+      skipped.push({
+        license_ending: ending,
+        reason: halt.error,
+        retry: halt.retry,
+        batch_id: batchId,
+        part: halt.part,
+        update_id: halt.updateId,
+      });
+      continue;
     }
     if (renderFailed || dryRun) continue;
 
@@ -2474,10 +2625,40 @@ async function runUpdates(env, options) {
   };
 }
 
-// MERGE with PR #11: keep this handler. The gate stays requireNamedAdmin
-// (x-admin-key, not x-admin-secret), RL_ADMIN, and finishAdmin writing
-// legacy.send-updates. If worker.js also defines requireNamedAdmin for the
-// v1 server, use that definition and delete the legacy-admin.js import.
+async function handleClearUpdatePart(request, env) {
+  if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.clear-update-part", response);
+  if (!env.DB) return done(json({ ok: false, error: "not_configured" }, 503));
+  let body = {};
+  try { body = await request.json(); } catch (e) { body = {}; }
+  const batchId = String(body.batch_id || "").trim();
+  const recipient = String(body.recipient || "").trim();
+  const part = Number(body.part);
+  const action = body.action === "abandon" ? "abandon" : (body.action === "requeue" ? "requeue" : "");
+  if (!batchId || !recipient || !Number.isInteger(part) || part < 1 || !action) {
+    return done(json({ ok: false, error: "invalid" }, 400));
+  }
+  await ensureUpdateSendSchema(env.DB);
+  const current = await getSendPart(env.DB, batchId, recipient, part);
+  if (!current) return done(json({ ok: false, error: "not_found" }, 404));
+  if (current.status === "sent") return done(json({ ok: false, error: "already_sent" }, 409));
+  const now = new Date().toISOString();
+  const changed = action === "requeue"
+    ? await requeueUpdatePart(env.DB, { now, batch_id: batchId, recipient, part })
+    : await abandonUpdatePart(env.DB, { now, batch_id: batchId, recipient, part });
+  if (!changed) return done(json({ ok: false, error: "not_found" }, 404));
+  const after = await getSendPart(env.DB, batchId, recipient, part);
+  return done(json({
+    ok: true,
+    action,
+    batch_id: batchId,
+    part,
+    status: after ? after.status : action === "requeue" ? "queued" : "abandoned",
+  }));
+}
+
 async function handleSendUpdates(request, env) {
   if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
   const gate = await requireNamedAdmin(request, env);
@@ -2501,22 +2682,58 @@ async function handleSendUpdates(request, env) {
   return done(json(payload, status));
 }
 
-function json(data, status) {
+function json(data, status, extraHeaders) {
   return new Response(JSON.stringify(data), {
     status: status || 200,
-    headers: {
+    headers: Object.assign({
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, OPTIONS",
-    },
+    }, extraHeaders || {}),
   });
 }
 
+function isV1Path(path) {
+  return path === "/mcp" || path.startsWith("/api/v1") || path.startsWith("/app/");
+}
+
+// Preview version uploads cannot bind a Durable Object class that production
+// has not provisioned. The class is declared in wrangler exports and reached
+// here. Tests inject env.LICENSE_SILO and skip this path.
+function withLicenseSilo(env, ctx) {
+  if (!env || env.LICENSE_SILO) return env || {};
+  const exported = ctx && ctx.exports && ctx.exports.LicenseSilo;
+  if (!exported) return env;
+  return Object.assign({}, env, { LICENSE_SILO: exported });
+}
+
+let digestWarned = false;
+
+function warnIfAuditDigestUnset(env) {
+  if (digestWarned) return;
+  if (!env || String(env.FLEETLY_ENV || "") !== "production") return;
+  if (env.AUDIT_DIGEST_TO) return;
+  digestWarned = true;
+  console.log(JSON.stringify({
+    event: "audit_digest_unset",
+    level: "warn",
+    message: "AUDIT_DIGEST_TO is unset",
+  }));
+}
+
 export default {
-  async fetch(request, env) {
-    if (request.method === "OPTIONS") return json(null, 204);
+  async fetch(request, env, ctx) {
+    env = withLicenseSilo(env, ctx);
+    warnIfAuditDigestUnset(env);
+    if (stagingSecretRejected(env)) {
+      return json({ ok: false, error: "qa_secret_rejected" }, 503);
+    }
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
+    if (request.method === "OPTIONS") {
+      if (isV1Path(path)) return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key), ctx });
+      return json(null, 204);
+    }
 
     if (request.method === "GET" && path === new URL(SETUP_MAP_URL).pathname) {
       return new Response(SETUP_MAP_BYTES, {
@@ -2590,6 +2807,10 @@ export default {
       return handleBilling(request, env);
     }
 
+    if (path === "/api/admin/update-part") {
+      return handleClearUpdatePart(request, env);
+    }
+
     if (path === "/api/admin/send-updates") {
       return handleSendUpdates(request, env);
     }
@@ -2652,18 +2873,50 @@ export default {
       return json(resp);
     }
 
+    if (isV1Path(path)) {
+      return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key), ctx });
+    }
+
     return json({ ok: false, error: "not_found" }, 404);
   },
 
   async scheduled(event, env, ctx) {
-    // Every 6 hours (wrangler.toml). Pull skills and KB articles into KV.
-    // Update emails are not sent from this job; an admin triggers those
-    // and dry-run is the default. Manual sync: POST /api/admin/sync-kb
-    // and POST /api/admin/sync-skills.
+    env = withLicenseSilo(env, ctx);
+    warnIfAuditDigestUnset(env);
+    if (stagingSecretRejected(env)) {
+      console.log(JSON.stringify({ event: "qa_secret_rejected" }));
+      return;
+    }
+    const cron = event && event.cron;
+    // Due tasks and stuck claims run every minute. Retention runs nightly.
+    // The 6-hour job still refreshes skills and the knowledge base.
+    if (cron === "* * * * *") {
+      ctx.waitUntil(runDueCrons(env).catch(() => {
+        console.log(JSON.stringify({ event: "cron_failed" }));
+      }));
+      ctx.waitUntil(runSweeps(env, { stuck: true, retention: false }).catch(() => {
+        console.log(JSON.stringify({ event: "sweep_failed" }));
+      }));
+      return;
+    }
+    if (cron === "0 3 * * *") {
+      ctx.waitUntil(runSweeps(env, { stuck: false, retention: true }).catch(() => {
+        console.log(JSON.stringify({ event: "retention_failed" }));
+      }));
+      return;
+    }
+    if (cron === "0 * * * *") {
+      ctx.waitUntil(anchorAuditChain(env).catch(() => {
+        console.log(JSON.stringify({ event: "audit_chain_broken", error: "anchor_failed" }));
+      }));
+      return;
+    }
     ctx.waitUntil(syncSkillsFromRegistry(env));
     ctx.waitUntil(syncKBFromNotion(env));
   },
 };
+
+export { LicenseSilo };
 
 // Only a function may be a named export: workerd (wrangler 4.169) rejects
 // a worker whose entrypoint exports a non-function value at startup

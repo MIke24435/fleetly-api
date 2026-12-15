@@ -12,9 +12,145 @@ database_name = "fleetly-updates"
 database_id = "cf5b9819-38ea-4e20-bd0b-0de35ead8e08"
 migrations_dir = "migrations"
 
-# MERGE with PR #11: keep this DB binding and the [[ratelimits]] block whose
-# name is RL_ADMIN (limit 10 per 60s). send-updates calls env.RL_ADMIN.limit
-# when that binding is present. Do not drop either side of the merge.
+# One SQLite Durable Object class per license. Declared as an export, not a
+# migration tag: pull-request version uploads cannot apply a migration the
+# production script does not already have, and a binding to that class fails
+# until a production deploy provisions it. The Worker reads the namespace
+# from ctx.exports.LicenseSilo. D1, R2, and the open-task KV stay unbound
+# until their ids exist. /mcp returns 503 until D1 is bound.
+[exports.LicenseSilo]
+type = "durable-object"
+storage = "sqlite"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[vars]
+FLEETLY_ENV = "production"
+FLEETLY_PUBLIC_BASE = "https://mcp.fleetlybots.com"
+
+# Production resources to create before uncommenting. Names only; no secrets.
+# wrangler kv namespace create FLEETLY_OPEN_TASKS
+# [[kv_namespaces]]
+# binding = "OPEN_TASKS"
+# id = "<OPEN_TASKS namespace id>"
+#
+# wrangler d1 create fleetly
+# [[d1_databases]]
+# binding = "FLEETLY_DB"
+# database_name = "fleetly"
+# database_id = "<fleetly database id>"
+#
+# wrangler r2 bucket create fleetly-blobs
+# [[r2_buckets]]
+# binding = "FLEETLY_BLOBS"
+# bucket_name = "fleetly-blobs"
+#
+# Secrets (values never belong in this file):
+# wrangler secret put DATA_KEY_MASTER
+# wrangler secret put METRICS_PEPPER
+
+[[ratelimits]]
+name = "RL_BEARER"
+namespace_id = "1001"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "RL_ADMIN"
+namespace_id = "1002"
+simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "RL_OAUTH"
+namespace_id = "1003"
+simple = { limit = 5, period = 60 }
 
 [triggers]
-crons = ["0 */6 * * *"]
+crons = ["0 */6 * * *", "* * * * *", "0 3 * * *", "0 * * * *"]
+
+# Pull-request previews run `wrangler preview`, which stops when this block
+# is missing. Keep production KV, D1, and R2 out of it. The license class
+# stays in the top-level export above.
+[previews.vars]
+FLEETLY_ENV = "preview"
+FLEETLY_PUBLIC_BASE = "https://mcp.fleetlybots.com"
+
+[[previews.ratelimits]]
+name = "RL_BEARER"
+namespace_id = "3001"
+simple = { limit = 60, period = 60 }
+
+[[previews.ratelimits]]
+name = "RL_ADMIN"
+namespace_id = "3002"
+simple = { limit = 10, period = 60 }
+
+[[previews.ratelimits]]
+name = "RL_OAUTH"
+namespace_id = "3003"
+simple = { limit = 5, period = 60 }
+
+# Internal QA. Separate Worker name, so its D1 and Durable Object namespace
+# are not the production ones. Replace the placeholder ids before
+# `wrangler deploy --env staging`. Do not point these at production ids.
+# Staging secrets are a fresh set, not production's and not the QA fixture
+# (32 bytes of 0x07, or METRICS_PEPPER "test-pepper"). The worker refuses
+# to boot staging with that fixture. Put them with:
+#   wrangler secret put DATA_KEY_MASTER --env staging
+#   wrangler secret put METRICS_PEPPER --env staging
+#   wrangler secret put ADMIN_BOOTSTRAP_KEY --env staging
+#   wrangler secret put AUDIT_CHAIN_KEY --env staging
+[env.staging]
+name = "fleetly-api-staging"
+
+[env.staging.vars]
+FLEETLY_ENV = "staging"
+FLEETLY_PUBLIC_BASE = "https://staging.mcp.fleetlybots.com"
+BLOB_BACKEND = "binding"
+
+[env.staging.observability]
+enabled = true
+
+[env.staging.observability.traces]
+enabled = true
+
+[[env.staging.kv_namespaces]]
+binding = "LICENSES"
+id = "000000000000000000000000000000a1"
+
+[[env.staging.kv_namespaces]]
+binding = "OPEN_TASKS"
+id = "000000000000000000000000000000a2"
+
+[[env.staging.d1_databases]]
+binding = "FLEETLY_DB"
+database_name = "fleetly-staging"
+database_id = "00000000-0000-4000-8000-0000000000b1"
+
+[[env.staging.r2_buckets]]
+binding = "FLEETLY_BLOBS"
+bucket_name = "fleetly-blobs-staging"
+
+# Inherits [exports.LicenseSilo] from the top level. No migration tag and no
+# Durable Object binding, for the same preview-upload reason as production.
+
+[[env.staging.ratelimits]]
+name = "RL_BEARER"
+namespace_id = "2001"
+simple = { limit = 60, period = 60 }
+
+[[env.staging.ratelimits]]
+name = "RL_ADMIN"
+namespace_id = "2002"
+simple = { limit = 10, period = 60 }
+
+[[env.staging.ratelimits]]
+name = "RL_OAUTH"
+namespace_id = "2003"
+simple = { limit = 5, period = 60 }
+
+[env.staging.triggers]
+crons = ["0 */6 * * *", "* * * * *", "0 3 * * *", "0 * * * *"]

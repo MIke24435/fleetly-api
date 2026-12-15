@@ -13,6 +13,7 @@ import {
   publicLicenseView,
   secretsMatch,
 } from "../licensing.js";
+import { ADMIN_KEY, attachNamedAdmin } from "../v1/harness.js";
 
 const LIVE_SECRET = "whsec_live";
 const TEST_SECRET = "whsec_test";
@@ -57,9 +58,16 @@ async function signStripe(raw, secret) {
 }
 
 async function postJson(env, path, body, headers) {
+  const hdrs = Object.assign({ "content-type": "application/json" }, headers || {});
+  if (String(path).startsWith("/api/admin")) {
+    await attachNamedAdmin(env, ADMIN_KEY);
+    if (hdrs["x-admin-secret"] === ADMIN) hdrs["x-admin-key"] = ADMIN_KEY;
+    else if (hdrs["x-admin-secret"] && !hdrs["x-admin-key"]) hdrs["x-admin-key"] = "not-a-named-admin-key";
+    delete hdrs["x-admin-secret"];
+  }
   return worker.fetch(new Request("https://api.fleetlybots.com" + path, {
     method: "POST",
-    headers: Object.assign({ "content-type": "application/json" }, headers || {}),
+    headers: hdrs,
     body: JSON.stringify(body == null ? {} : body),
   }), env);
 }
