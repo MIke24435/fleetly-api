@@ -43,10 +43,31 @@ export async function readOpenCounts(kv, licenseId) {
   }
 }
 
+export async function deleteOpenCounts(kv, licenseId) {
+  if (!kv) return;
+  const keys = typeof kv.listPrefix === "function"
+    ? await kv.listPrefix("open:" + licenseId)
+    : ["open:" + licenseId];
+  const seen = new Set(keys);
+  seen.add("open:" + licenseId);
+  const counts = await readOpenCounts(kv, licenseId);
+  for (const vendor of Object.keys(counts)) seen.add("open:" + licenseId + ":" + vendorSlug(vendor));
+  for (const key of seen) {
+    if (typeof kv.delete === "function") await kv.delete(key);
+    else await kv.put(key, "");
+  }
+}
+
 export function kvFromBinding(kv) {
   return {
     async get(key) { return kv.get(key); },
     async put(key, value) { return kv.put(key, String(value)); },
+    async delete(key) { if (kv.delete) await kv.delete(key); },
+    async listPrefix(prefix) {
+      if (!kv.list) return [];
+      const page = await kv.list({ prefix });
+      return (page.keys || []).map(item => item.name);
+    },
   };
 }
 
@@ -56,5 +77,7 @@ export function memoryKv() {
     store,
     async get(key) { return store.has(key) ? store.get(key) : null; },
     async put(key, value) { store.set(key, String(value)); },
+    async delete(key) { store.delete(key); },
+    async listPrefix(prefix) { return [...store.keys()].filter(key => key.startsWith(prefix)); },
   };
 }

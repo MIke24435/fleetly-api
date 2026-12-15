@@ -58,20 +58,25 @@ export async function hmacHex(secret, message) {
   return bytesToHex(new Uint8Array(sig));
 }
 
-// 32-byte master key as base64, hex, or a raw 32-character string.
+// 32-byte master key as base64 or hex only. A raw string is not a key.
 export function decodeMasterKey(secret) {
   if (secret == null || secret === "") return null;
   const text = String(secret).trim();
   if (/^[0-9a-fA-F]{64}$/.test(text)) return hexToBytes(text);
-  const decoded = b64ToBytes(text);
-  if (decoded && decoded.length === 32) return decoded;
-  const raw = enc.encode(text);
-  if (raw.length === 32) return raw;
-  throw new Error("DATA_KEY_MASTER must decode to 32 bytes");
+  if (/^[A-Za-z0-9+/]+=*$/.test(text)) {
+    const decoded = b64ToBytes(text);
+    if (decoded && decoded.length === 32) return decoded;
+  }
+  throw new Error("DATA_KEY_MASTER must be base64 or hex for 32 bytes");
 }
 
 export async function generateDataKey() {
-  return randomBytes(32);
+  // extractable so AES-KW can wrap it. unwrapDataKey returns extractable: false.
+  return crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt", "decrypt"],
+  );
 }
 
 async function importWrapKey(master) {
@@ -79,14 +84,19 @@ async function importWrapKey(master) {
 }
 
 async function importDataKey(raw, usages) {
-  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, true, usages);
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, usages);
+}
+
+function asDataKey(dataKey, usages) {
+  if (dataKey instanceof CryptoKey) return Promise.resolve(dataKey);
+  return importDataKey(dataKey, usages);
 }
 
 export async function wrapDataKey(dataKey, masterSecret) {
   const master = decodeMasterKey(masterSecret);
   if (!master) throw new Error("DATA_KEY_MASTER missing");
   const wrapping = await importWrapKey(master);
-  const key = await importDataKey(dataKey, ["encrypt", "decrypt"]);
+  const key = await asDataKey(dataKey, ["encrypt", "decrypt"]);
   const wrapped = new Uint8Array(await crypto.subtle.wrapKey("raw", key, wrapping, "AES-KW"));
   return bytesToB64(wrapped);
 }
@@ -97,33 +107,50 @@ export async function unwrapDataKey(wrappedB64, masterSecret) {
   const wrapped = b64ToBytes(wrappedB64);
   if (!wrapped) throw new Error("wrapped data key is not base64");
   const wrapping = await importWrapKey(master);
-  const key = await crypto.subtle.unwrapKey(
+  return crypto.subtle.unwrapKey(
     "raw",
     wrapped,
     wrapping,
     "AES-KW",
     { name: "AES-GCM" },
-    true,
+    false,
     ["encrypt", "decrypt"],
   );
-  return new Uint8Array(await crypto.subtle.exportKey("raw", key));
 }
 
-export async function encryptBytes(plain, dataKey) {
-  const key = await importDataKey(dataKey, ["encrypt"]);
+export function contentAad(licenseId, recordKey, version) {
+  return enc.encode(String(licenseId) + "\0" + String(recordKey) + "\0" + String(version || 1));
+}
+
+// Header: 1 version byte, 12-byte IV, then AES-GCM ciphertext.
+export async function encryptBytes(plain, dataKey, options) {
+  const opts = options || {};
+  const version = Number(opts.version || 1) & 0xff;
+  const key = await asDataKey(dataKey, ["encrypt"]);
   const iv = randomBytes(12);
-  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain));
-  const out = new Uint8Array(iv.length + cipher.length);
-  out.set(iv, 0);
-  out.set(cipher, iv.length);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: opts.aad },
+    key,
+    plain,
+  ));
+  const out = new Uint8Array(1 + iv.length + cipher.length);
+  out[0] = version;
+  out.set(iv, 1);
+  out.set(cipher, 13);
   return out;
 }
 
-export async function decryptBytes(payload, dataKey) {
-  if (!payload || payload.length < 13) throw new Error("ciphertext too short");
-  const iv = payload.slice(0, 12);
-  const cipher = payload.slice(12);
-  const key = await importDataKey(dataKey, ["decrypt"]);
-  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
-  return new Uint8Array(plain);
+export async function decryptBytes(payload, dataKey, options) {
+  const opts = options || {};
+  if (!payload || payload.length < 14) throw new Error("ciphertext too short");
+  const version = payload[0];
+  const iv = payload.slice(1, 13);
+  const cipher = payload.slice(13);
+  const key = await asDataKey(dataKey, ["decrypt"]);
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv, additionalData: opts.aad },
+    key,
+    cipher,
+  );
+  return { plain: new Uint8Array(plain), version };
 }

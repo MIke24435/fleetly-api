@@ -2,14 +2,14 @@
 // from a bearer key or OAuth token, then calls that license's Durable Object.
 // Tool arguments never select the license.
 
-import { adminAuthorized, licenseEnding } from "../licensing.js";
+import { secretsMatch, licenseEnding } from "../licensing.js";
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
 import { createShared } from "./shared.js";
-import { unwrapDataKey, sha256Hex, generateDataKey, wrapDataKey, randomBytes, bytesToB64 } from "./crypto.js";
+import { unwrapDataKey, sha256Hex, hmacHex, generateDataKey, wrapDataKey, randomBytes, bytesToB64, contentAad } from "./crypto.js";
 import { ulid } from "./ulid.js";
 import { blobsFromR2, blobsFromS3, encryptingBlobs } from "./blobs.js";
-import { kvFromBinding, readOpenCounts, formatOpenSummary } from "./counts.js";
+import { kvFromBinding, readOpenCounts, formatOpenSummary, deleteOpenCounts } from "./counts.js";
 import { versionFor, formatToolText, STABLE_VERSION } from "./version.js";
 import { normalizeCall, publicArgs, toolDefinitions } from "./mcp.js";
 import {
@@ -20,7 +20,13 @@ import {
   fireScheduled,
   persistSideEffects,
   shredSilo,
+  sweepLicense,
+  describeTask,
+  RETENTION_FALLBACK_DAYS,
 } from "./silo.js";
+
+const OAUTH_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const OAUTH_CAP = 10;
 
 const readySchemas = new WeakMap();
 
@@ -51,18 +57,22 @@ export async function resolveCredential(shared, token, loadLicense) {
   if (!token || !shared) return null;
   const row = await shared.getAuth(await sha256Hex(token));
   if (!row || row.key_status !== "active" || row.license_status !== "active") return null;
-  if (typeof loadLicense === "function" && row.kind === "license_key") {
+  const nowIso = new Date().toISOString();
+  if (row.expires_at && row.expires_at <= nowIso) return null;
+  if (row.kind === "oauth" && row.scope && row.scope.split(",").indexOf("mcp") < 0) return null;
+  if (row.kind === "license_key" && typeof loadLicense === "function") {
     const found = await loadLicense(token);
-    if (found && found.record && found.record.status !== "active") {
-      await shared.setLicenseStatus(row.license_id, String(found.record.status || "inactive"));
+    if (!found || !found.record || found.record.status !== "active") {
+      await shared.setLicenseStatus(row.license_id, (found && found.record && found.record.status) || "inactive");
       return null;
     }
-    if (found && found.record && found.record.plan && found.record.plan !== row.plan_tier) {
+    if (found.record.plan && found.record.plan !== row.plan_tier) {
       await shared.setPlanTier(row.license_id, found.record.plan);
       row.plan_tier = found.record.plan;
     }
   }
   row.channel = row.key_channel || row.channel || "stable";
+  row.dek_version = row.dek_version || 1;
   return row;
 }
 
@@ -97,6 +107,7 @@ export class LicenseSilo {
           channel: body.channel,
           internal: body.internal,
           wrapped_data_key: body.wrapped_data_key,
+          dek_version: body.dek_version || 1,
         });
       }
       const license = storedLicense(this.sql, {
@@ -126,14 +137,13 @@ export class LicenseSilo {
         await shredSilo(ctx);
         return siloJson({ ok: true, shredded: true });
       }
+      if (body.op === "sweep") {
+        ctx.retentionDays = body.retention_days || RETENTION_FALLBACK_DAYS;
+        const swept = sweepLicense(ctx, { stuck: body.stuck !== false, retention: !!body.retention });
+        return siloJson({ ok: true, swept });
+      }
       if (body.op === "page") {
-        const rows = body.task_no != null
-          ? this.sql.all(`SELECT task_no, status, assigned_ai, request FROM tasks WHERE task_no = ?`, [Number(body.task_no)])
-          : [];
-        const row = rows[0];
-        const summary = row
-          ? "Task " + row.task_no + " (" + row.status + ") " + (row.assigned_ai || "") + " — " + String(row.request || "").slice(0, 80)
-          : "Task page placeholder.";
+        const summary = await describeTask(ctx, body.task_no);
         return siloJson({
           ok: true,
           text: formatToolText({
@@ -169,7 +179,10 @@ export class LicenseSilo {
       if (err && err.code === "migration_failed") {
         return siloJson({ ok: false, error: "migration_failed" }, 500);
       }
-      console.log(JSON.stringify({ event: "silo_error", license_id: body.license_id || "" }));
+      const sourceId = this.env && this.env.METRICS_PEPPER && body.license_id
+        ? await hmacHex(this.env.METRICS_PEPPER, body.license_id)
+        : "redacted";
+      console.log(JSON.stringify({ event: "silo_error", source_id: sourceId }));
       return siloJson({ ok: false, error: "internal" }, 500);
     }
   }
@@ -182,24 +195,27 @@ export class LicenseSilo {
       actor = { kind: "connection", connection_id: rows[0].id, vendor: rows[0].vendor };
     }
     let dataKey = null;
-    if (license.wrapped_data_key && this.env && this.env.DATA_KEY_MASTER) {
+    if (license.wrapped_data_key && this.env && this.env.DATA_KEY_MASTER && !license.shredded) {
       dataKey = await unwrapDataKey(license.wrapped_data_key, this.env.DATA_KEY_MASTER);
     }
+    const shared = await ensureShared(this.env);
+    const retentionDays = shared
+      ? await shared.featureLimit(license.plan_tier, "retention.days", RETENTION_FALLBACK_DAYS)
+      : RETENTION_FALLBACK_DAYS;
     return {
       sql: this.sql,
-      shared: await ensureShared(this.env),
-      blobs: buildBlobs(this.env, dataKey),
+      shared,
+      blobs: buildBlobs(this.env, dataKey, license),
       kv: buildKv(this.env),
       license,
       actor,
+      shredded: !!license.shredded,
+      retentionDays,
       now: () => new Date().toISOString(),
       version: versionFor(license.channel),
       pepper: this.env && this.env.METRICS_PEPPER,
       publicBase: (this.env && this.env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com",
       dataKey,
-      deleteAll: this.ctx && this.ctx.storage && this.ctx.storage.deleteAll
-        ? () => this.ctx.storage.deleteAll()
-        : null,
     };
   }
 }
@@ -210,7 +226,7 @@ function buildKv(env) {
   return null;
 }
 
-function buildBlobs(env, dataKey) {
+function buildBlobs(env, dataKey, license) {
   if (!env) return null;
   let inner = null;
   if (env.__testBlobs) inner = env.__testBlobs;
@@ -225,7 +241,14 @@ function buildBlobs(env, dataKey) {
     });
   } else if (env.FLEETLY_BLOBS) inner = blobsFromR2(env.FLEETLY_BLOBS);
   if (!inner) return null;
-  return encryptingBlobs(inner, dataKey);
+  const version = license && license.dek_version ? license.dek_version : 1;
+  return encryptingBlobs(inner, {
+    key: dataKey,
+    version,
+    aadFor(objectKey) {
+      return contentAad(license ? license.id : "", "r2:" + objectKey, version);
+    },
+  });
 }
 
 function siloJson(data, status) {
@@ -236,36 +259,41 @@ function siloJson(data, status) {
 }
 
 export async function handleV1Request(request, env, deps) {
-  if (request.method === "OPTIONS") return v1Json(null, 204);
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
+  const admin = path.startsWith("/api/v1/admin");
+  if (request.method === "OPTIONS") return v1Json(null, 204, { admin });
+  if (!(await allowRequest(request, env, path))) {
+    return v1Json({ ok: false, error: "rate_limited" }, 429, { admin });
+  }
   if (request.method === "GET" && path === "/mcp") {
     return v1Json({ ok: true, service: "fleetly-mcp", version: STABLE_VERSION });
   }
   if (request.method === "GET" && path === "/api/v1/health") {
-    return v1Json({
-      ok: true,
-      service: "fleetly-mcp",
-      version: STABLE_VERSION,
-      bindings: {
-        d1: !!(env && (env.FLEETLY_DB || env.__testShared)),
-        durable_object: !!(env && env.LICENSE_SILO),
-        r2: !!(env && (env.FLEETLY_BLOBS || env.__testBlobs)),
-        open_tasks: !!(env && (env.OPEN_TASKS || env.__testKv)),
-        licenses: !!(env && env.LICENSES),
-      },
-    });
+    return v1Json({ ok: true, version: STABLE_VERSION });
   }
   const shared = await ensureShared(env || {});
-  if (!shared) return v1Json({ ok: false, error: "v1_not_configured" }, 503);
+  if (!shared) return v1Json({ ok: false, error: "v1_not_configured" }, 503, { admin });
 
+  if (path === "/api/v1/admin/operators") {
+    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    return createOperator(request, env, shared);
+  }
+  if (path === "/api/v1/admin/operators/revoke") {
+    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    return revokeOperator(request, env, shared);
+  }
   if (path === "/api/v1/admin/register") {
-    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405);
+    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
     return registerLicense(request, env, shared, deps);
   }
   if (path === "/api/v1/admin/shred") {
-    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405);
+    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
     return shredLicense(request, env, shared);
+  }
+  if (path === "/api/v1/admin/fan-out") {
+    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    return fanOut(request, env, shared);
   }
 
   const token = credentialFrom(request);
@@ -282,7 +310,10 @@ export async function handleV1Request(request, env, deps) {
     });
   }
   if (request.method === "POST" && path === "/api/v1/oauth/token") {
-    return issueOauth(shared, auth);
+    return issueOauth(request, env, shared, auth);
+  }
+  if (request.method === "POST" && path === "/api/v1/oauth/revoke") {
+    return revokeOauth(request, shared, auth);
   }
   if (request.method === "GET" && (path === "/app/tasks" || path.startsWith("/app/t/"))) {
     const taskNo = path.startsWith("/app/t/") ? path.slice("/app/t/".length) : null;
@@ -357,6 +388,7 @@ async function callSilo(env, auth, body) {
     channel: auth.channel,
     internal: !!auth.internal,
     wrapped_data_key: auth.wrapped_data_key || null,
+    dek_version: auth.dek_version || 1,
     connection_id: auth.connection_id || null,
   });
   const id = env.LICENSE_SILO.idFromName(auth.license_id);
@@ -372,29 +404,31 @@ async function callSilo(env, auth, body) {
 }
 
 async function registerLicense(request, env, shared, deps) {
-  if (!await adminAuthorized(request.headers.get("x-admin-secret") || "", env && env.ADMIN_SECRET)) {
-    return v1Json({ ok: false, error: "unauthorized" }, 401);
-  }
+  const operator = await requireOperator(request, env, shared);
+  if (!operator.ok) return v1Json(operator.body, operator.status, { admin: true });
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const key = String(body.key || "").trim();
   if (!key || !deps || typeof deps.loadLicense !== "function") {
-    return v1Json({ ok: false, error: "key_required" }, 400);
+    await writeAudit(request, env, shared, operator.operator, "register", "", "key_required");
+    return v1Json({ ok: false, error: "key_required" }, 400, { admin: true });
   }
   const found = await deps.loadLicense(key);
   if (!found || !found.record || found.record.status !== "active") {
-    return v1Json({ ok: false, error: "license" }, 403);
+    await writeAudit(request, env, shared, operator.operator, "register", "", "license");
+    return v1Json({ ok: false, error: "license" }, 403, { admin: true });
   }
   const keyHash = await sha256Hex(key);
   const existing = await shared.getAuth(keyHash);
   if (existing) {
+    await writeAudit(request, env, shared, operator.operator, "register", existing.license_id, "ok");
     return v1Json({
       ok: true,
       created: false,
       license_id: existing.license_id,
       license_ending: licenseEnding(key),
       plan_tier: existing.plan_tier,
-    });
+    }, 200, { admin: true });
   }
   const now = new Date().toISOString();
   let wrapped = null;
@@ -413,6 +447,8 @@ async function registerLicense(request, env, shared, deps) {
     status: "active",
     internal: !!(found.record.test || body.internal),
     wrapped_data_key: wrapped,
+    kek_version: 1,
+    dek_version: 1,
     created_at: now,
   });
   await shared.insertKey({
@@ -424,6 +460,7 @@ async function registerLicense(request, env, shared, deps) {
     status: "active",
     created_at: now,
   });
+  await writeAudit(request, env, shared, operator.operator, "register", id, "ok");
   return v1Json({
     ok: true,
     created: true,
@@ -431,31 +468,66 @@ async function registerLicense(request, env, shared, deps) {
     license_ending: licenseEnding(key),
     plan_tier: found.record.plan || "template",
     channel,
-  });
+  }, 200, { admin: true });
 }
 
 async function shredLicense(request, env, shared) {
-  if (!await adminAuthorized(request.headers.get("x-admin-secret") || "", env && env.ADMIN_SECRET)) {
-    return v1Json({ ok: false, error: "unauthorized" }, 401);
-  }
+  const operator = await requireOperator(request, env, shared);
+  if (!operator.ok) return v1Json(operator.body, operator.status, { admin: true });
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const licenseId = String(body.license_id || "").trim();
-  if (!licenseId) return v1Json({ ok: false, error: "license_id_required" }, 400);
-  if (!env.LICENSE_SILO) return v1Json({ ok: false, error: "v1_not_configured" }, 503);
-  const id = env.LICENSE_SILO.idFromName(licenseId);
-  const stub = env.LICENSE_SILO.get(id);
-  const response = await stub.fetch(new Request("https://silo.internal/shred", {
-    method: "POST",
-    body: JSON.stringify({ op: "shred", license_id: licenseId }),
-  }));
-  const payload = await response.json();
-  await shared.clearWrappedKey(licenseId);
-  return v1Json({ ok: !!payload.ok, shredded: !!payload.shredded });
+  if (!licenseId) {
+    await writeAudit(request, env, shared, operator.operator, "shred", "", "license_id_required");
+    return v1Json({ ok: false, error: "license_id_required" }, 400, { admin: true });
+  }
+  if (!env.LICENSE_SILO) {
+    await writeAudit(request, env, shared, operator.operator, "shred", licenseId, "v1_not_configured");
+    return v1Json({ ok: false, error: "v1_not_configured" }, 503, { admin: true });
+  }
+  await shared.setLicenseStatus(licenseId, "inactive");
+  try {
+    const id = env.LICENSE_SILO.idFromName(licenseId);
+    const stub = env.LICENSE_SILO.get(id);
+    const response = await stub.fetch(new Request("https://silo.internal/shred", {
+      method: "POST",
+      body: JSON.stringify({ op: "shred", license_id: licenseId }),
+    }));
+    const payload = await response.json();
+    if (!payload.ok) throw new Error(payload.error || "shred_failed");
+    await deleteOpenCounts(buildKv(env), licenseId);
+    await shared.purgeLicenseResidue(licenseId);
+    await shared.clearWrappedKey(licenseId);
+    await writeAudit(request, env, shared, operator.operator, "shred", licenseId, "ok");
+    return v1Json({ ok: true, shredded: true }, 200, { admin: true });
+  } catch (err) {
+    await writeAudit(request, env, shared, operator.operator, "shred", licenseId, "failed");
+    return v1Json({ ok: false, error: "shred_failed", shredded: false }, 500, { admin: true });
+  }
 }
 
-async function issueOauth(shared, auth) {
+async function fanOut(request, env, shared) {
+  const operator = await requireOperator(request, env, shared);
+  if (!operator.ok) return v1Json(operator.body, operator.status, { admin: true });
+  const result = await runDueCrons(env);
+  await writeAudit(request, env, shared, operator.operator, "fan-out", "", "ok");
+  return v1Json({ ok: true, due: result.due || 0, skipped: !!result.skipped }, 200, { admin: true });
+}
+
+async function issueOauth(request, env, shared, auth) {
+  if (auth.kind === "oauth") return v1Json({ ok: false, error: "oauth_cannot_mint" }, 403);
+  if (!(await hitLimit(env, "RL_OAUTH", "ip:" + clientIp(request)))) {
+    return v1Json({ ok: false, error: "rate_limited" }, 429);
+  }
+  if (!(await hitLimit(env, "RL_OAUTH", "key:" + auth.key_hash))) {
+    return v1Json({ ok: false, error: "rate_limited" }, 429);
+  }
+  const now = new Date();
+  if (await shared.countOauth(auth.license_id, now.toISOString()) >= OAUTH_CAP) {
+    return v1Json({ ok: false, error: "oauth_cap" }, 429);
+  }
   const raw = bytesToB64(randomBytes(32)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const expires = new Date(now.getTime() + OAUTH_TTL_MS).toISOString();
   await shared.insertKey({
     key_hash: await sha256Hex(raw),
     license_id: auth.license_id,
@@ -463,9 +535,21 @@ async function issueOauth(shared, auth) {
     kind: "oauth",
     channel: null,
     status: "active",
-    created_at: new Date().toISOString(),
+    created_at: now.toISOString(),
+    expires_at: expires,
+    scope: "mcp",
   });
-  return v1Json({ ok: true, token_type: "Bearer", access_token: raw });
+  return v1Json({ ok: true, token_type: "Bearer", access_token: raw, expires_at: expires, scope: "mcp" });
+}
+
+async function revokeOauth(request, shared, auth) {
+  if (auth.kind !== "license_key") return v1Json({ ok: false, error: "owner_only" }, 403);
+  let body = {};
+  try { body = await request.json(); } catch (e) { body = {}; }
+  const token = String(body.token || "").trim();
+  if (!token) return v1Json({ ok: false, error: "token_required" }, 400);
+  const changes = await shared.revokeKey(auth.license_id, await sha256Hex(token));
+  return v1Json({ ok: true, revoked: changes > 0 });
 }
 
 export async function runDueCrons(env) {
@@ -483,6 +567,138 @@ export async function runDueCrons(env) {
   return { due: due.length };
 }
 
+function clientIp(request) {
+  return request.headers.get("cf-connecting-ip")
+    || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim()
+    || "unknown";
+}
+
+async function hitLimit(env, name, key) {
+  const test = env && env.__testLimits;
+  const limiter = (env && env[name]) || (test && test[name]);
+  if (!limiter || typeof limiter.limit !== "function") return true;
+  const result = await limiter.limit({ key });
+  return !!(result && result.success);
+}
+
+async function allowRequest(request, env, path) {
+  const ip = "ip:" + clientIp(request);
+  if (path.startsWith("/api/v1/admin")) return hitLimit(env, "RL_ADMIN", ip);
+  if (path === "/mcp" || path.startsWith("/api/v1") || path.startsWith("/app/")) {
+    if (!(await hitLimit(env, "RL_BEARER", ip))) return false;
+    const token = credentialFrom(request);
+    if (token && !(await hitLimit(env, "RL_BEARER", "key:" + await sha256Hex(token)))) return false;
+  }
+  return true;
+}
+
+async function requireOperator(request, env, shared) {
+  const presented = request.headers.get("x-admin-key") || "";
+  if (!presented) return { ok: false, status: 401, body: { ok: false, error: "unauthorized" } };
+  const operator = await shared.getOperator(await sha256Hex(presented));
+  if (!operator || operator.status !== "active") {
+    return { ok: false, status: 401, body: { ok: false, error: "unauthorized" } };
+  }
+  return { ok: true, operator };
+}
+
+async function createOperator(request, env, shared) {
+  let body = {};
+  try { body = await request.json(); } catch (e) { body = {}; }
+  const name = String(body.name || "").trim().slice(0, 40);
+  if (!name) return v1Json({ ok: false, error: "name_required" }, 400, { admin: true });
+  const presented = request.headers.get("x-admin-key") || "";
+  const existing = await shared.countOperators();
+  let who = "bootstrap";
+  if (existing === 0) {
+    if (!env.ADMIN_BOOTSTRAP_KEY || !await secretsMatch(presented, env.ADMIN_BOOTSTRAP_KEY)) {
+      return v1Json({ ok: false, error: "unauthorized" }, 401, { admin: true });
+    }
+  } else {
+    const gate = await requireOperator(request, env, shared);
+    if (!gate.ok) return v1Json(gate.body, gate.status, { admin: true });
+    who = gate.operator.name;
+  }
+  const raw = bytesToB64(randomBytes(32)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const now = new Date().toISOString();
+  await shared.insertOperator({ name, key_hash: await sha256Hex(raw), created_at: now });
+  await writeAudit(request, env, shared, { name: who }, "create-operator", "", "ok");
+  return v1Json({ ok: true, name, admin_key: raw }, 200, { admin: true });
+}
+
+async function revokeOperator(request, env, shared) {
+  const gate = await requireOperator(request, env, shared);
+  if (!gate.ok) return v1Json(gate.body, gate.status, { admin: true });
+  let body = {};
+  try { body = await request.json(); } catch (e) { body = {}; }
+  const name = String(body.name || "").trim();
+  if (!name) return v1Json({ ok: false, error: "name_required" }, 400, { admin: true });
+  if (await shared.countActiveOperators() <= 1) {
+    await writeAudit(request, env, shared, gate.operator, "revoke-operator", "", "last_operator");
+    return v1Json({ ok: false, error: "last_operator" }, 409, { admin: true });
+  }
+  const changes = await shared.revokeOperator(name, new Date().toISOString());
+  await writeAudit(request, env, shared, gate.operator, "revoke-operator", "", changes ? "ok" : "not_found");
+  return v1Json({ ok: true, revoked: changes > 0 }, 200, { admin: true });
+}
+
+async function writeAudit(request, env, shared, operator, action, licenseId, result) {
+  const pepper = env && env.METRICS_PEPPER;
+  const target = licenseId
+    ? (pepper ? await hmacHex(pepper, licenseId) : licenseId)
+    : null;
+  const ip = clientIp(request);
+  const ipHash = pepper ? await hmacHex(pepper, "ip:" + ip) : await sha256Hex("ip:" + ip);
+  await shared.audit({
+    id: ulid(),
+    operator_name: operator && operator.name ? operator.name : "unknown",
+    action,
+    target_ref: target,
+    result,
+    ip_hash: ipHash,
+    created_at: new Date().toISOString(),
+  });
+}
+
+export async function runSweeps(env, options) {
+  const shared = await ensureShared(env || {});
+  if (!shared || !env || !env.LICENSE_SILO) return { skipped: true };
+  const opts = options || {};
+  const licenses = await shared.listActiveLicenseIds(50);
+  let swept = 0;
+  for (const row of licenses) {
+    const days = await shared.featureLimit(row.plan_tier, "retention.days", RETENTION_FALLBACK_DAYS);
+    const id = env.LICENSE_SILO.idFromName(row.id);
+    const stub = env.LICENSE_SILO.get(id);
+    await stub.fetch(new Request("https://silo.internal/sweep", {
+      method: "POST",
+      body: JSON.stringify({
+        op: "sweep",
+        license_id: row.id,
+        plan_tier: row.plan_tier,
+        channel: row.channel,
+        internal: !!row.internal,
+        wrapped_data_key: row.wrapped_data_key,
+        dek_version: row.dek_version || 1,
+        stuck: opts.stuck !== false,
+        retention: !!opts.retention,
+        retention_days: days,
+      }),
+    }));
+    swept += 1;
+  }
+  return { swept };
+}
+
+export async function markLicenseInactive(env, key, status) {
+  const shared = await ensureShared(env || {});
+  if (!shared || !key) return false;
+  const row = await shared.getAuth(await sha256Hex(key));
+  if (!row) return false;
+  await shared.setLicenseStatus(row.license_id, status || "inactive");
+  return true;
+}
+
 function rpc(id, result, error, status) {
   const body = { jsonrpc: "2.0", id: id == null ? null : id };
   if (error) body.error = error;
@@ -490,15 +706,19 @@ function rpc(id, result, error, status) {
   return v1Json(body, status || 200);
 }
 
-function v1Json(data, status) {
+function v1Json(data, status, options) {
+  const admin = options && options.admin;
+  const headers = {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+  };
+  if (!admin) {
+    headers["Access-Control-Allow-Origin"] = "*";
+    headers["Access-Control-Allow-Headers"] = "authorization, content-type, x-fleetly-key";
+    headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+  }
   return new Response(data == null ? null : JSON.stringify(data), {
     status: status || 200,
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "authorization, content-type, x-fleetly-key, x-admin-secret",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Cache-Control": "no-store",
-    },
+    headers,
   });
 }

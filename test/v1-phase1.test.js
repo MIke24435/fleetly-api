@@ -9,7 +9,7 @@ import { runTool } from "../v1/silo.js";
 import { exportLicense, restoreLicense, exportZip, readZipJson } from "../v1/backup.js";
 import { signS3Request } from "../v1/blobs.js";
 import { versionFor } from "../v1/version.js";
-import { ADMIN, MASTER, PEPPER, makeEnv, sqlOf } from "../v1/harness.js";
+import { ADMIN_KEY, MASTER, PEPPER, makeEnv, sqlOf } from "../v1/harness.js";
 
 const KEY_A = "FL-TESTA-AAAA";
 const KEY_B = "FL-TESTB-BBBB";
@@ -29,7 +29,7 @@ async function register(env, key, record, extra) {
   await env.LICENSES.put("license:" + key, JSON.stringify(licenseRecord(record)));
   const res = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/register", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-admin-secret": ADMIN },
+    headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
     body: JSON.stringify(Object.assign({ key }, extra || {})),
   }), env);
   return { status: res.status, body: await res.json() };
@@ -91,8 +91,9 @@ describe("v1 phase 1", { concurrency: false }, () => {
     assert.equal(licenses[0].channel, "beta");
     assert.equal(JSON.stringify(licenses).includes("buyer@example.com"), false);
     assert.ok(licenses[0].wrapped_data_key);
-    const raw = await unwrapDataKey(licenses[0].wrapped_data_key, MASTER);
-    assert.equal(raw.length, 32);
+    const dataKey = await unwrapDataKey(licenses[0].wrapped_data_key, MASTER);
+    assert.equal(dataKey instanceof CryptoKey, true);
+    assert.equal(dataKey.extractable, false);
   });
 
   it("keeps a key for license A from reading license B", async () => {
@@ -124,7 +125,9 @@ describe("v1 phase 1", { concurrency: false }, () => {
     const dumpB = JSON.stringify(sqlOf(silos, b.body.license_id).all("SELECT request, result_md FROM tasks"));
     assert.equal(dumpB.includes(sentinel), false);
     const dumpA = JSON.stringify(sqlOf(silos, a.body.license_id).all("SELECT request FROM tasks"));
-    assert.equal(dumpA.includes(sentinel), true);
+    assert.equal(dumpA.includes(sentinel), false);
+    const listedA = await mcp(env, KEY_A, "tasks", { action: "list" });
+    assert.match(listedA.text, new RegExp(sentinel));
 
     const siloA = env.LICENSE_SILO.get(env.LICENSE_SILO.idFromName(a.body.license_id));
     const crossed = await siloA.fetch(new Request("https://silo.internal/", {
@@ -179,8 +182,8 @@ describe("v1 phase 1", { concurrency: false }, () => {
 
   it("migrates a fresh database and a previous-version database", async () => {
     const fresh = freshDb();
-    assert.equal(migrateDo(fresh, "lic-fresh"), 2);
-    assert.equal(currentVersion(fresh), 2);
+    assert.equal(migrateDo(fresh, "lic-fresh"), 3);
+    assert.equal(currentVersion(fresh), 3);
     const indexes = fresh.all(`SELECT name FROM sqlite_master WHERE type = 'index'`).map(row => row.name);
     for (const name of [
       "idx_tasks_status_created",
@@ -200,12 +203,14 @@ describe("v1 phase 1", { concurrency: false }, () => {
     migrateDo(previous, "lic-prev", MIGRATIONS.filter(step => step.version === 1));
     assert.equal(currentVersion(previous), 1);
     const shared = (await makeEnv()).shared;
+    const dataKey = await generateDataKey();
     const ctx = {
       sql: previous,
       shared,
       blobs: null,
       kv: null,
-      license: { id: "lic-prev", plan_tier: "template", channel: "stable", internal: 0 },
+      dataKey,
+      license: { id: "lic-prev", plan_tier: "template", channel: "stable", internal: 0, dek_version: 1 },
       actor: { kind: "owner", connection_id: null, vendor: null },
       now: () => "2026-12-15T00:00:00.000Z",
       version: versionFor("stable"),
@@ -217,13 +222,12 @@ describe("v1 phase 1", { concurrency: false }, () => {
     const listed = await runTool(ctx, "tasks", "list", {});
     assert.match(listed.summary, /from v1/);
     migrateDo(previous, "lic-prev");
-    const kept = previous.all("SELECT request, prompt_len, ai_model FROM tasks");
-    assert.equal(kept[0].request, "from v1");
+    const kept = previous.all("SELECT prompt_len, ai_model FROM tasks");
     assert.equal(kept[0].prompt_len, null);
     assert.equal(kept[0].ai_model, null);
     await runTool(ctx, "tasks", "queue", { request: "from v2", prompt: "expanded prompt", assigned_ai: "Muse" });
-    const newer = previous.all("SELECT request, prompt_len FROM tasks WHERE request = 'from v2'");
-    assert.equal(newer[0].prompt_len, "expanded prompt".length);
+    const newer = previous.all("SELECT prompt_len FROM tasks ORDER BY task_no");
+    assert.equal(newer[1].prompt_len, "expanded prompt".length);
   });
 
   it("logs a failed migration by license and version", () => {
@@ -288,7 +292,8 @@ describe("v1 phase 1", { concurrency: false }, () => {
     assert.equal(stored.ai_model, "claude-test");
     assert.equal(Number(stored.ai_difficulty), 3);
     assert.equal(Number(stored.requester_difficulty), 2);
-    assert.equal(stored.result_md, "Memo is ready");
+    assert.equal(String(stored.result_md).startsWith("enc:"), true);
+    assert.equal(String(stored.result_md).includes("Memo is ready"), false);
     const badDifficulty = await mcp(env, connectionKey, "tasks", { action: "complete", task_no: 2, result_md: "x", ai_difficulty: 9 });
     assert.equal(badDifficulty.isError, true);
 
@@ -354,7 +359,7 @@ describe("v1 phase 1", { concurrency: false }, () => {
     assert.match(shown.text, /Tables only/);
 
     const health = await mcp(env, KEY_A, "health check:", {});
-    assert.match(health.text, /schema v2/);
+    assert.match(health.text, /schema v3/);
     const help = await mcp(env, KEY_A, "help:", {});
     assert.match(help.text, /quota board/);
     const setup = await mcp(env, KEY_A, "setup", {});
@@ -405,6 +410,7 @@ describe("v1 phase 1", { concurrency: false }, () => {
       key_hash: await sha256Hex(pilotKey), license_id: pilotId, kind: "license_key",
       status: "active", created_at: now,
     });
+    await env.LICENSES.put("license:" + pilotKey, JSON.stringify(licenseRecord({ plan: "pilot" })));
     await shared.db.run(
       `INSERT INTO plan_features (feature_key, plan_tier, enabled) VALUES ('tasks.list', 'pilot', 1)`,
     );
@@ -478,14 +484,18 @@ describe("v1 phase 1", { concurrency: false }, () => {
     const envWithKey = Object.assign({}, env, { DATA_KEY_MASTER: MASTER });
     const wrapped = (await shared.db.all("SELECT wrapped_data_key FROM licenses WHERE id = ?", [created.body.license_id]))[0].wrapped_data_key;
     const dataKey = await unwrapDataKey(wrapped, MASTER);
-    const { decryptBytes } = await import("../v1/crypto.js");
-    const plain = new TextDecoder().decode(await decryptBytes(cipher, dataKey));
+    const { decryptBytes, contentAad } = await import("../v1/crypto.js");
+    const opened = await decryptBytes(cipher, dataKey, {
+      aad: contentAad(created.body.license_id, "r2:" + task.result_r2_key, 1),
+    });
+    const plain = new TextDecoder().decode(opened.plain);
     assert.equal(plain.endsWith(marker), true);
+    assert.equal(opened.version, 1);
     assert.equal(envWithKey.DATA_KEY_MASTER, MASTER);
 
     const shred = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/shred", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-admin-secret": ADMIN },
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
       body: JSON.stringify({ license_id: created.body.license_id }),
     }), env);
     assert.equal((await shred.json()).shredded, true);
@@ -500,16 +510,19 @@ describe("v1 phase 1", { concurrency: false }, () => {
     await mcp(env, KEY_A, "tasks", { action: "queue", request: "Keep me", assigned_ai: "Claude" });
     await mcp(env, KEY_A, "reports", { action: "save", name: "Weekly", spec: "Show open tasks." });
     const sql = sqlOf(silos, created.body.license_id);
+    const sealed = sql.all("SELECT request FROM tasks WHERE task_no = 1")[0].request;
+    assert.equal(String(sealed).startsWith("enc:"), true);
+    assert.equal(String(sealed).includes("Keep me"), false);
     const backup = exportLicense(sql);
     const zipped = exportZip(backup);
     assert.deepEqual(readZipJson(zipped), backup);
     sql.run(`UPDATE tasks SET request = 'changed' WHERE task_no = 1`);
     sql.run(`DELETE FROM saved_reports`);
     restoreLicense(sql, backup);
-    assert.equal(sql.all("SELECT request FROM tasks WHERE task_no = 1")[0].request, "Keep me");
+    assert.equal(sql.all("SELECT request FROM tasks WHERE task_no = 1")[0].request, sealed);
     assert.equal(sql.all("SELECT name FROM saved_reports")[0].name, "Weekly");
-    restoreLicense(sql, readZipJson(zipped));
-    assert.equal(sql.all("SELECT request FROM tasks WHERE task_no = 1")[0].request, "Keep me");
+    const listed = await mcp(env, KEY_A, "tasks", { action: "list" });
+    assert.match(listed.text, /Keep me/);
   });
 
   it("wakes a due cron without task text in the shared index", async () => {
@@ -555,7 +568,7 @@ describe("v1 phase 1", { concurrency: false }, () => {
     assert.equal(signed.headers["x-amz-date"], "20261215T000000Z");
     assert.equal(signed.headers["x-amz-content-sha256"], await sha256Hex("hello"));
     const wrapped = await wrapDataKey(await generateDataKey(), MASTER);
-    assert.equal((await unwrapDataKey(wrapped, MASTER)).length, 32);
+    assert.equal((await unwrapDataKey(wrapped, MASTER)) instanceof CryptoKey, true);
   });
 
   it("serves v1 health without touching the license API", async () => {
@@ -564,8 +577,8 @@ describe("v1 phase 1", { concurrency: false }, () => {
     const body = await health.json();
     assert.equal(body.ok, true);
     assert.equal(body.version, "Fleetly 1.0");
-    assert.equal(body.bindings.d1, true);
-    assert.equal(body.bindings.durable_object, true);
+    assert.equal(body.bindings, undefined);
+    assert.equal(body.service, undefined);
     const legacy = await worker.fetch(new Request("https://api.fleetlybots.com/api/health"), env);
     assert.equal((await legacy.json()).service, "fleetly-api");
   });

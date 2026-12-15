@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const TABLES = new Set([
   "tasks",
@@ -158,9 +158,15 @@ const COMPLEXITY_COLUMNS = [
 const V2 = COMPLEXITY_COLUMNS.map(([name, type]) =>
   `ALTER TABLE tasks ADD COLUMN ${name} ${type}`);
 
+const V3 = [
+  `ALTER TABLE tasks ADD COLUMN status_before_archive TEXT`,
+  `ALTER TABLE tasks ADD COLUMN retention_warned INTEGER`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
+  { version: 3, statements: V3 },
 ];
 
 export function ensureMeta(sql) {
@@ -195,7 +201,7 @@ export function tableColumns(sql, table) {
 
 // Applies every migration newer than the database. Each version commits on
 // its own, so a failed step leaves the previous version in place.
-export function migrateDo(sql, licenseId, migrations = MIGRATIONS) {
+export function migrateDo(sql, licenseId, migrations = MIGRATIONS, sourceId) {
   ensureMeta(sql);
   let version = currentVersion(sql);
   for (const step of migrations) {
@@ -216,7 +222,7 @@ export function migrateDo(sql, licenseId, migrations = MIGRATIONS) {
       } catch (logErr) { /* meta table itself failed */ }
       console.log(JSON.stringify({
         event: "do_migration_failed",
-        license_id: licenseId || "",
+        source_id: sourceId || "redacted",
         version: step.version,
       }));
       const wrapped = new Error("migration_failed");

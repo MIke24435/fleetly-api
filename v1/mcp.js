@@ -85,6 +85,7 @@ const FLEET_ACTIONS = {
   "deactivate": "deactivate",
   "update": "update",
   "update fleet": "update",
+  "rotate": "rotate",
 };
 
 const USAGE_ACTIONS = {
@@ -152,7 +153,7 @@ export function toolDefinitions() {
   const actionHint = "Action name. Old Notion trigger phrases are accepted as aliases.";
   return [
     { name: "tasks", description: "Queue, list, claim, complete, archive, rebalance, and note tasks. mode=single is supported; mode=panel fans a task out; relay is later.", actions: ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note"] },
-    { name: "fleet", description: "Roster, onboard, deactivate, and update the AIs on this license.", actions: ["roster", "onboard", "deactivate", "update"] },
+    { name: "fleet", description: "Roster, onboard, deactivate, update, and rotate connection keys. A new connection key is shown once.", actions: ["roster", "onboard", "deactivate", "update", "rotate"] },
     { name: "usage", description: "Quota board, this connection's usage, and a logged reading.", actions: ["board", "mine", "log"] },
     { name: "reports", description: "Save a report, load it by name, or set the report style.", actions: ["save", "load", "style"] },
     { name: "setup", description: "How to connect a Fleetly key to this server.", actions: ["show"] },

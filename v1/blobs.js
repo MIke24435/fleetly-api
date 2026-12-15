@@ -2,7 +2,7 @@
 // adapter speaks the S3-compatible API (R2 included) when BLOB_BACKEND=s3.
 // Payloads are encrypted by the caller-facing wrapper before they are stored.
 
-import { decryptBytes, encryptBytes, sha256Hex, sha256Bytes, bytesToHex } from "./crypto.js";
+import { decryptBytes, encryptBytes, sha256Bytes, sha256Hex, bytesToHex } from "./crypto.js";
 
 const enc = new TextEncoder();
 
@@ -46,7 +46,10 @@ export function blobsFromR2(bucket) {
   };
 }
 
-export function encryptingBlobs(inner, dataKey) {
+export function encryptingBlobs(inner, options) {
+  const dataKey = options && options.key ? options.key : options;
+  const aadFor = options && options.aadFor ? options.aadFor : () => undefined;
+  const version = options && options.version ? options.version : 1;
   return {
     inner,
     async put(key, bytes) {
@@ -55,7 +58,7 @@ export function encryptingBlobs(inner, dataKey) {
         err.code = "encryption_unconfigured";
         throw err;
       }
-      const cipher = await encryptBytes(bytes, dataKey);
+      const cipher = await encryptBytes(bytes, dataKey, { aad: aadFor(key), version });
       await inner.put(key, cipher);
       return cipher;
     },
@@ -67,7 +70,8 @@ export function encryptingBlobs(inner, dataKey) {
         err.code = "encryption_unconfigured";
         throw err;
       }
-      return decryptBytes(cipher, dataKey);
+      const opened = await decryptBytes(cipher, dataKey, { aad: aadFor(key) });
+      return opened.plain;
     },
     async raw(key) { return inner.get(key); },
     async delete(key) { return inner.delete(key); },
@@ -80,8 +84,14 @@ function encodePath(key) {
 }
 
 // AWS Signature Version 4 for PutObject, GetObject, and DeleteObject.
+function canonicalQuery(query) {
+  const entries = Object.entries(query || {}).filter(([, value]) => value != null);
+  entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return entries.map(([name, value]) => encodeURIComponent(name) + "=" + encodeURIComponent(String(value))).join("&");
+}
+
 export async function signS3Request({
-  method, endpoint, bucket, key, region, accessKeyId, secretAccessKey, body, now,
+  method, endpoint, bucket, key, region, accessKeyId, secretAccessKey, body, now, query,
 }) {
   const url = new URL(endpoint);
   const host = url.host;
@@ -89,7 +99,8 @@ export async function signS3Request({
   const dateStamp = amzDate.slice(0, 8);
   const payload = body || new Uint8Array(0);
   const payloadHash = await sha256Bytes(payload);
-  const canonicalUri = "/" + bucket + "/" + encodePath(key);
+  const canonicalUri = key ? "/" + bucket + "/" + encodePath(key) : "/" + bucket;
+  const canonicalQueryString = canonicalQuery(query);
   const canonicalHeaders =
     "host:" + host + "\n" +
     "x-amz-content-sha256:" + payloadHash + "\n" +
@@ -98,7 +109,7 @@ export async function signS3Request({
   const canonical = [
     method,
     canonicalUri,
-    "",
+    canonicalQueryString,
     canonicalHeaders,
     signedHeaders,
     payloadHash,
@@ -110,7 +121,7 @@ export async function signS3Request({
   const authorization = "AWS4-HMAC-SHA256 Credential=" + accessKeyId + "/" + scope
     + ", SignedHeaders=" + signedHeaders + ", Signature=" + signature;
   return {
-    url: url.origin + canonicalUri,
+    url: url.origin + canonicalUri + (canonicalQueryString ? "?" + canonicalQueryString : ""),
     headers: {
       Host: host,
       "x-amz-date": amzDate,
@@ -184,8 +195,37 @@ export function blobsFromS3(options) {
       const res = await fetchImpl(signed.url, { method: "DELETE", headers: signed.headers });
       if (!res.ok && res.status !== 404) throw new Error("s3_delete_failed");
     },
-    async deletePrefix() {
-      throw new Error("s3_prefix_delete_unsupported");
+    async list(prefix, token) {
+      const query = { "list-type": "2", prefix: prefix || "" };
+      if (token) query["continuation-token"] = token;
+      const signed = await signS3Request({
+        method: "GET",
+        endpoint: options.endpoint,
+        bucket: options.bucket,
+        key: "",
+        region: options.region || "auto",
+        accessKeyId: options.accessKeyId,
+        secretAccessKey: options.secretAccessKey,
+        now: options.now,
+        query,
+      });
+      const res = await fetchImpl(signed.url, { method: "GET", headers: signed.headers });
+      if (!res.ok) throw new Error("s3_list_failed");
+      const xml = await res.text();
+      const keys = [];
+      const re = /<Key>([^<]*)<\/Key>/g;
+      let match;
+      while ((match = re.exec(xml))) keys.push(match[1]);
+      const next = xml.match(/<NextContinuationToken>([^<]*)<\/NextContinuationToken>/);
+      return { keys, token: next ? next[1] : "" };
+    },
+    async deletePrefix(prefix) {
+      let token = "";
+      do {
+        const page = await this.list(prefix, token);
+        for (const key of page.keys) await this.delete(key);
+        token = page.token;
+      } while (token);
     },
   };
 }

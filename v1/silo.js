@@ -5,7 +5,7 @@
 
 import { insertRow, updateRow } from "./schema.js";
 import { ulid } from "./ulid.js";
-import { sha256Hex, hmacHex } from "./crypto.js";
+import { sha256Hex, hmacHex, encryptBytes, decryptBytes, contentAad, bytesToB64, b64ToBytes } from "./crypto.js";
 import { buildMetric } from "./metrics.js";
 import { writeOpenCounts } from "./counts.js";
 import { utf8 } from "./backup.js";
@@ -19,6 +19,53 @@ const RESULT_INLINE_MAX = 8000;
 const STALE_MS = 36 * 60 * 60 * 1000;
 
 const DEFAULT_STYLE = "Compact tables, no intro paragraph, phone-narrow columns, units named in the spec, and one example row to imitate.";
+export const STUCK_AFTER_MS = 30 * 60 * 1000;
+export const RETENTION_FALLBACK_DAYS = 90;
+export const RETENTION_WARNING_DAYS = 7;
+const VENDOR_ENUM = new Set(["claude", "chatgpt", "muse", "grok", "grok-bot"]);
+const PLAN_ENUM = new Set(["template", "membership", "free", "pro", "plus"]);
+
+function metricToken(value, allowed) {
+  const text = String(value || "").trim().toLowerCase().replace(/\s+/g, "-");
+  if (text === "grokbot") return allowed.has("grok-bot") ? "grok-bot" : "other";
+  return allowed.has(text) ? text : "other";
+}
+
+export function metricVendor(value) { return metricToken(value, VENDOR_ENUM); }
+export function metricPlan(value) { return metricToken(value, PLAN_ENUM); }
+
+function dekVersion(ctx) {
+  return Number(ctx.license && ctx.license.dek_version || 1);
+}
+
+function assertWritable(ctx) {
+  if (ctx.shredded || (ctx.license && ctx.license.shredded)) {
+    throw new SiloError("shredded", "This license was deleted.");
+  }
+}
+
+async function sealText(ctx, recordKey, text) {
+  if (text == null) return null;
+  assertWritable(ctx);
+  if (!ctx.dataKey) throw new SiloError("encryption_unconfigured", "Encryption is not configured.");
+  const sealed = await encryptBytes(utf8(String(text)), ctx.dataKey, {
+    aad: contentAad(ctx.license.id, recordKey, dekVersion(ctx)),
+    version: dekVersion(ctx),
+  });
+  return "enc:" + bytesToB64(sealed);
+}
+
+async function openText(ctx, recordKey, stored) {
+  if (stored == null || stored === "") return stored == null ? null : "";
+  if (!String(stored).startsWith("enc:")) throw new SiloError("ciphertext_required", "Content is not sealed.");
+  if (!ctx.dataKey) throw new SiloError("encryption_unconfigured", "Encryption is not configured.");
+  const payload = b64ToBytes(String(stored).slice(4));
+  const opened = await decryptBytes(payload, ctx.dataKey, {
+    aad: contentAad(ctx.license.id, recordKey, dekVersion(ctx)),
+  });
+  if (opened.version !== dekVersion(ctx)) throw new SiloError("key_version", "Content used a different key version.");
+  return new TextDecoder().decode(opened.plain);
+}
 
 export class SiloError extends Error {
   constructor(code, message) {
@@ -61,6 +108,7 @@ export function featuresFor(tool, action, args) {
     "tasks.note": "tasks.note",
     "fleet.roster": "fleet.roster",
     "fleet.onboard": "fleet.onboard",
+    "fleet.rotate": "fleet.rotate",
     "fleet.deactivate": "fleet.deactivate",
     "fleet.update": "fleet.update",
     "usage.board": "usage.board",
@@ -78,6 +126,7 @@ export function featuresFor(tool, action, args) {
 }
 
 export async function runTool(ctx, tool, action, args) {
+  assertWritable(ctx);
   const started = performance.now();
   if (tool === "tasks" && action === "queue" && normalizeMode(args && args.mode) === "relay") {
     throw new SiloError("not_available", "Relay mode is not available in this version.");
@@ -115,7 +164,7 @@ async function perform(ctx, tool, action, args) {
   }
   if (tool === "help" && action === "show") {
     return {
-      summary: "Tools: tasks (list, results, queue, claim, complete, archive, unarchive, rebalance, note), fleet (roster, onboard, deactivate, update), usage (board, mine, log), reports (save, load, style), setup, maintenance, help, kb. Old trigger phrases such as \"my tasks\", \"Agent\", \"quota board\", and \"health check\" are aliases.",
+      summary: "Tools: tasks (list, results, queue, claim, complete, archive, unarchive, rebalance, note), fleet (roster, onboard, deactivate, update, rotate), usage (board, mine, log), reports (save, load, style), setup, maintenance, help, kb. A connection key from onboard is shown once; rotate issues a new one. Old trigger phrases such as \"my tasks\", \"Agent\", \"quota board\", and \"health check\" are aliases.",
       link: queueLink(ctx),
     };
   }
@@ -141,7 +190,7 @@ async function performTasks(ctx, action, args) {
   throw new SiloError("unknown_action", "Unknown tasks action.");
 }
 
-function listTasks(ctx, args) {
+async function listTasks(ctx, args) {
   requireActor(ctx);
   const vendor = ctx.actor.kind === "connection" ? ctx.actor.vendor : (args.vendor || args.ai || null);
   const rows = ctx.sql.all(
@@ -153,6 +202,7 @@ function listTasks(ctx, args) {
      LIMIT 20`,
     [vendor, vendor],
   );
+  for (const row of rows) row.request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
   if (ctx.actor.kind === "connection") bumpChecks(ctx, rows.length === 0);
   const who = vendor || "the fleet";
   const summary = rows.length
@@ -172,7 +222,7 @@ function listTasks(ctx, args) {
   };
 }
 
-function resultTasks(ctx) {
+async function resultTasks(ctx) {
   const vendor = ctx.actor.kind === "connection" ? ctx.actor.vendor : null;
   const rows = ctx.sql.all(
     `SELECT id, task_no, request, status, assigned_ai, result_md, completed_at
@@ -183,6 +233,10 @@ function resultTasks(ctx) {
      LIMIT 20`,
     [vendor, vendor],
   );
+  for (const row of rows) {
+    row.result_md = await openText(ctx, "tasks:" + row.id + ":result_md", row.result_md);
+    row.request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
+  }
   const summary = rows.length
     ? rows.length + " done task" + (rows.length === 1 ? "" : "s") + ".\n"
       + rows.map(row => "#" + row.task_no + " " + (row.assigned_ai || "") + " — " + clip(row.result_md || row.request, 80)).join("\n")
@@ -246,19 +300,25 @@ async function queueTask(ctx, args) {
     external_ref: args.external_ref ? clip(args.external_ref, 200) : null,
     channel: ctx.license.channel,
     prompt_len: prompt.length,
+    retain_until: addDaysIso(now, Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS)),
   };
 
   if (mode === "panel") {
     const assignees = panelAssignees(ctx, args);
-    const created = ctx.sql.transaction(() => {
-      const parent = insertTask(ctx, Object.assign({}, base, { assigned_ai: null, mode: "panel" }));
-      const children = assignees.map(vendor => insertTask(ctx, Object.assign({}, base, {
+    const parentPrepared = await prepareTask(ctx, Object.assign({}, base, { assigned_ai: null, mode: "panel" }));
+    const childPrepared = [];
+    for (const vendor of assignees) {
+      childPrepared.push(await prepareTask(ctx, Object.assign({}, base, {
         assigned_ai: vendor,
-        parent_task_id: parent.id,
+        parent_task_id: parentPrepared.id,
         mode: "single",
         routing_reason: "panel",
         request_hash: null,
       })));
+    }
+    const created = ctx.sql.transaction(() => {
+      const parent = commitTask(ctx, parentPrepared);
+      const children = childPrepared.map(row => commitTask(ctx, row));
       return { parent, children };
     });
     return {
@@ -271,10 +331,11 @@ async function queueTask(ctx, args) {
   }
 
   const assigned = args.assigned_ai || args.ai || args.vendor || null;
-  const task = ctx.sql.transaction(() => insertTask(ctx, Object.assign({}, base, {
+  const prepared = await prepareTask(ctx, Object.assign({}, base, {
     assigned_ai: assigned ? clip(assigned, 80) : null,
-  })));
-  addEntry(ctx, task, "request", request);
+  }));
+  const task = commitTask(ctx, prepared);
+  await addEntry(ctx, task, "request", request);
   return {
     summary: "Queued task " + task.task_no + (task.assigned_ai ? " for " + task.assigned_ai : "") + ".",
     link: taskLink(ctx, task.task_no),
@@ -293,12 +354,14 @@ function claimTask(ctx, args) {
     throw new SiloError("not_assigned", "That task is assigned to another AI.");
   }
   const now = ctx.now();
+  const days = Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS);
   updateRow(ctx.sql, "tasks", task.id, {
     status: "working",
     assigned_ai: task.assigned_ai || ctx.actor.vendor,
     claimed_by_connection: ctx.actor.connection_id,
     retrieved_at: now,
     started_at: now,
+    retain_until: addDaysIso(now, days),
   });
   const updated = reload(ctx, task.id);
   return {
@@ -323,7 +386,8 @@ async function completeTask(ctx, args) {
   const queueMs = millisBetween(task.requested_at, task.started_at || now);
   const workMs = numberOrNull(args.work_ms);
   const computedWork = millisBetween(task.started_at, now);
-  const entryId = addEntry(ctx, task, "result", stored.result_md);
+  const entryId = await addEntry(ctx, task, "result", stored.result_md);
+  stored.result_md = await sealText(ctx, "tasks:" + task.id + ":result_md", stored.result_md);
   if (files.ids.length) {
     for (const id of files.ids) updateRow(ctx.sql, "attachments", id, { entry_id: entryId });
   }
@@ -334,7 +398,7 @@ async function completeTask(ctx, args) {
     result_r2_key: stored.result_r2_key,
     result_len: stored.result_len,
     completed_at: now,
-    prompt_len: task.prompt ? String(task.prompt).length : null,
+    prompt_len: task.prompt_len != null ? Number(task.prompt_len) : (task.prompt ? String(task.prompt).length : null),
     attachments_count: files.count || optionalInt(args.attachments_count, 0, 100000, "bad_complexity"),
     attachments_bytes: files.bytes || optionalInt(args.attachments_bytes, 0, 1e12, "bad_complexity"),
     work_ms: workMs == null ? computedWork : workMs,
@@ -368,8 +432,12 @@ function setArchived(ctx, args, archive) {
   const task = requireTask(ctx, args);
   if (archive && task.status === "archived") throw new SiloError("already_archived", "That task is already archived.");
   if (!archive && task.status !== "archived") throw new SiloError("not_archived", "That task is not archived.");
-  const status = archive ? "archived" : "inbox";
-  updateRow(ctx.sql, "tasks", task.id, { status });
+  const status = archive
+    ? "archived"
+    : (task.status_before_archive && task.status_before_archive !== "archived" ? task.status_before_archive : "done");
+  updateRow(ctx.sql, "tasks", task.id, archive
+    ? { status, status_before_archive: task.status }
+    : { status, status_before_archive: null });
   const updated = reload(ctx, task.id);
   return {
     summary: (archive ? "Archived task " : "Restored task ") + updated.task_no + ".",
@@ -422,16 +490,17 @@ function rebalance(ctx) {
   };
 }
 
-function noteTask(ctx, args) {
+async function noteTask(ctx, args) {
   requireOwner(ctx);
   const task = requireTask(ctx, args);
   const body = requiredText(args.body || args.note || args.text, "note_required", "A note is required.");
-  addEntry(ctx, task, "note", clip(body, 8000));
+  await addEntry(ctx, task, "note", clip(body, 8000));
+  const noteId = ulid(Date.parse(ctx.now()));
   insertRow(ctx.sql, "notes", {
-    id: ulid(Date.parse(ctx.now())),
+    id: noteId,
     task_id: task.id,
     author: "owner",
-    body_md: clip(body, 8000),
+    body_md: await sealText(ctx, "notes:" + noteId + ":body_md", clip(body, 8000)),
     created_at: ctx.now(),
   });
   const patch = {};
@@ -471,6 +540,7 @@ function performFleet(ctx, action, args) {
     return { summary, link: queueLink(ctx), data: { connections: rows } };
   }
   if (action === "onboard") return onboard(ctx, args);
+  if (action === "rotate") return rotateConnection(ctx, args);
   if (action === "deactivate") return setConnectionActive(ctx, args, false);
   if (action === "update") return updateConnection(ctx, args);
   throw new SiloError("unknown_action", "Unknown fleet action.");
@@ -520,10 +590,33 @@ async function onboard(ctx, args) {
     created_at: now,
   });
   return {
-    summary: "Onboarded " + vendor + ". Connection key (shown once): " + rawKey,
+    summary: "Onboarded " + vendor + ". Connection key (shown once, store it now): " + rawKey,
     link: queueLink(ctx),
     data: { connection_id: id, vendor, issued_key: rawKey },
     write: { stage: "onboard", status: "active", task_category: "ops", vendor, plan: row.plan || ctx.license.plan_tier },
+  };
+}
+
+async function rotateConnection(ctx, args) {
+  const row = requireConnection(ctx, args);
+  const rawKey = makeConnectionKey();
+  const keyHash = await sha256Hex(rawKey);
+  const now = ctx.now();
+  await ctx.shared.revokeConnectionKeys(ctx.license.id, row.id);
+  await ctx.shared.insertKey({
+    key_hash: keyHash,
+    license_id: ctx.license.id,
+    connection_id: row.id,
+    kind: "connection",
+    channel: null,
+    status: "active",
+    created_at: now,
+  });
+  return {
+    summary: "Rotated " + row.vendor + ". Connection key (shown once, store it now): " + rawKey,
+    link: queueLink(ctx),
+    data: { connection_id: row.id, vendor: row.vendor, issued_key: rawKey },
+    write: { stage: "rotate", status: "active", task_category: "ops", vendor: row.vendor },
   };
 }
 
@@ -648,24 +741,25 @@ function performReports(ctx, action, args) {
   throw new SiloError("unknown_action", "Unknown reports action.");
 }
 
-function saveReport(ctx, args) {
+async function saveReport(ctx, args) {
   const name = clip(requiredText(args.name, "name_required", "A report name is required."), 80);
   const spec = requiredText(args.spec || args.spec_md, "spec_required", "A report spec is required.");
   const now = ctx.now();
   const existing = ctx.sql.all(`SELECT id FROM saved_reports WHERE lower(name) = lower(?)`, [name]);
   if (existing[0]) {
     updateRow(ctx.sql, "saved_reports", existing[0].id, {
-      spec_md: spec,
-      style: args.style || null,
+      spec_md: await sealText(ctx, "saved_reports:" + existing[0].id + ":spec_md", spec),
+      style: args.style ? await sealText(ctx, "saved_reports:" + existing[0].id + ":style", args.style) : null,
       updated_at: now,
       saved_by: "owner",
     });
   } else {
+    const id = ulid(Date.parse(now));
     insertRow(ctx.sql, "saved_reports", {
-      id: ulid(Date.parse(now)),
+      id,
       name,
-      spec_md: spec,
-      style: args.style || null,
+      spec_md: await sealText(ctx, "saved_reports:" + id + ":spec_md", spec),
+      style: args.style ? await sealText(ctx, "saved_reports:" + id + ":style", args.style) : null,
       updated_at: now,
       saved_by: "owner",
     });
@@ -673,8 +767,10 @@ function saveReport(ctx, args) {
   if (args.query) {
     const definition = JSON.stringify(args.query);
     const prior = ctx.sql.all(`SELECT id FROM saved_queries WHERE lower(name) = lower(?)`, [name]);
-    if (prior[0]) updateRow(ctx.sql, "saved_queries", prior[0].id, { definition, updated_at: now });
-    else insertRow(ctx.sql, "saved_queries", { id: ulid(Date.parse(now) + 1), name, definition, updated_at: now });
+    const qid = prior[0] ? prior[0].id : ulid(Date.parse(now) + 1);
+    const sealed = await sealText(ctx, "saved_queries:" + qid + ":definition", definition);
+    if (prior[0]) updateRow(ctx.sql, "saved_queries", prior[0].id, { definition: sealed, updated_at: now });
+    else insertRow(ctx.sql, "saved_queries", { id: qid, name, definition: sealed, updated_at: now });
   }
   return {
     summary: "Saved " + name + ".",
@@ -684,13 +780,15 @@ function saveReport(ctx, args) {
   };
 }
 
-function loadReport(ctx, args) {
+async function loadReport(ctx, args) {
   const name = requiredText(args.name, "name_required", "A report name is required.");
-  const rows = ctx.sql.all(`SELECT name, spec_md, style, updated_at FROM saved_reports WHERE lower(name) = lower(?)`, [name]);
+  const rows = ctx.sql.all(`SELECT id, name, spec_md, style, updated_at FROM saved_reports WHERE lower(name) = lower(?)`, [name]);
   if (!rows[0]) {
     const names = ctx.sql.all(`SELECT name FROM saved_reports ORDER BY name LIMIT 20`).map(row => row.name);
     throw new SiloError("not_found", names.length ? "No report named that. Saved: " + names.join(", ") : "No saved reports.");
   }
+  rows[0].spec_md = await openText(ctx, "saved_reports:" + rows[0].id + ":spec_md", rows[0].spec_md);
+  if (rows[0].style) rows[0].style = await openText(ctx, "saved_reports:" + rows[0].id + ":style", rows[0].style);
   const style = rows[0].style || getSetting(ctx.sql, "report_style") || DEFAULT_STYLE;
   return {
     summary: rows[0].name + "\n" + clip(rows[0].spec_md, 500) + "\nStyle: " + clip(style, 180),
@@ -747,15 +845,81 @@ export function fireScheduled(sql, taskId, nowIso) {
 
 export async function shredSilo(ctx) {
   if (ctx.blobs) await ctx.blobs.deletePrefix(ctx.license.id + "/");
-  await ctx.shared.clearWrappedKey(ctx.license.id);
-  if (typeof ctx.deleteAll === "function") {
-    await ctx.deleteAll();
-  } else {
-    for (const table of ["tasks", "entries", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments", "settings"]) {
-      ctx.sql.run(`DELETE FROM ${table}`);
+  for (const table of ["tasks", "entries", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments"]) {
+    ctx.sql.run(`DELETE FROM ${table}`);
+  }
+  ctx.sql.run(`DELETE FROM settings WHERE key != 'shredded' AND key != 'license_id'`);
+  setSetting(ctx.sql, "shredded", "1");
+  setSetting(ctx.sql, "license_id", ctx.license.id);
+  ctx.dataKey = null;
+  ctx.shredded = true;
+}
+
+export function sweepLicense(ctx, options) {
+  const opts = options || {};
+  const now = ctx.now();
+  let stuck = 0;
+  let warned = 0;
+  let expired = 0;
+  if (opts.stuck !== false) {
+    const cutoff = new Date(Date.parse(now) - STUCK_AFTER_MS).toISOString();
+    const rows = ctx.sql.all(
+      `SELECT * FROM tasks WHERE status = 'working' AND started_at IS NOT NULL AND started_at <= ?`,
+      [cutoff],
+    );
+    for (const task of rows) {
+      updateRow(ctx.sql, "tasks", task.id, {
+        status: "inbox",
+        claimed_by_connection: null,
+        reassigned_from: task.assigned_ai || task.reassigned_from || null,
+        routing_reason: "stuck",
+      });
+      stuck += 1;
     }
   }
-  ctx.dataKey = null;
+  if (opts.retention) {
+    const warnUntil = addDaysIso(now, RETENTION_WARNING_DAYS);
+    const dueWarn = ctx.sql.all(
+      `SELECT id FROM tasks
+       WHERE retain_until IS NOT NULL AND retain_until > ? AND retain_until <= ?
+         AND (retention_warned IS NULL OR retention_warned = 0)`,
+      [now, warnUntil],
+    );
+    for (const task of dueWarn) {
+      updateRow(ctx.sql, "tasks", task.id, { retention_warned: 1 });
+      warned += 1;
+    }
+    const due = ctx.sql.all(
+      `SELECT id FROM tasks WHERE retain_until IS NOT NULL AND retain_until <= ? AND status != 'expired'`,
+      [now],
+    );
+    for (const task of due) {
+      ctx.sql.run(`DELETE FROM entries WHERE task_id = ?`, [task.id]);
+      ctx.sql.run(`DELETE FROM notes WHERE task_id = ?`, [task.id]);
+      ctx.sql.run(`DELETE FROM attachments WHERE task_id = ?`, [task.id]);
+      updateRow(ctx.sql, "tasks", task.id, {
+        request: null,
+        prompt: null,
+        result_md: null,
+        result_r2_key: null,
+        status: "expired",
+      });
+      expired += 1;
+    }
+  }
+  return { stuck, warned, expired };
+}
+
+export async function describeTask(ctx, taskNo) {
+  if (taskNo == null || taskNo === "") return "Task list placeholder.";
+  const rows = ctx.sql.all(
+    `SELECT id, task_no, status, assigned_ai, request FROM tasks WHERE task_no = ?`,
+    [Number(taskNo)],
+  );
+  if (!rows[0]) return "Task page placeholder.";
+  const request = await openText(ctx, "tasks:" + rows[0].id + ":request", rows[0].request);
+  return "Task " + rows[0].task_no + " (" + rows[0].status + ") " + (rows[0].assigned_ai || "")
+    + " — " + String(request || "").slice(0, 80);
 }
 
 async function emit(ctx, write) {
@@ -763,15 +927,15 @@ async function emit(ctx, write) {
     console.log(JSON.stringify({
       event: "metrics_skipped",
       reason: "pepper_missing",
-      license_id: ctx.license.id,
+      source_id: ctx.pepper ? await hmacHex(ctx.pepper, ctx.license.id) : "redacted",
     }));
     return;
   }
   const event = buildMetric({
     id: ulid(),
     source_id: await hmacHex(ctx.pepper, ctx.license.id),
-    vendor: write.vendor || ctx.actor.vendor || "",
-    plan: write.plan || ctx.license.plan_tier || "",
+    vendor: metricVendor(write.vendor || ctx.actor.vendor || ""),
+    plan: metricPlan(write.plan || ctx.license.plan_tier || ""),
     task_category: normalizeCategory(write.task_category),
     stage: write.stage || "",
     status: write.status || "",
@@ -806,15 +970,23 @@ async function syncCron(ctx, task) {
   });
 }
 
-function insertTask(ctx, fields) {
+async function prepareTask(ctx, fields) {
   const id = ulid(Date.parse(ctx.now()));
-  const taskNo = nextTaskNo(ctx.sql);
-  const row = Object.assign({ id, task_no: taskNo }, fields);
-  insertRow(ctx.sql, "tasks", row);
-  return ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [id])[0];
+  return Object.assign({}, fields, {
+    id,
+    request: await sealText(ctx, "tasks:" + id + ":request", fields.request),
+    prompt: await sealText(ctx, "tasks:" + id + ":prompt", fields.prompt),
+  });
 }
 
-function addEntry(ctx, task, kind, body) {
+function commitTask(ctx, fields) {
+  const taskNo = nextTaskNo(ctx.sql);
+  const row = Object.assign({ task_no: taskNo }, fields);
+  insertRow(ctx.sql, "tasks", row);
+  return ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [fields.id])[0];
+}
+
+async function addEntry(ctx, task, kind, body) {
   const round = Number(task.round || 1);
   const seqRows = ctx.sql.all(
     `SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM entries WHERE task_id = ? AND round = ?`,
@@ -829,7 +1001,7 @@ function addEntry(ctx, task, kind, body) {
     kind,
     round,
     seq: Number(seqRows[0].n),
-    body_md: body,
+    body_md: await sealText(ctx, "entries:" + id + ":body_md", body),
     created_at: now,
     updated_at: now,
   });
@@ -1041,6 +1213,9 @@ function setSetting(sql, key, value) {
 }
 
 export function rememberLicense(sql, license) {
+  if (getSetting(sql, "shredded") === "1") {
+    throw new SiloError("shredded", "This license was deleted.");
+  }
   if (!getSetting(sql, "license_id")) {
     sql.run(`INSERT INTO settings (key, value) VALUES ('license_id', ?)`, [license.id]);
   }
@@ -1051,6 +1226,7 @@ export function rememberLicense(sql, license) {
   if (license.wrapped_data_key) setSetting(sql, "wrapped_data_key", license.wrapped_data_key);
   if (license.channel) setSetting(sql, "channel", license.channel);
   if (license.plan_tier) setSetting(sql, "plan_tier", license.plan_tier);
+  if (license.dek_version) setSetting(sql, "dek_version", String(license.dek_version));
   setSetting(sql, "internal", license.internal ? "1" : "0");
   return getSetting(sql, "wrapped_data_key");
 }
@@ -1064,6 +1240,8 @@ export function storedLicense(sql, fallback) {
     channel: getSetting(sql, "channel") || (fallback && fallback.channel) || "stable",
     internal: getSetting(sql, "internal") === "1" || !!(fallback && fallback.internal),
     wrapped_data_key: getSetting(sql, "wrapped_data_key") || (fallback && fallback.wrapped_data_key) || null,
+    dek_version: Number(getSetting(sql, "dek_version") || (fallback && fallback.dek_version) || 1),
+    shredded: getSetting(sql, "shredded") === "1",
   };
 }
 

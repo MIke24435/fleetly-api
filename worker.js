@@ -38,7 +38,7 @@ import {
 } from "./updates.js";
 
 import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
-import { handleV1Request, runDueCrons, LicenseSilo } from "./v1/server.js";
+import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, LicenseSilo } from "./v1/server.js";
 
 const SKILLS = {
  "agent": "Dispatch a task. When Mike says 'Agent <name>: <prompt>' (e.g. 'Agent muse: draft the memo', 'Agent Grok Bot: summarize this'): create a row in the AI Task Queue with Task=<about five words from the prompt>, Status=Routed, Assigned AI=<named AI>, Assigned by=<your own name, or Mike if Mike said it>, Priority=Medium (High/Low if he says so), Prompt=<the prompt verbatim>; confirm in one line: 'Sent to <AI>.' Any fleet member can be named, including Grok Bot \u2014 upward delegation works exactly like downward delegation. When he says 'Agent: <prompt>' (no name): recommend the best agent yourself \u2014 strength match from the AI Fleet roster first, then quota headroom vs reset from the Usage Log, then least recently used; never invent quota figures (if stale or missing, decide on strength alone and say so) \u2014 then present your recommendation PLUS the other suitable AIs as tappable choices (only AIs suitable for this task: strength match and quota headroom, no unsuitable options); dispatch to Mike's pick and confirm 'Sent to <AI> \u2014 your pick.' or 'Sent to <AI> \u2014 my recommendation.' Efficiency: prefer free-tier AIs for suitable tasks; reserve Grok for what only it does well (real-time X/news, heavy research, Finance connector). If the request looks wasteful for the remaining quota (oversized job, re-run of settled work), say so briefly and suggest the cheaper path before dispatching.",
@@ -1300,6 +1300,7 @@ async function handleChargeRefunded(obj, env, testMode) {
     record.status = "revoked";
     record.revoked_at = new Date().toISOString().split("T")[0];
     record.revoke_reason = "full refund of template purchase";
+    await markLicenseInactive(env, target.key, "revoked");
     // A full refund also cancels the pending $8/mo schedule, so the
     // buyer is not charged in 180 days. Best-effort: a cancel failure
     // never blocks the revoke; it is recorded for ops.
@@ -1589,6 +1590,7 @@ async function handleRevoke(request, env) {
     found.record.status = "revoked";
     found.record.revoked_at = today;
     found.record.revoke_reason = reason;
+    await markLicenseInactive(env, key, "revoked");
     await env.LICENSES.put(found.storageKey, JSON.stringify(found.record));
   }
   const payload = {
@@ -2281,16 +2283,26 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    // Every 6 hours (wrangler.toml). Pull skills and KB articles into KV.
-    // Update emails are not sent from this job; an admin triggers those
-    // and dry-run is the default. Manual sync: POST /api/admin/sync-kb
-    // and POST /api/admin/sync-skills. Due license crons wake each silo
-    // with a content-free pointer from D1.
+    const cron = event && event.cron;
+    // Due tasks and stuck claims run every minute. Retention runs nightly.
+    // The 6-hour job still refreshes skills and the knowledge base.
+    if (cron === "* * * * *") {
+      ctx.waitUntil(runDueCrons(env).catch(() => {
+        console.log(JSON.stringify({ event: "cron_failed" }));
+      }));
+      ctx.waitUntil(runSweeps(env, { stuck: true, retention: false }).catch(() => {
+        console.log(JSON.stringify({ event: "sweep_failed" }));
+      }));
+      return;
+    }
+    if (cron === "0 3 * * *") {
+      ctx.waitUntil(runSweeps(env, { stuck: false, retention: true }).catch(() => {
+        console.log(JSON.stringify({ event: "retention_failed" }));
+      }));
+      return;
+    }
     ctx.waitUntil(syncSkillsFromRegistry(env));
     ctx.waitUntil(syncKBFromNotion(env));
-    ctx.waitUntil(runDueCrons(env).catch(() => {
-      console.log(JSON.stringify({ event: "cron_failed" }));
-    }));
   },
 };
 

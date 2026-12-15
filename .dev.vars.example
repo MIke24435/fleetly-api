@@ -2,3 +2,4 @@
 # DATA_KEY_MASTER is base64 for 32 bytes. METRICS_PEPPER is any long random string.
 DATA_KEY_MASTER=
 METRICS_PEPPER=
+ADMIN_BOOTSTRAP_KEY=

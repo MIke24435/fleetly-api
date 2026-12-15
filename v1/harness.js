@@ -6,12 +6,25 @@ import { sqlFromNodeDatabase, asyncSql } from "./sql.js";
 import { createShared } from "./shared.js";
 import { memoryBlobs } from "./blobs.js";
 import { memoryKv } from "./counts.js";
-import { bytesToB64 } from "./crypto.js";
+import { bytesToB64, sha256Hex } from "./crypto.js";
 import { LicenseSilo } from "./server.js";
 
 export const MASTER = bytesToB64(new Uint8Array(32).fill(7));
 export const PEPPER = "test-pepper";
 export const ADMIN = "test-admin-secret";
+export const ADMIN_KEY = "named-admin-key-for-tests";
+export const BOOTSTRAP = "bootstrap-admin-key-for-tests";
+
+function memoryLimit(max) {
+  const hits = new Map();
+  return {
+    async limit({ key }) {
+      const n = (hits.get(key) || 0) + 1;
+      hits.set(key, n);
+      return { success: n <= max };
+    },
+  };
+}
 
 export function memoryLicenseKv() {
   const store = new Map();
@@ -53,6 +66,11 @@ export async function makeEnv() {
   const sharedSql = sqlFromNodeDatabase(sharedDb);
   const shared = createShared(asyncSql(sharedSql));
   await shared.migrate();
+  await shared.insertOperator({
+    name: "qa",
+    key_hash: await sha256Hex(ADMIN_KEY),
+    created_at: "2026-12-15T00:00:00.000Z",
+  });
   const kv = memoryKv();
   const blobs = memoryBlobs();
   const licenses = memoryLicenseKv();
@@ -61,6 +79,11 @@ export async function makeEnv() {
   const env = {
     LICENSES: licenses,
     ADMIN_SECRET: ADMIN,
+    ADMIN_BOOTSTRAP_KEY: BOOTSTRAP,
+    __adminKey: ADMIN_KEY,
+    RL_BEARER: memoryLimit(1000),
+    RL_ADMIN: memoryLimit(1000),
+    RL_OAUTH: memoryLimit(1000),
     DATA_KEY_MASTER: MASTER,
     METRICS_PEPPER: PEPPER,
     FLEETLY_PUBLIC_BASE: "https://mcp.fleetlybots.com",

@@ -30,10 +30,14 @@ Worker with its own D1 database and Durable Object namespace. Replace the
 placeholder ids in `wrangler.toml` before that deploy.
 
 Until `FLEETLY_DB` is bound, `/mcp` returns 503 and the existing license
-routes are unchanged. Register a live KV key into D1 with
-`POST /api/v1/admin/register` and the `x-admin-secret` header. The body
-is `{ "key", "channel": "stable"|"beta" }`. The response includes the last
-four characters of the key, not the key.
+routes are unchanged. V1 admin calls use a named operator key in the
+`x-admin-key` header, stored only as a hash. The first operator is created
+with `POST /api/v1/admin/operators` while `ADMIN_BOOTSTRAP_KEY` matches and
+no operators exist. Register, shred, and fan-out each write an `admin_audit`
+row. A connection key from onboard or rotate is shown once.
+
+Due tasks and stuck claims run every minute. Retention runs at 03:00 UTC.
+Staging links use `https://staging.mcp.fleetlybots.com`.
 
 Tests need Node 22 (`node:sqlite`). Run `npm test`.
 
