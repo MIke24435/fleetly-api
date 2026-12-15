@@ -1728,31 +1728,31 @@ async function subscriptionIdForInvoice(env, testMode, invoiceId) {
   return { id: subscriptionIdFromInvoice(invoice.data) };
 }
 
-async function invoiceIdFromCharge(env, testMode, chargeId) {
-  if (!chargeId) return { id: "" };
+// Stripe-Version 2025-07-30.basil, the version on stripeApi.
+// Shapes are from stripe-node 18.4.0 (types generated from the OpenAPI
+// spec for ApiVersion '2025-07-30.basil'):
+// InvoicePaymentListParams.Payment.type is only 'payment_intent'.
+// There is no charge filter on that list. Charge.invoice and
+// PaymentIntent.invoice are not fields in that version.
+// InvoicePayment.payment is { type: 'payment_intent' | 'charge',
+// payment_intent?, charge? }. Invoice.parent.subscription_details.subscription
+// is the subscription id (string or expandable Subscription).
+async function invoiceIdsForPaymentIntent(env, testMode, paymentIntent) {
+  if (!paymentIntent) return { ids: [] };
   if (!stripeSecretKey(env, testMode)) return { error: "not_configured" };
-  const charge = await stripeApi(env, testMode, "GET", "/v1/charges/" + encodeURIComponent(chargeId));
-  if (!charge.ok) return { error: charge.code || "charge_lookup_failed" };
-  return { id: stripeId(charge.data && charge.data.invoice) };
-}
-
-// Payment intent, then the invoice that paid it, then that invoice's
-// subscription. A Stripe error is retryable. An empty id is not.
-async function discoverInvoiceId(obj, env, testMode, paymentIntent, chargeId) {
-  const onEvent = stripeId(obj && obj.invoice);
-  if (onEvent) return { id: onEvent };
-  if (paymentIntent) {
-    if (!stripeSecretKey(env, testMode)) return { error: "not_configured" };
-    const loaded = await stripeApi(env, testMode, "GET", "/v1/payment_intents/" + encodeURIComponent(paymentIntent));
-    if (!loaded.ok) return { error: loaded.code || "payment_intent_lookup_failed" };
-    const invoice = stripeId(loaded.data && loaded.data.invoice);
-    if (invoice) return { id: invoice };
-    const latest = stripeId(loaded.data && loaded.data.latest_charge);
-    if (latest) return invoiceIdFromCharge(env, testMode, latest);
-    return { id: "" };
+  const path = "/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]="
+    + encodeURIComponent(paymentIntent) + "&limit=100";
+  const listed = await stripeApi(env, testMode, "GET", path);
+  if (!listed.ok) return { error: listed.code || "invoice_payments_lookup_failed" };
+  const rows = listed.data && Array.isArray(listed.data.data) ? listed.data.data : [];
+  const ids = [];
+  for (const row of rows) {
+    if (!row || row.object !== "invoice_payment") continue;
+    if (row.status === "canceled") continue;
+    const invoice = stripeId(row.invoice);
+    if (invoice && ids.indexOf(invoice) === -1) ids.push(invoice);
   }
-  if (chargeId) return invoiceIdFromCharge(env, testMode, chargeId);
-  return { id: "" };
+  return { ids: ids };
 }
 
 async function mappingForSubscription(env, testMode, subscriptionId) {
@@ -1766,12 +1766,10 @@ async function mappingForSubscription(env, testMode, subscriptionId) {
 async function resolveMoneyTarget(obj, env, testMode) {
   const paymentIntent = stripeId(obj && obj.payment_intent);
   const chargeId = moneyChargeId(obj);
-  const invoiceOnEvent = stripeId(obj && obj.invoice);
   let subscriptionId = stripeId(obj && obj.subscription);
   const found = [];
   if (paymentIntent) found.push(await readMapping(env, testMode, "stripe-payment:", paymentIntent));
   if (chargeId) found.push(await readMapping(env, testMode, "stripe-charge:", chargeId));
-  if (invoiceOnEvent) found.push(await readMapping(env, testMode, "stripe-invoice:", invoiceOnEvent));
   if (subscriptionId) found.push(await readMapping(env, testMode, "stripe-subscription:", subscriptionId));
   for (const mapping of found) {
     if (isRegionRefusal(mapping)) return { key: "", mapping: mapping };
@@ -1779,15 +1777,21 @@ async function resolveMoneyTarget(obj, env, testMode) {
   for (const mapping of found) {
     if (mapping && mapping.key) return { key: mapping.key, mapping: mapping };
   }
-  const discovered = await discoverInvoiceId(obj, env, testMode, paymentIntent, chargeId);
-  if (discovered.error) return { error: discovered.error };
-  const invoiceId = discovered.id || "";
-  if (invoiceId && !subscriptionId) {
-    const sub = await subscriptionIdForInvoice(env, testMode, invoiceId);
-    if (sub.error) return { error: sub.error };
-    subscriptionId = sub.id || "";
-    const mapped = await mappingForSubscription(env, testMode, subscriptionId);
-    if (mapped) return mapped;
+  if (!subscriptionId && paymentIntent) {
+    const payments = await invoiceIdsForPaymentIntent(env, testMode, paymentIntent);
+    if (payments.error) return { error: payments.error };
+    const hits = [];
+    for (const invoiceId of payments.ids || []) {
+      const sub = await subscriptionIdForInvoice(env, testMode, invoiceId);
+      if (sub.error) return { error: sub.error };
+      if (!sub.id) continue;
+      const mapped = await mappingForSubscription(env, testMode, sub.id);
+      if (mapped && isRegionRefusal(mapped.mapping)) return mapped;
+      if (mapped && mapped.key) hits.push(mapped);
+      subscriptionId = subscriptionId || sub.id;
+    }
+    if (hits.length === 1) return hits[0];
+    if (hits.length > 1) return { review: true, ref: paymentIntent };
   }
   const customerId = stripeId(obj && obj.customer);
   if (customerId && env.LICENSES && (paymentIntent || subscriptionId)) {
@@ -1798,45 +1802,46 @@ async function resolveMoneyTarget(obj, env, testMode) {
       return { key: loaded.key, mapping: null };
     }
   }
-  const named = paymentIntent || chargeId || invoiceId;
-  if (!named) return { key: "", mapping: null };
-  // A payment intent Stripe has not attached to an invoice yet can still
-  // be the checkout that has not written its mapping. Retry those.
-  if ((paymentIntent || chargeId) && !invoiceId) return { retry: true };
-  return { review: true, ref: paymentIntent || chargeId || invoiceId };
+  if (paymentIntent || chargeId) return { review: true, ref: paymentIntent || chargeId };
+  return { key: "", mapping: null };
 }
 
-async function recordUnmatchedMoney(env, testMode, type, ref) {
-  const masked = maskSessionId(ref);
+const MONEY_STALE_SECONDS = 24 * 60 * 60;
+
+function moneyEventIsStale(event) {
+  const created = Number(event && event.created);
+  if (!created) return false;
+  return Math.floor(Date.now() / 1000) - created > MONEY_STALE_SECONDS;
+}
+
+async function recordUnmatchedMoney(env, testMode, type, eventId, ref) {
+  const masked = maskSessionId(ref || eventId);
   try {
     console.warn(JSON.stringify({ event: "unmatched_money_event", type: type, id: masked }));
   } catch (e) { /* logging must not break the webhook */ }
-  if (!env.LICENSES) return false;
-  const prefix = nsPrefix(testMode);
-  const row = { type: type, id: masked };
-  const listKey = prefix + "unmatched-money-list";
-  const list = parseJson(await env.LICENSES.get(listKey), []);
-  const rows = Array.isArray(list) ? list : [];
-  if (!rows.some(item => item && item.type === type && item.id === masked)) {
-    rows.push(row);
-    await env.LICENSES.put(listKey, JSON.stringify(rows.slice(-100)));
+  if (!env.LICENSES || !eventId) return false;
+  const name = nsPrefix(testMode) + "unmatched-money:" + eventId;
+  const existing = await env.LICENSES.get(name);
+  if (!existing) {
+    await env.LICENSES.put(name, JSON.stringify({ type: type, id: masked }));
   }
   return true;
 }
 
-async function handleChargeRefunded(obj, env, testMode) {
+async function finishUnresolvedMoney(obj, env, testMode, event, target, type) {
+  const stale = moneyEventIsStale(event);
+  if (target.error && !stale) return json({ ok: false, error: "money_lookup_failed" }, 500);
+  const eventId = event && event.id;
+  const recorded = await recordUnmatchedMoney(env, testMode, type, eventId, target.ref || (obj && obj.payment_intent) || (obj && obj.id));
+  if (!recorded) return json({ ok: false, error: "review_record_failed" }, 500);
+  return json({ ok: true, ignored: "unmatched_money_event" });
+}
+
+async function handleChargeRefunded(obj, env, testMode, event) {
   const target = await resolveMoneyTarget(obj, env, testMode);
-  if (target.error) return json({ ok: false, error: "money_lookup_failed" }, 500);
+  if (target.error || target.review) return finishUnresolvedMoney(obj, env, testMode, event, target, "charge.refunded");
   if (isRegionRefusal(target.mapping)) return json({ ok: true, ignored: "region_refusal" });
-  if (!target.key || !env.LICENSES) {
-    if (target.retry) return json({ ok: false, error: "money_unresolved" }, 500);
-    if (target.review) {
-      const recorded = await recordUnmatchedMoney(env, testMode, "charge.refunded", target.ref || obj.id);
-      if (!recorded) return json({ ok: false, error: "review_record_failed" }, 500);
-      return json({ ok: true, ignored: "unmatched_money_event" });
-    }
-    return json({ ok: true, revoked: false, reason: "no_mapping" });
-  }
+  if (!target.key || !env.LICENSES) return json({ ok: true, revoked: false, reason: "no_mapping" });
   const storageKey = licenseStorageKey(target.key, testMode);
   const record = await env.LICENSES.get(storageKey, "json");
   if (!record) return json({ ok: true, revoked: false, reason: "no_license" });
@@ -1869,18 +1874,12 @@ async function handleChargeRefunded(obj, env, testMode) {
   return json({ ok: true, ignored: decision.reason || "refund" });
 }
 
-async function handleDisputeCreated(obj, env, testMode) {
+async function handleDisputeCreated(obj, env, testMode, event) {
   const target = await resolveMoneyTarget(obj, env, testMode);
-  if (target.error) return json({ ok: false, error: "money_lookup_failed" }, 500);
+  if (target.error || target.review) return finishUnresolvedMoney(obj, env, testMode, event, target, "charge.dispute.created");
   if (isRegionRefusal(target.mapping)) return json({ ok: true, ignored: "region_refusal" });
-  if (target.retry) return json({ ok: false, error: "dispute_no_license_yet" }, 500);
   const key = target.key || "";
   if (!key) {
-    if (target.review) {
-      const recorded = await recordUnmatchedMoney(env, testMode, "charge.dispute.created", target.ref || obj.id);
-      if (!recorded) return json({ ok: false, error: "review_record_failed" }, 500);
-      return json({ ok: true, ignored: "unmatched_money_event" });
-    }
     logUnmatched("charge.dispute.created", obj.id);
     return json({ ok: true, ignored: "unmatched_event" });
   }
@@ -2078,8 +2077,8 @@ async function dispatchStripeEvent(event, env, testMode) {
   const type = event.type;
   const obj = event.data && event.data.object ? event.data.object : {};
   if (type === "checkout.session.completed") return handleCheckoutCompleted(obj, env, testMode);
-  if (type === "charge.refunded") return handleChargeRefunded(obj, env, testMode);
-  if (type === "charge.dispute.created") return handleDisputeCreated(obj, env, testMode);
+  if (type === "charge.refunded") return handleChargeRefunded(obj, env, testMode, event);
+  if (type === "charge.dispute.created") return handleDisputeCreated(obj, env, testMode, event);
   if (type === "customer.subscription.created") return handleSubscriptionCreated(obj, env, testMode);
   if (type === "customer.subscription.updated") return handleSubscriptionUpdated(obj, env, testMode);
   if (type === "customer.subscription.deleted") return handleSubscriptionDeleted(obj, env, testMode);
@@ -2196,12 +2195,23 @@ async function handleBackfillSubscriptionMappings(request, env) {
       "/v1/subscriptions?customer=" + encodeURIComponent(record.stripe_customer) + "&status=all&limit=100");
     if (!listed.ok) return done(json({ ok: false, error: "stripe_lookup_failed", code: listed.code || "stripe_error" }, 502));
     const subs = listed.data && Array.isArray(listed.data.data) ? listed.data.data : [];
-    for (const sub of subs) {
+    const matches = subscriptionsForLicense(subs, record, stripeUpdatesPriceId(env, testMode));
+    if (matches.ambiguous) {
+      changes.push({
+        license_ending: ending,
+        action: "skip",
+        reason: "ambiguous",
+        subscriptions: matches.ids,
+      });
+      continue;
+    }
+    for (const sub of matches.subs) {
       const subId = stripeId(sub && sub.id);
       if (!subId) continue;
       const name = prefix + "stripe-subscription:" + subId;
       const existing = parseJson(await env.LICENSES.get(name), null);
-      const item = { license_ending: ending, subscription: subId };
+      const product = productForCheckout(record);
+      const item = { license_ending: ending, subscription: subId, product: product };
       if (isRegionRefusal(existing)) {
         changes.push(Object.assign({ action: "skip", reason: "region_refusal" }, item));
         continue;
@@ -2216,12 +2226,68 @@ async function handleBackfillSubscriptionMappings(request, env) {
       }
       changes.push(Object.assign({ action: dryRun ? "would_write" : "write" }, item));
       if (!dryRun) {
-        const product = record.plan === "membership" ? "membership" : "template";
         await env.LICENSES.put(name, JSON.stringify({ key: key, product: product }));
       }
     }
   }
   return done(json({ ok: true, dry_run: dryRun, changes: changes }));
+}
+
+// Same product checkout.session.completed stores: a $49 purchase stays
+// "template" after the $8 schedule flips plan to membership, so a full
+// refund of that purchase still revokes the key.
+function productForCheckout(record) {
+  if (record && (record.owns_template === true || record.plan === "template")) return "template";
+  return "membership";
+}
+
+function subscriptionPriceIds(sub) {
+  const items = sub && sub.items && Array.isArray(sub.items.data) ? sub.items.data : [];
+  const ids = [];
+  for (const item of items) {
+    const price = item && item.price;
+    const id = typeof price === "string" ? price : stripeId(price && price.id);
+    if (id) ids.push(id);
+  }
+  return ids;
+}
+
+function subscriptionsForLicense(subs, record, updatesPriceId) {
+  const matched = [];
+  for (const sub of subs || []) {
+    const subId = stripeId(sub && sub.id);
+    if (!subId) continue;
+    const scheduleId = stripeId(sub && sub.schedule);
+    const known = subId === record.stripe_subscription
+      || (scheduleId && scheduleId === record.stripe_subscription_schedule);
+    const priced = !!(updatesPriceId && subscriptionPriceIds(sub).indexOf(updatesPriceId) !== -1);
+    if (known || priced) matched.push(sub);
+  }
+  if (matched.length > 1) {
+    return { ambiguous: true, ids: matched.map(sub => sub.id), subs: [] };
+  }
+  return { ambiguous: false, ids: [], subs: matched };
+}
+
+async function handleListUnmatchedMoney(request, env) {
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.unmatched-money", response);
+  if (request.method !== "GET") return done(json({ ok: false, error: "method" }, 405));
+  const testMode = new URL(request.url).searchParams.get("test") === "1";
+  const prefix = nsPrefix(testMode) + "unmatched-money:";
+  if (!env.LICENSES || typeof env.LICENSES.list !== "function") {
+    return done(json({ ok: true, entries: [] }));
+  }
+  const page = await env.LICENSES.list({ prefix: prefix });
+  const rows = page && page.keys ? page.keys : [];
+  const entries = [];
+  for (const row of rows) {
+    const name = row && row.name ? row.name : "";
+    const value = parseJson(await env.LICENSES.get(name), null);
+    entries.push(value || { key: name });
+  }
+  return done(json({ ok: true, entries: entries }));
 }
 
 async function handleLookup(request, env) {
@@ -3338,6 +3404,10 @@ export default {
 
     if (path === "/api/admin/backfill-subscription-mappings") {
       return handleBackfillSubscriptionMappings(request, env);
+    }
+
+    if (path === "/api/admin/unmatched-money") {
+      return handleListUnmatchedMoney(request, env);
     }
 
     if (path === "/api/admin/revoke") {

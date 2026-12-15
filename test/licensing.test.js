@@ -42,6 +42,14 @@ function memoryKv() {
     async delete(key) {
       store.delete(key);
     },
+    async list(options) {
+      const prefix = options && options.prefix || "";
+      const keys = [];
+      for (const name of store.keys()) {
+        if (!prefix || String(name).indexOf(prefix) === 0) keys.push({ name: name });
+      }
+      return { keys: keys, list_complete: true };
+    },
   };
 }
 
@@ -1316,9 +1324,10 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(await kv.get("test:stripe-event:evt_test_sub_created_retry"), "done");
   });
 
-  it("returns non-2xx for a dispute that arrives before the checkout record, and the retry revokes it", async () => {
-    // Item 3: Stripe retries the dispute once the checkout webhook has
-    // landed and the record exists.
+  it("records a dispute that arrives before the checkout mapping, and a later event revokes it", async () => {
+    // A successful invoice_payments lookup with no rows is unresolved.
+    // It is recorded and acked. Once checkout writes the payment mapping,
+    // a new dispute event for that payment intent revokes the key.
     const kv = memoryKv();
     const stripeCalls = [];
     const env = stripeTestEnv(kv, stripeCalls);
@@ -1327,20 +1336,34 @@ describe("licensing hardening", { concurrency: false }, () => {
       livemode: false,
       type: "charge.dispute.created",
       data: { object: {
+        id: "dp_early",
+        object: "dispute",
         payment_intent: "pi_test_sched",
+        charge: "ch_early",
         customer: "cus_test",
-        billing_details: { email: "buyer@example.com" },
       } },
     };
     const early = await postWebhook(env, disputeEvent, TEST_SECRET);
-    assert.equal(early.status, 500);
-    assert.equal((await early.json()).error, "dispute_no_license_yet");
+    assert.equal(early.status, 200);
+    assert.equal((await early.json()).ignored, "unmatched_money_event");
+    assert.ok(await kv.get("test:unmatched-money:evt_test_dispute_early"));
     const first = await postWebhook(env, testCheckoutEvent(), TEST_SECRET);
     assert.equal((await first.json()).updates_schedule.created, true);
     const key = await kv.get("test:license-email:buyer@example.com");
-    const retried = await postWebhook(env, disputeEvent, TEST_SECRET);
-    assert.equal(retried.status, 200);
-    assert.equal((await retried.json()).revoked, true);
+    const later = await postWebhook(env, {
+      id: "evt_test_dispute_later",
+      livemode: false,
+      type: "charge.dispute.created",
+      data: { object: {
+        id: "dp_later",
+        object: "dispute",
+        payment_intent: "pi_test_sched",
+        charge: "ch_later",
+        customer: "cus_test",
+      } },
+    }, TEST_SECRET);
+    assert.equal(later.status, 200);
+    assert.equal((await later.json()).revoked, true);
     assert.equal((await kv.get("test:license:" + key, "json")).status, "disputed");
   });
 
@@ -1979,11 +2002,11 @@ describe("licensing hardening", { concurrency: false }, () => {
       STRIPE_UPDATES_PRICE_ID_TEST: "price_test_8",
       fetch: async (url, init) => {
         const u = String(url);
+        if (u.includes("/v1/invoice_payments")) {
+          return new Response(JSON.stringify(basilInvoicePayments("inpay_legit", "in_legit", "pi_legit_later", false)), { status: 200 });
+        }
         if (u.includes("/v1/invoices/in_legit")) {
-          return new Response(JSON.stringify({
-            id: "in_legit",
-            parent: { type: "subscription_details", subscription_details: { subscription: "sub_legit" } },
-          }), { status: 200 });
+          return new Response(JSON.stringify(basilSubscriptionInvoice("in_legit", "sub_legit")), { status: 200 });
         }
         if (u.includes("/v1/refunds")) {
           return new Response(JSON.stringify({ id: "re_refused", status: "succeeded" }), { status: 200 });
@@ -2047,8 +2070,9 @@ describe("licensing hardening", { concurrency: false }, () => {
       type: "charge.refunded",
       data: { object: {
         id: "ch_legit",
+        object: "charge",
+        payment_intent: "pi_legit_later",
         customer: "cus_same",
-        invoice: "in_legit",
         amount: 4900,
         amount_refunded: 4900,
         refunded: true,
@@ -2204,7 +2228,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(subscriptionIdFromInvoice(null), "");
   });
 
-  it("revokes the license on a renewal invoice refund and dispute that use a new payment intent", async () => {
+  it("revokes the license on a basil renewal refund and dispute resolved through invoice payments", async () => {
     const kv = memoryKv();
     const right = "FL-RENEW-RIGHT";
     const other = "FL-RENEW-OTHER";
@@ -2213,7 +2237,8 @@ describe("licensing hardening", { concurrency: false }, () => {
       stripe_customer: "cus_renew",
       stripe_payment_intent: "pi_checkout",
       stripe_subscription: "sub_renew",
-      plan: "template",
+      owns_template: true,
+      plan: "membership",
       status: "active",
     })));
     await kv.put("test:license:" + other, JSON.stringify(activeRecord({
@@ -2230,28 +2255,23 @@ describe("licensing hardening", { concurrency: false }, () => {
       STRIPE_SECRET_KEY_TEST: "sk_test_fake",
       fetch: async (url) => {
         const u = String(url);
-        if (u.includes("/v1/invoices/in_renew")) {
-          return new Response(JSON.stringify({
-            id: "in_renew",
-            parent: { type: "subscription_details", subscription_details: { subscription: "sub_renew" } },
-          }), { status: 200 });
+        if (u.includes("/v1/invoice_payments") && u.includes("pi_renew_new")) {
+          return new Response(JSON.stringify(basilInvoicePayments("inpay_renew", "in_renew", "pi_renew_new", false)), { status: 200 });
         }
-        return new Response("{}", { status: 200 });
+        if (u.includes("/v1/invoice_payments") && u.includes("pi_renew_dispute")) {
+          return new Response(JSON.stringify(basilInvoicePayments("inpay_dispute", "in_renew", "pi_renew_dispute", false)), { status: 200 });
+        }
+        if (u.includes("/v1/invoices/in_renew")) {
+          return new Response(JSON.stringify(basilSubscriptionInvoice("in_renew", "sub_renew")), { status: 200 });
+        }
+        return new Response(JSON.stringify(basilInvoicePaymentList([])), { status: 200 });
       },
     });
     const refund = await postWebhook(env, {
       id: "evt_renew_refund",
       livemode: false,
       type: "charge.refunded",
-      data: { object: {
-        id: "ch_renew",
-        payment_intent: "pi_renew_new",
-        customer: "cus_renew",
-        invoice: "in_renew",
-        amount: 4900,
-        amount_refunded: 4900,
-        refunded: true,
-      } },
+      data: { object: basilCharge("ch_renew", "pi_renew_new", "cus_renew", 4900) },
     }, TEST_SECRET);
     assert.equal((await refund.json()).revoked, true);
     assert.equal((await kv.get("test:license:" + right, "json")).status, "revoked");
@@ -2262,64 +2282,22 @@ describe("licensing hardening", { concurrency: false }, () => {
       stripe_customer: "cus_renew",
       stripe_payment_intent: "pi_checkout",
       stripe_subscription: "sub_renew",
-      plan: "template",
+      owns_template: true,
+      plan: "membership",
       status: "active",
     })));
     const dispute = await postWebhook(env, {
       id: "evt_renew_dispute",
       livemode: false,
       type: "charge.dispute.created",
-      data: { object: {
-        id: "dp_renew",
-        payment_intent: "pi_renew_dispute",
-        charge: "ch_renew_dispute",
-        customer: "cus_renew",
-        invoice: "in_renew",
-      } },
+      data: { object: basilDispute("dp_renew", "ch_renew_d", "pi_renew_dispute") },
     }, TEST_SECRET);
     assert.equal((await dispute.json()).revoked, true);
     assert.equal((await kv.get("test:license:" + right, "json")).status, "disputed");
     assert.equal((await kv.get("test:license:" + other, "json")).status, "active");
   });
 
-  it("follows a legacy invoice.subscription when the basil parent is absent", async () => {
-    const kv = memoryKv();
-    const key = "FL-LEGCY-KEY1";
-    await kv.put("license:" + key, JSON.stringify(activeRecord({
-      stripe_customer: "cus_legacy",
-      stripe_payment_intent: "pi_checkout_old",
-      stripe_subscription: "sub_legacy",
-      status: "active",
-    })));
-    await kv.put("license-customer:cus_legacy", key);
-    await kv.put("stripe-subscription:sub_legacy", JSON.stringify({ key: key, product: "template" }));
-    const env = testEnv(kv, {
-      fetch: async (url) => {
-        if (String(url).includes("/v1/invoices/in_legacy")) {
-          return new Response(JSON.stringify({ id: "in_legacy", subscription: "sub_legacy" }), { status: 200 });
-        }
-        return new Response("{}", { status: 200 });
-      },
-    });
-    const refund = await postWebhook(env, {
-      id: "evt_legacy_refund",
-      livemode: true,
-      type: "charge.refunded",
-      data: { object: {
-        id: "ch_legacy",
-        payment_intent: "pi_legacy_new",
-        customer: "cus_legacy",
-        invoice: "in_legacy",
-        amount: 4900,
-        amount_refunded: 4900,
-        refunded: true,
-      } },
-    }, LIVE_SECRET);
-    assert.equal((await refund.json()).revoked, true);
-    assert.equal((await kv.get("license:" + key, "json")).status, "revoked");
-  });
-
-  it("records an unmatched money event when a charge cannot be tied to a license", async () => {
+  it("records one unmatched entry when invoice payments do not name a license, and retries a lookup error", async () => {
     const logs = [];
     const orig = console.warn;
     console.warn = (line) => logs.push(String(line));
@@ -2333,65 +2311,49 @@ describe("licensing hardening", { concurrency: false }, () => {
         status: "active",
       })));
       await kv.put("license-customer:cus_money", key);
-      let invoiceFails = true;
+      let paymentsFail = true;
       const env = testEnv(kv, {
         fetch: async (url) => {
           const u = String(url);
-          if (u.includes("/v1/payment_intents/pi_nowhereXY")) {
-            return new Response(JSON.stringify({ id: "pi_nowhereXY", invoice: "in_nowhere" }), { status: 200 });
-          }
-          if (u.includes("/v1/invoices/in_nowhere")) {
-            if (invoiceFails) {
+          if (u.includes("/v1/invoice_payments")) {
+            if (paymentsFail) {
               return new Response(JSON.stringify({ error: { code: "rate_limit", message: "slow down sk_live_fake" } }), { status: 429 });
             }
-            return new Response(JSON.stringify({
-              id: "in_nowhere",
-              parent: { type: "subscription_details", subscription_details: {} },
-            }), { status: 200 });
+            return new Response(JSON.stringify(basilInvoicePayments("inpay_none", "in_nowhere", "pi_nowhereXY", true)), { status: 200 });
           }
-          return new Response("{}", { status: 200 });
+          if (u.includes("/v1/invoices/in_nowhere")) {
+            return new Response(JSON.stringify({ id: "in_nowhere", object: "invoice", parent: null }), { status: 200 });
+          }
+          return new Response(JSON.stringify(basilInvoicePaymentList([])), { status: 200 });
         },
       });
       const failed = await postWebhook(env, {
         id: "evt_money_fail",
         livemode: true,
+        created: Math.floor(Date.now() / 1000),
         type: "charge.refunded",
-        data: { object: {
-          id: "ch_nowhere",
-          payment_intent: "pi_nowhereXY",
-          customer: "cus_money",
-          amount: 4900,
-          amount_refunded: 4900,
-          refunded: true,
-        } },
+        data: { object: basilCharge("ch_nowhere", "pi_nowhereXY", "cus_money", 4900) },
       }, LIVE_SECRET);
       assert.equal(failed.status, 500);
-      assert.equal(await kv.get("unmatched-money-list"), null);
+      assert.equal(await kv.get("unmatched-money:evt_money_fail"), null);
       assert.equal((await kv.get("license:" + key, "json")).status, "active");
 
-      invoiceFails = false;
+      paymentsFail = false;
       const recorded = await postWebhook(env, {
         id: "evt_money_review",
         livemode: true,
+        created: Math.floor(Date.now() / 1000),
         type: "charge.refunded",
-        data: { object: {
-          id: "ch_nowhere",
-          payment_intent: "pi_nowhereXY",
-          customer: "cus_money",
-          amount: 4900,
-          amount_refunded: 4900,
-          refunded: true,
-        } },
+        data: { object: basilCharge("ch_nowhere", "pi_nowhereXY", "cus_money", 4900) },
       }, LIVE_SECRET);
       assert.equal(recorded.status, 200);
       assert.equal((await recorded.json()).ignored, "unmatched_money_event");
       assert.equal((await kv.get("license:" + key, "json")).status, "active");
-      const list = await kv.get("unmatched-money-list", "json");
-      assert.equal(list.length, 1);
-      assert.equal(list[0].type, "charge.refunded");
-      assert.equal(list[0].id, "hereXY");
-      assert.equal(JSON.stringify(list).includes("pi_nowhereXY"), false);
-      const alert = logs.map(parseLog).find(row => row && row.event === "unmatched_money_event");
+      const row = await kv.get("unmatched-money:evt_money_review", "json");
+      assert.equal(row.type, "charge.refunded");
+      assert.equal(row.id, "hereXY");
+      assert.equal(JSON.stringify(row).includes("pi_nowhereXY"), false);
+      const alert = logs.map(parseLog).find(entry => entry && entry.event === "unmatched_money_event");
       assert.equal(alert.id, "hereXY");
       assert.equal(logs.join("\n").includes("sk_live_fake"), false);
     } finally {
@@ -2399,55 +2361,206 @@ describe("licensing hardening", { concurrency: false }, () => {
     }
   });
 
-  it("dry-runs subscription mapping backfill, then writes it once", async () => {
+  it("writes an unmatched entry and returns 200 when the event is older than 24 hours", async () => {
+    const kv = memoryKv();
+    const key = "FL-STALE-KEEP";
+    await kv.put("license:" + key, JSON.stringify(activeRecord({
+      stripe_customer: "cus_stale",
+      stripe_payment_intent: "pi_real",
+      status: "active",
+    })));
+    const env = testEnv(kv, {
+      fetch: async () => new Response(JSON.stringify({ error: { code: "api_error" } }), { status: 500 }),
+    });
+    const res = await postWebhook(env, {
+      id: "evt_stale_money",
+      livemode: true,
+      created: Math.floor(Date.now() / 1000) - 25 * 60 * 60,
+      type: "charge.refunded",
+      data: { object: basilCharge("ch_stale", "pi_staleXY", "cus_stale", 4900) },
+    }, LIVE_SECRET);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).ignored, "unmatched_money_event");
+    assert.ok(await kv.get("unmatched-money:evt_stale_money"));
+    assert.equal((await kv.get("license:" + key, "json")).status, "active");
+  });
+
+  it("keeps both unmatched entries when two money events are recorded together", async () => {
+    const kv = memoryKv();
+    const env = testEnv(kv, {
+      fetch: async () => new Response(JSON.stringify(basilInvoicePaymentList([])), { status: 200 }),
+    });
+    const one = {
+      id: "evt_con_a",
+      livemode: false,
+      type: "charge.refunded",
+      data: { object: basilCharge("ch_con_a", "pi_con_aaa", "cus_con", 4900) },
+    };
+    const two = {
+      id: "evt_con_b",
+      livemode: false,
+      type: "charge.dispute.created",
+      data: { object: basilDispute("dp_con_b", "ch_con_b", "pi_con_bbb") },
+    };
+    const [a, b] = await Promise.all([
+      postWebhook(env, one, TEST_SECRET),
+      postWebhook(env, two, TEST_SECRET),
+    ]);
+    assert.equal(a.status, 200);
+    assert.equal(b.status, 200);
+    assert.ok(await kv.get("test:unmatched-money:evt_con_a"));
+    assert.ok(await kv.get("test:unmatched-money:evt_con_b"));
+    await attachNamedAdmin(env, ADMIN_KEY);
+    const listed = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/unmatched-money?test=1", {
+      headers: { "x-admin-key": ADMIN_KEY },
+    }), env);
+    const body = await listed.json();
+    assert.equal(listed.status, 200);
+    assert.equal(body.entries.length, 2);
+  });
+
+  it("maps a $49 buyer's $8 schedule as template and skips an ambiguous pair", async () => {
     const kv = memoryKv();
     const key = "FL-BACK-FILL";
+    const ambiguous = "FL-AMBIG-KEY1";
     await kv.put("license:" + key, JSON.stringify(activeRecord({
       stripe_customer: "cus_backfill",
       status: "active",
       plan: "membership",
+      owns_template: true,
+      stripe_subscription_schedule: "sub_sched_bf",
+    })));
+    await kv.put("license:" + ambiguous, JSON.stringify(activeRecord({
+      stripe_customer: "cus_ambig",
+      status: "active",
+      plan: "membership",
+      owns_template: true,
     })));
     const env = testEnv(kv, {
       STRIPE_SECRET_KEY: "sk_live_fake",
-      fetch: async (url, init) => {
+      STRIPE_UPDATES_PRICE_ID: "price_updates_8",
+      fetch: async (url) => {
         const u = String(url);
-        if (u.includes("/v1/subscriptions")) {
-          if ((init && init.method) === "GET") {
-            return new Response(JSON.stringify({ data: [{ id: "sub_backfill" }] }), { status: 200 });
-          }
+        if (u.includes("customer=cus_backfill")) {
+          return new Response(JSON.stringify({
+            object: "list",
+            data: [
+              basilSubscription("sub_updates", "price_updates_8", "sub_sched_bf"),
+              basilSubscription("sub_other", "price_unrelated", ""),
+            ],
+          }), { status: 200 });
         }
-        return new Response("{}", { status: 200 });
+        if (u.includes("customer=cus_ambig")) {
+          return new Response(JSON.stringify({
+            object: "list",
+            data: [
+              basilSubscription("sub_ambig_a", "price_updates_8", ""),
+              basilSubscription("sub_ambig_b", "price_updates_8", ""),
+            ],
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ object: "list", data: [] }), { status: 200 });
       },
     });
     const preview = await postJson(env, "/api/admin/backfill-subscription-mappings", {
       dry_run: true,
-      keys: [key],
+      keys: [key, ambiguous],
     }, { "x-admin-key": ADMIN_KEY });
     const previewBody = await preview.json();
     assert.equal(preview.status, 200);
-    assert.equal(previewBody.dry_run, true);
-    assert.equal(previewBody.changes[0].action, "would_write");
-    assert.equal(previewBody.changes[0].subscription, "sub_backfill");
-    assert.equal(await kv.get("stripe-subscription:sub_backfill"), null);
+    const write = previewBody.changes.find(row => row.license_ending === "FILL");
+    assert.equal(write.action, "would_write");
+    assert.equal(write.subscription, "sub_updates");
+    assert.equal(write.product, "template");
+    const amb = previewBody.changes.find(row => row.license_ending === "KEY1");
+    assert.equal(amb.action, "skip");
+    assert.equal(amb.reason, "ambiguous");
+    assert.equal(await kv.get("stripe-subscription:sub_updates"), null);
+    assert.equal(await kv.get("stripe-subscription:sub_other"), null);
 
     const applied = await postJson(env, "/api/admin/backfill-subscription-mappings", {
       dry_run: false,
       keys: [key],
     }, { "x-admin-key": ADMIN_KEY });
-    const appliedBody = await applied.json();
-    assert.equal(applied.status, 200);
-    assert.equal(appliedBody.changes[0].action, "write");
-    assert.equal((await kv.get("stripe-subscription:sub_backfill", "json")).key, key);
-
-    const again = await postJson(env, "/api/admin/backfill-subscription-mappings", {
-      dry_run: false,
-      keys: [key],
-    }, { "x-admin-key": ADMIN_KEY });
-    const againBody = await again.json();
-    assert.equal(againBody.changes[0].action, "unchanged");
-    assert.equal((await kv.get("stripe-subscription:sub_backfill", "json")).key, key);
+    assert.equal((await applied.json()).changes[0].action, "write");
+    assert.equal((await kv.get("stripe-subscription:sub_updates", "json")).product, "template");
+    assert.equal((await kv.get("stripe-subscription:sub_updates", "json")).key, key);
   });
 });
+
+// Shapes from stripe-node 18.4.0, OpenAPI spec for API version 2025-07-30.basil.
+function basilInvoicePaymentList(rows) {
+  return { object: "list", url: "/v1/invoice_payments", has_more: false, data: rows };
+}
+
+function basilInvoicePayments(id, invoice, paymentIntent, livemode) {
+  return basilInvoicePaymentList([{
+    id: id,
+    object: "invoice_payment",
+    amount_paid: 4900,
+    amount_requested: 4900,
+    created: 1391288554,
+    currency: "usd",
+    invoice: invoice,
+    is_default: true,
+    livemode: !!livemode,
+    payment: { type: "payment_intent", payment_intent: paymentIntent },
+    status: "paid",
+    status_transitions: { canceled_at: null, paid_at: 1391288554 },
+  }]);
+}
+
+function basilSubscriptionInvoice(id, subscription) {
+  return {
+    id: id,
+    object: "invoice",
+    parent: {
+      type: "subscription_details",
+      quote_details: null,
+      subscription_details: { metadata: null, subscription: subscription },
+    },
+  };
+}
+
+function basilCharge(id, paymentIntent, customer, amount) {
+  return {
+    id: id,
+    object: "charge",
+    amount: amount,
+    amount_refunded: amount,
+    currency: "usd",
+    customer: customer,
+    payment_intent: paymentIntent,
+    refunded: true,
+  };
+}
+
+function basilDispute(id, charge, paymentIntent) {
+  return {
+    id: id,
+    object: "dispute",
+    amount: 4900,
+    charge: charge,
+    currency: "usd",
+    payment_intent: paymentIntent,
+  };
+}
+
+function basilSubscription(id, priceId, schedule) {
+  return {
+    id: id,
+    object: "subscription",
+    schedule: schedule || null,
+    items: {
+      object: "list",
+      data: [{
+        id: "si_" + id,
+        object: "subscription_item",
+        price: { id: priceId, object: "price" },
+      }],
+    },
+  };
+}
 
 function parseLog(line) {
   try { return JSON.parse(line); } catch (e) { return null; }
