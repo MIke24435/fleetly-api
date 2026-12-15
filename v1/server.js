@@ -23,9 +23,11 @@ import {
   sweepLicense,
   describeTask,
   migrateContentHashes,
+  metricVendor,
   RETENTION_FALLBACK_DAYS,
   KEY_ENDED_RETENTION_DAYS,
 } from "./silo.js";
+import { buildMetric } from "./metrics.js";
 
 const OAUTH_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const OAUTH_CAP = 10;
@@ -64,15 +66,18 @@ function unavailable(message) {
   return err;
 }
 
-export async function resolveCredential(shared, token, loadLicense) {
+export async function resolveCredential(shared, token, loadLicense, env) {
   if (!token) return null;
   if (!shared) throw unavailable("d1_unavailable");
+  const hash = await sha256Hex(token);
+  const denied = readKeyDeny(env, hash);
   let row;
   try {
-    row = await shared.getAuth(await sha256Hex(token));
+    row = await shared.getAuth(hash);
   } catch (e) {
     throw unavailable("d1_unavailable");
   }
+  if (await denied) return null;
   if (!row || row.key_status !== "active" || row.license_status !== "active") return null;
   const nowIso = new Date().toISOString();
   if (row.expires_at && row.expires_at <= nowIso) {
@@ -159,6 +164,13 @@ export class LicenseSilo {
         wrapped_data_key: body.wrapped_data_key,
       });
       if (!license) return siloJson({ ok: false, error: "isolation" }, 403);
+      if (body.op === "connection-status") {
+        this.sql.run(
+          `UPDATE connections SET status = ? WHERE id = ? OR lower(vendor) = lower(?)`,
+          [body.status || "inactive", body.connection_id || "", body.vendor || ""],
+        );
+        return siloJson({ ok: true });
+      }
       const ctx = await this.context(license, body);
       if (body.op !== "shred") await migrateContentHashes(ctx);
       if (body.op === "cron") {
@@ -316,6 +328,7 @@ export async function recordLegacyAudit(request, env, operator, action, result) 
 }
 
 export async function handleV1Request(request, env, deps) {
+  const execCtx = deps && deps.ctx;
   if (stagingSecretRejected(env)) {
     return v1Json({ ok: false, error: "qa_secret_rejected" }, 503, { admin: true });
   }
@@ -363,7 +376,7 @@ export async function handleV1Request(request, env, deps) {
   const token = credentialFrom(request);
   let auth;
   try {
-    auth = await resolveCredential(shared, token, deps && deps.loadLicense);
+    auth = await resolveCredential(shared, token, deps && deps.loadLicense, env);
   } catch (err) {
     if (err && err.code === "unavailable") {
       return v1Json({ ok: false, error: "unavailable", retry: true }, 503);
@@ -385,7 +398,7 @@ export async function handleV1Request(request, env, deps) {
     return issueOauth(request, env, shared, auth);
   }
   if (request.method === "POST" && path === "/api/v1/oauth/revoke") {
-    return revokeOauth(request, shared, auth);
+    return revokeOauth(request, env, execCtx, shared, auth);
   }
   if (request.method === "GET" && (path === "/app/tasks" || path.startsWith("/app/t/"))) {
     const taskNo = path.startsWith("/app/t/") ? path.slice("/app/t/".length) : null;
@@ -396,12 +409,12 @@ export async function handleV1Request(request, env, deps) {
     return v1Json(result.body, result.status);
   }
   if ((path === "/mcp" || path === "/api/v1/mcp") && request.method === "POST") {
-    return handleMcp(request, env, auth);
+    return handleMcp(request, env, execCtx, shared, auth);
   }
   return v1Json({ ok: false, error: "not_found" }, 404);
 }
 
-async function handleMcp(request, env, auth) {
+async function handleMcp(request, env, execCtx, shared, auth) {
   let message;
   try { message = await request.json(); } catch (e) {
     return rpc(null, null, { code: -32700, message: "Parse error" }, 400);
@@ -429,6 +442,9 @@ async function handleMcp(request, env, auth) {
         content: [{ type: "text", text: formatToolText({ summary: "Unknown tool.", version, elapsedMs: 0 }) }],
         isError: true,
       });
+    }
+    if (normalized.tool === "fleet" && normalized.action === "deactivate") {
+      return fastDeactivate(request, env, execCtx, shared, auth, message.id, params.arguments || {});
     }
     const result = await callSilo(env, auth, {
       op: "tool",
@@ -632,14 +648,37 @@ async function issueOauth(request, env, shared, auth) {
   return v1Json({ ok: true, token_type: "Bearer", access_token: raw, expires_at: expires, scope: "mcp" });
 }
 
-async function revokeOauth(request, shared, auth) {
+async function revokeOauth(request, env, execCtx, shared, auth) {
   if (auth.kind !== "license_key") return v1Json({ ok: false, error: "owner_only" }, 403);
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const token = String(body.token || "").trim();
   if (!token) return v1Json({ ok: false, error: "token_required" }, 400);
-  const changes = await shared.revokeKey(auth.license_id, await sha256Hex(token));
-  return v1Json({ ok: true, revoked: changes > 0 });
+  const started = performance.now();
+  const steps = {};
+  const hash = await sha256Hex(token);
+  const d1Started = performance.now();
+  const kvStarted = performance.now();
+  const [changes] = await Promise.all([
+    shared.revokeKey(auth.license_id, hash).then(value => {
+      steps.d1 = Math.round(performance.now() - d1Started);
+      return value;
+    }),
+    writeKeyDeny(env, [hash]).then(() => {
+      steps.kv_deny = Math.round(performance.now() - kvStarted);
+      return null;
+    }),
+  ]);
+  steps.total = Math.round(performance.now() - started);
+  logRevokeTiming("oauth", steps, true);
+  const timing = await adminTimingHeader(request, shared, steps);
+  const pending = scheduleAfter(execCtx, async () => {
+    const auditStarted = performance.now();
+    await writeAudit(request, env, shared, { name: "owner" }, "oauth.revoke", auth.license_id, changes > 0 ? "ok" : "miss");
+    console.log(JSON.stringify({ event: "revoke_timing", kind: "oauth", phase: "deferred", steps: { audit: Math.round(performance.now() - auditStarted) } }));
+  });
+  if (pending) await pending;
+  return v1Json({ ok: true, revoked: changes > 0 }, 200, { timing });
 }
 
 export async function runDueCrons(env) {
@@ -950,11 +989,140 @@ export async function rotateStoredLicense(env, oldKey, newKey) {
   return true;
 }
 
-function rpc(id, result, error, status) {
+function rpc(id, result, error, status, options) {
   const body = { jsonrpc: "2.0", id: id == null ? null : id };
   if (error) body.error = error;
   else body.result = result;
-  return v1Json(body, status || 200);
+  return v1Json(body, status || 200, options);
+}
+
+const DENY_PREFIX = "deny:";
+
+function readKeyDeny(env, hash) {
+  if (!env || !env.LICENSES || typeof env.LICENSES.get !== "function" || !hash) return Promise.resolve(false);
+  return env.LICENSES.get(DENY_PREFIX + hash).then(value => value != null && value !== "").catch(() => false);
+}
+
+function writeKeyDeny(env, hashes) {
+  if (!env || !env.LICENSES || typeof env.LICENSES.put !== "function") return Promise.resolve();
+  return Promise.all(hashes.filter(Boolean).map(hash => env.LICENSES.put(DENY_PREFIX + hash, "1")));
+}
+
+function logRevokeTiming(kind, steps, committed) {
+  console.log(JSON.stringify({
+    event: "revoke_timing",
+    kind,
+    phase: committed ? "committed" : "deferred",
+    steps,
+  }));
+}
+
+function scheduleAfter(ctx, work) {
+  const promise = Promise.resolve().then(work).catch(() => {
+    console.log(JSON.stringify({ event: "revoke_deferred_failed" }));
+  });
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(promise);
+    return;
+  }
+  return promise;
+}
+
+async function adminTimingHeader(request, shared, steps) {
+  const presented = request.headers.get("x-admin-key") || "";
+  if (!presented) return "";
+  const operator = await shared.getOperator(await sha256Hex(presented));
+  if (!operator || operator.status !== "active") return "";
+  return Object.keys(steps).map(key => key + "=" + steps[key] + "ms").join(", ");
+}
+
+async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
+  const started = performance.now();
+  const steps = {};
+  const version = versionFor(auth.channel);
+  const vendor = args.vendor || args.ai || args.name || "";
+  if (!vendor) {
+    return rpc(id, {
+      content: [{ type: "text", text: formatToolText({ summary: "No AI with that name.", version, elapsedMs: 0 }) }],
+      isError: true,
+    });
+  }
+  const d1Started = performance.now();
+  const revoked = await shared.revokeConnectionByVendor(auth.license_id, auth.plan_tier, vendor);
+  steps.d1_batch = Math.round(performance.now() - d1Started);
+  if (!revoked.ok) {
+    const summary = revoked.error === "not_entitled"
+      ? "This plan does not include fleet.deactivate."
+      : "No AI with that name.";
+    steps.total = Math.round(performance.now() - started);
+    logRevokeTiming("connection", steps, true);
+    return rpc(id, {
+      content: [{ type: "text", text: formatToolText({ summary, version, elapsedMs: steps.total }) }],
+      isError: true,
+    });
+  }
+  const kvStarted = performance.now();
+  await writeKeyDeny(env, revoked.hashes);
+  steps.kv_deny = Math.round(performance.now() - kvStarted);
+  steps.total = Math.round(performance.now() - started);
+  logRevokeTiming("connection", steps, true);
+  const timing = await adminTimingHeader(request, shared, steps);
+  const link = String((env && env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com").replace(/\/$/, "") + "/app/tasks";
+  const pending = scheduleAfter(execCtx, async () => {
+    const deferred = {};
+    const auditStarted = performance.now();
+    await writeAudit(request, env, shared, { name: "owner" }, "fleet.deactivate", auth.license_id, "ok");
+    deferred.audit = Math.round(performance.now() - auditStarted);
+    const metricStarted = performance.now();
+    if (env && env.METRICS_PEPPER) {
+      await shared.insertMetric(buildMetric({
+        id: ulid(),
+        source_id: await hmacHex(env.METRICS_PEPPER, auth.license_id),
+        vendor: metricVendor(revoked.vendor),
+        plan: auth.plan_tier || "",
+        task_category: "ops",
+        stage: "deactivate",
+        status: "inactive",
+        version: versionFor(auth.channel),
+        internal: auth.internal ? 1 : 0,
+        created_at: new Date().toISOString(),
+        tool_latency_ms: steps.total,
+      }));
+    }
+    deferred.metrics = Math.round(performance.now() - metricStarted);
+    const doStarted = performance.now();
+    if (env && env.LICENSE_SILO) {
+      const siloId = env.LICENSE_SILO.idFromName(auth.license_id);
+      const stub = env.LICENSE_SILO.get(siloId);
+      await stub.fetch(new Request("https://silo.internal/connection-status", {
+        method: "POST",
+        body: JSON.stringify({
+          op: "connection-status",
+          license_id: auth.license_id,
+          plan_tier: auth.plan_tier,
+          channel: auth.channel,
+          internal: !!auth.internal,
+          wrapped_data_key: auth.wrapped_data_key || null,
+          dek_version: auth.dek_version || 1,
+          connection_id: revoked.connectionId,
+          vendor: revoked.vendor,
+          status: "inactive",
+        }),
+      }));
+    }
+    deferred.do = Math.round(performance.now() - doStarted);
+    logRevokeTiming("connection", deferred, false);
+  });
+  if (pending) await pending;
+  return rpc(id, {
+    content: [{ type: "text", text: formatToolText({
+      summary: "Deactivated " + revoked.vendor + ".",
+      link,
+      version,
+      elapsedMs: steps.total,
+    }) }],
+    isError: false,
+  }, null, 200, { timing });
 }
 
 function v1Json(data, status, options) {
@@ -965,9 +1133,10 @@ function v1Json(data, status, options) {
   };
   if (!admin) {
     headers["Access-Control-Allow-Origin"] = "*";
-    headers["Access-Control-Allow-Headers"] = "authorization, content-type, x-fleetly-key";
+    headers["Access-Control-Allow-Headers"] = "authorization, content-type, x-fleetly-key, x-admin-key";
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
   }
+  if (options && options.timing) headers["X-Fleetly-Timing"] = options.timing;
   return new Response(data == null ? null : JSON.stringify(data), {
     status: status || 200,
     headers,

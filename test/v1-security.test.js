@@ -1244,4 +1244,81 @@ describe("v1 security review", { concurrency: false }, () => {
     assert.equal(missing.ok, false);
     assert.equal(missing.broken_at, "audit_seal_missing");
   });
+
+  it("sends the deactivate response after the D1 and KV deny, then writes the audit", async () => {
+    const { env, shared } = await makeEnv();
+    const created = await register(env);
+    const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    const tokens = [];
+    for (let n = 0; n < 3; n++) {
+      const minted = await (await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/oauth/token", {
+        method: "POST",
+        headers: { authorization: "Bearer " + connectionKey },
+      }), env)).json();
+      tokens.push(minted.access_token);
+    }
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const orig = shared.audit.bind(shared);
+    shared.audit = (row) => gate.then(() => orig(row));
+    const pending = [];
+    const before = Number((await shared.db.all(
+      `SELECT COUNT(*) AS n FROM admin_audit WHERE action = 'fleet.deactivate'`,
+    ))[0].n);
+    const started = performance.now();
+    const res = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + KEY,
+        "x-admin-key": ADMIN_KEY,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "fleet", arguments: { action: "deactivate", vendor: "Claude" } },
+      }),
+    }), env, { waitUntil(promise) { pending.push(promise); } });
+    const elapsed = Math.round(performance.now() - started);
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.match(body.result.content[0].text, /Deactivated Claude/);
+    assert.match(res.headers.get("x-fleetly-timing") || "", /d1_batch=/);
+    assert.match(res.headers.get("x-fleetly-timing"), /kv_deny=/);
+    const keys = await shared.db.all(
+      `SELECT key_hash, kind, status FROM api_keys WHERE license_id = ? AND kind != 'license_key'`,
+      [created.license_id],
+    );
+    assert.equal(keys.length, 4);
+    assert.equal(keys.every(row => row.status === "retired"), true);
+    for (const row of keys) {
+      assert.equal(await env.LICENSES.get("deny:" + row.key_hash), "1");
+    }
+    assert.equal((await mcp(env, connectionKey, "tasks", { action: "list" })).status, 401);
+    for (const token of tokens) {
+      assert.equal((await mcp(env, token, "help", {})).status, 401);
+    }
+    const mid = Number((await shared.db.all(
+      `SELECT COUNT(*) AS n FROM admin_audit WHERE action = 'fleet.deactivate'`,
+    ))[0].n);
+    assert.equal(mid, before);
+    assert.ok(elapsed < 1000);
+    release();
+    await Promise.all(pending);
+    const after = Number((await shared.db.all(
+      `SELECT COUNT(*) AS n FROM admin_audit WHERE action = 'fleet.deactivate' AND result = 'ok'`,
+    ))[0].n);
+    assert.equal(after, before + 1);
+    const quiet = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + KEY },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: { name: "fleet", arguments: { action: "deactivate", vendor: "Nobody" } },
+      }),
+    }), env);
+    assert.equal(quiet.headers.get("x-fleetly-timing"), null);
+  });
 });

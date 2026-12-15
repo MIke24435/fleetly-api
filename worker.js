@@ -2263,7 +2263,7 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     if (request.method === "OPTIONS") {
-      if (isV1Path(path)) return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key) });
+      if (isV1Path(path)) return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key), ctx });
       return json(null, 204);
     }
 
@@ -2402,7 +2402,7 @@ export default {
     }
 
     if (isV1Path(path)) {
-      return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key) });
+      return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key), ctx });
     }
 
     return json({ ok: false, error: "not_found" }, 404);

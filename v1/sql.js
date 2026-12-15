@@ -80,6 +80,18 @@ export function asyncSql(sync) {
         for (const sql of statements) sync.run(sql);
       });
     },
+    async batch(statements) {
+      const out = [];
+      sync.transaction(() => {
+        for (const statement of statements) {
+          const sql = statement.sql || statement;
+          const params = statement.params || [];
+          if (/^\s*select\b/i.test(sql)) out.push({ results: sync.all(sql, params), changes: 0 });
+          else out.push({ results: [], changes: Number(sync.run(sql, params).changes || 0) });
+        }
+      });
+      return out;
+    },
   };
 }
 
@@ -110,6 +122,32 @@ export function sqlFromD1(db) {
         return;
       }
       for (const sql of statements) await this.run(sql);
+    },
+    // One D1 round trip. Each entry is { sql, params }. Selects return results.
+    async batch(statements) {
+      const prepared = statements.map(statement => {
+        const sql = statement.sql || statement;
+        const params = statement.params || [];
+        let prepared = db.prepare(sql);
+        const values = bind(params);
+        if (values.length) prepared = prepared.bind(...values);
+        return prepared;
+      });
+      if (typeof db.batch === "function") {
+        const results = await db.batch(prepared);
+        return results.map(res => ({
+          results: (res && res.results || []).map(plainRow),
+          changes: Number(res && res.meta && res.meta.changes || 0),
+        }));
+      }
+      const out = [];
+      for (const statement of statements) {
+        const sql = statement.sql || statement;
+        const params = statement.params || [];
+        if (/^\s*select\b/i.test(sql)) out.push({ results: await this.all(sql, params), changes: 0 });
+        else out.push({ results: [], changes: Number((await this.run(sql, params)).changes || 0) });
+      }
+      return out;
     },
   };
 }

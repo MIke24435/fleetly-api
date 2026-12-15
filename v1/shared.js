@@ -432,6 +432,63 @@ export function createShared(db, options) {
       );
     },
 
+    // One batch: entitlement, the connection, every active key and token on
+    // it, then the status change. No per-token round trip.
+    async revokeConnectionByVendor(licenseId, planTier, vendor) {
+      const name = String(vendor || "").trim();
+      const results = await db.batch([
+        {
+          sql: `SELECT enabled FROM plan_features WHERE feature_key = 'fleet.deactivate' AND plan_tier = ?`,
+          params: [planTier],
+        },
+        {
+          sql: `SELECT id, vendor FROM connections WHERE license_id = ? AND lower(vendor) = lower(?)`,
+          params: [licenseId, name],
+        },
+        {
+          sql: `SELECT key_hash, kind FROM api_keys
+                WHERE license_id = ? AND status = 'active'
+                  AND connection_id IN (
+                    SELECT id FROM connections WHERE license_id = ? AND lower(vendor) = lower(?)
+                  )`,
+          params: [licenseId, licenseId, name],
+        },
+        {
+          sql: `UPDATE api_keys SET status = 'retired'
+                WHERE license_id = ? AND status = 'active'
+                  AND connection_id IN (
+                    SELECT id FROM connections WHERE license_id = ? AND lower(vendor) = lower(?)
+                  )
+                  AND EXISTS (
+                    SELECT 1 FROM plan_features
+                    WHERE feature_key = 'fleet.deactivate' AND plan_tier = ? AND enabled = 1
+                  )`,
+          params: [licenseId, licenseId, name, planTier],
+        },
+        {
+          sql: `UPDATE connections SET status = 'inactive'
+                WHERE license_id = ? AND lower(vendor) = lower(?)
+                  AND EXISTS (
+                    SELECT 1 FROM plan_features
+                    WHERE feature_key = 'fleet.deactivate' AND plan_tier = ? AND enabled = 1
+                  )`,
+          params: [licenseId, name, planTier],
+        },
+      ]);
+      const enabled = !!(results[0].results[0] && Number(results[0].results[0].enabled) === 1);
+      const connection = results[1].results[0] || null;
+      const hashes = (results[2].results || []).map(row => row.key_hash).filter(Boolean);
+      if (!enabled) return { ok: false, error: "not_entitled", hashes: [] };
+      if (!connection) return { ok: false, error: "not_found", hashes: [] };
+      return {
+        ok: true,
+        hashes,
+        connectionId: connection.id,
+        vendor: connection.vendor,
+        retired: Number(results[3].changes || 0),
+      };
+    },
+
     async setLicenseStatus(licenseId, status) {
       await db.run(`UPDATE licenses SET status = ? WHERE id = ?`, [status, licenseId]);
       if (status !== "active") {
