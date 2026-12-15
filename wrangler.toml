@@ -65,6 +65,28 @@ simple = { limit = 5, period = 60 }
 [triggers]
 crons = ["0 */6 * * *", "* * * * *", "0 3 * * *"]
 
+# Pull-request previews run `wrangler preview`, which stops when this block
+# is missing. Keep production KV, D1, and R2 out of it. The license class
+# stays in the top-level export above.
+[previews.vars]
+FLEETLY_ENV = "preview"
+FLEETLY_PUBLIC_BASE = "https://mcp.fleetlybots.com"
+
+[[previews.ratelimits]]
+name = "RL_BEARER"
+namespace_id = "3001"
+simple = { limit = 60, period = 60 }
+
+[[previews.ratelimits]]
+name = "RL_ADMIN"
+namespace_id = "3002"
+simple = { limit = 10, period = 60 }
+
+[[previews.ratelimits]]
+name = "RL_OAUTH"
+namespace_id = "3003"
+simple = { limit = 5, period = 60 }
+
 # Internal QA. Separate Worker name, so its D1 and Durable Object namespace
 # are not the production ones. Replace the placeholder ids before
 # `wrangler deploy --env staging`. Do not point these at production ids.

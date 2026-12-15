@@ -601,6 +601,8 @@ describe("v1 security review", { concurrency: false }, () => {
     assert.equal(toml.includes(MASTER), false);
     assert.match(toml, /wrangler secret put DATA_KEY_MASTER --env staging/);
     assert.match(toml, /staging\.mcp\.fleetlybots\.com/);
+    assert.match(toml, /\[previews\.vars\]/);
+    assert.match(toml, /FLEETLY_ENV = "preview"/);
     assert.match(toml, /\[exports\.LicenseSilo\]/);
     assert.match(toml, /storage = "sqlite"/);
     assert.equal(toml.includes("new_sqlite_classes"), false);
