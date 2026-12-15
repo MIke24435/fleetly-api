@@ -38,6 +38,9 @@ function memoryKv() {
     async put(key, value) {
       store.set(key, String(value));
     },
+    async delete(key) {
+      store.delete(key);
+    },
   };
 }
 
@@ -889,6 +892,7 @@ describe("licensing hardening", { concurrency: false }, () => {
       owns_template: false,
     })));
     await kv.put("license-customer:cus_sub", key);
+    await kv.put("stripe-subscription:sub_member", JSON.stringify({ key: key, product: "membership" }));
     const emails = [];
     const env = testEnv(kv, {
       fetch: async (url, init) => {
@@ -900,7 +904,7 @@ describe("licensing hardening", { concurrency: false }, () => {
       id: "evt_past",
       livemode: true,
       type: "customer.subscription.updated",
-      data: { object: { customer: "cus_sub", status: "past_due" } },
+      data: { object: { id: "sub_member", customer: "cus_sub", status: "past_due" } },
     }, LIVE_SECRET);
     assert.equal((await past.json()).membership_dropped, true);
     let rec = await kv.get("license:" + key, "json");
@@ -914,7 +918,7 @@ describe("licensing hardening", { concurrency: false }, () => {
       id: "evt_back",
       livemode: true,
       type: "customer.subscription.updated",
-      data: { object: { customer: "cus_sub", status: "active" } },
+      data: { object: { id: "sub_member", customer: "cus_sub", status: "active" } },
     }, LIVE_SECRET);
     assert.equal((await back.json()).membership_restored, true);
     assert.equal((await kv.get("license:" + key, "json")).plan, "membership");
@@ -923,7 +927,7 @@ describe("licensing hardening", { concurrency: false }, () => {
       id: "evt_unpaid",
       livemode: true,
       type: "customer.subscription.updated",
-      data: { object: { customer: "cus_sub", status: "unpaid" } },
+      data: { object: { id: "sub_member", customer: "cus_sub", status: "unpaid" } },
     }, LIVE_SECRET);
     assert.equal((await unpaid.json()).membership_dropped, true);
 
@@ -937,7 +941,7 @@ describe("licensing hardening", { concurrency: false }, () => {
       id: "evt_deleted",
       livemode: true,
       type: "customer.subscription.deleted",
-      data: { object: { customer: "cus_sub", status: "canceled" } },
+      data: { object: { id: "sub_member", customer: "cus_sub", status: "canceled" } },
     }, LIVE_SECRET);
     assert.equal(ended.status, 200);
     rec = await kv.get("license:" + key, "json");
@@ -955,7 +959,7 @@ describe("licensing hardening", { concurrency: false }, () => {
       id: "evt_sched",
       livemode: true,
       type: "customer.subscription.updated",
-      data: { object: { customer: "cus_sub", status: "active", cancel_at_period_end: true, cancel_at: 1790000000 } },
+      data: { object: { id: "sub_member", customer: "cus_sub", status: "active", cancel_at_period_end: true, cancel_at: 1790000000 } },
     }, LIVE_SECRET);
     assert.equal((await kv.get("license:" + key, "json")).plan, "membership");
     assert.equal(emails[0].subject, "Your Fleetly Updates & Support is cancelled");
@@ -1944,12 +1948,14 @@ describe("licensing hardening", { concurrency: false }, () => {
     const checkout = await postWebhook(env, regionCheckout({
       event: { id: "evt_keep_region", livemode: false },
       id: "cs_keep_region",
-      payment_intent: "pi_owned",
+      payment_intent: "pi_fresh",
       customer: "cus_keep",
       customer_details: { email: "keep2@example.com", name: "Keep", address: { country: "US" } },
     }), TEST_SECRET);
     assert.equal((await checkout.json()).refused, "region");
     assert.equal((await kv.get("test:stripe-payment:pi_owned", "json")).key, "FL-KEEP2-BBBB");
+    assert.equal((await kv.get("test:stripe-payment:pi_fresh", "json")).product, "region_refusal");
+    assert.equal(await kv.get("test:stripe-customer-region:cus_keep"), null);
     const refund = await postWebhook(env, {
       id: "evt_keep_refund",
       livemode: false,
@@ -1961,8 +1967,225 @@ describe("licensing hardening", { concurrency: false }, () => {
         refunded: true,
       } },
     }, TEST_SECRET);
-    assert.equal((await refund.json()).ignored, "region_refusal");
+    assert.equal((await refund.json()).reason, "no_mapping");
     assert.equal((await kv.get("test:license:FL-KEEP2-BBBB", "json")).status, "active");
+  });
+
+  it("revokes a later legitimate purchase after a refused checkout, even without a payment intent", async () => {
+    const kv = memoryKv();
+    const env = testEnv(kv, {
+      STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+      STRIPE_UPDATES_PRICE_ID_TEST: "price_test_8",
+      fetch: async (url, init) => {
+        const u = String(url);
+        if (u.includes("/v1/invoices/in_legit")) {
+          return new Response(JSON.stringify({ id: "in_legit", subscription: "sub_legit" }), { status: 200 });
+        }
+        if (u.includes("/v1/refunds")) {
+          return new Response(JSON.stringify({ id: "re_refused", status: "succeeded" }), { status: 200 });
+        }
+        if (u.includes("/v1/payment_intents/")) {
+          return new Response(JSON.stringify({ id: "pi_legit", payment_method: "pm_legit" }), { status: 200 });
+        }
+        if (u.includes("/v1/payment_methods/")) {
+          return new Response(JSON.stringify({ id: "pm_legit", card: { country: "US" } }), { status: 200 });
+        }
+        if (u.includes("api.resend.com")) return new Response("{}", { status: 200 });
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const refused = await postWebhook(env, regionCheckout({
+      event: { id: "evt_same_refused", livemode: false },
+      id: "cs_same_refused",
+      payment_intent: "pi_refused",
+      customer: "cus_same",
+      customer_details: { email: "same@example.com", name: "Same", address: { country: "DE" } },
+    }), TEST_SECRET);
+    assert.equal((await refused.json()).refused, "region");
+    assert.equal(await kv.get("test:stripe-customer-region:cus_same"), null);
+
+    const legit = await postWebhook(env, regionCheckout({
+      event: { id: "evt_same_legit", livemode: false },
+      id: "cs_same_legit",
+      payment_intent: "pi_legit",
+      invoice: "in_legit",
+      subscription: "sub_legit",
+      mode: "subscription",
+      customer: "cus_same",
+      customer_details: { email: "same@example.com", name: "Same", address: { country: "US" } },
+    }), TEST_SECRET);
+    assert.equal((await legit.json()).issued, true);
+    const key = await kv.get("test:license-email:same@example.com");
+    assert.match(key, /^FL-/);
+    assert.equal(await kv.get("test:stripe-customer-region:cus_same"), null);
+    // The invoice row is removed so the refund has to follow invoice → subscription.
+    kv.store.delete("test:stripe-invoice:in_legit");
+
+    const refusedRefund = await postWebhook(env, {
+      id: "evt_same_refused_refund",
+      livemode: false,
+      type: "charge.refunded",
+      data: { object: {
+        id: "ch_refused",
+        payment_intent: "pi_refused",
+        customer: "cus_same",
+        amount: 4900,
+        amount_refunded: 4900,
+        refunded: true,
+      } },
+    }, TEST_SECRET);
+    assert.equal((await refusedRefund.json()).ignored, "region_refusal");
+    assert.equal((await kv.get("test:license:" + key, "json")).status, "active");
+
+    const legitRefund = await postWebhook(env, {
+      id: "evt_same_legit_refund",
+      livemode: false,
+      type: "charge.refunded",
+      data: { object: {
+        id: "ch_legit",
+        customer: "cus_same",
+        invoice: "in_legit",
+        amount: 4900,
+        amount_refunded: 4900,
+        refunded: true,
+      } },
+    }, TEST_SECRET);
+    assert.equal((await legitRefund.json()).revoked, true);
+    assert.equal((await kv.get("test:license:" + key, "json")).status, "revoked");
+  });
+
+  it("does not dispute a license from the customer or email alone", async () => {
+    const logs = [];
+    const orig = console.warn;
+    console.warn = (line) => logs.push(String(line));
+    try {
+      const kv = memoryKv();
+      const key = "FL-DISP0-KEEP";
+      await kv.put("license:" + key, JSON.stringify(activeRecord({
+        email: "disp@example.com",
+        stripe_customer: "cus_disp",
+        stripe_payment_intent: "pi_disp_real",
+        status: "active",
+      })));
+      await kv.put("license-customer:cus_disp", key);
+      await kv.put("license-email:disp@example.com", key);
+      const env = testEnv(kv);
+      const res = await postWebhook(env, {
+        id: "evt_disp_unmatched",
+        livemode: true,
+        type: "charge.dispute.created",
+        data: { object: {
+          id: "dp_abcdef",
+          customer: "cus_disp",
+          billing_details: { email: "disp@example.com" },
+        } },
+      }, LIVE_SECRET);
+      assert.equal((await res.json()).ignored, "unmatched_event");
+      assert.equal((await kv.get("license:" + key, "json")).status, "active");
+      const alert = logs.map(parseLog).find(row => row && row.event === "unmatched_event");
+      assert.equal(alert.type, "charge.dispute.created");
+      assert.equal(alert.id, "abcdef");
+      assert.equal(JSON.stringify(alert).includes("dp_abcdef"), false);
+    } finally {
+      console.warn = orig;
+    }
+  });
+
+  it("does not apply an unmatched subscription.created to an existing license", async () => {
+    const logs = [];
+    const orig = console.warn;
+    console.warn = (line) => logs.push(String(line));
+    try {
+      const kv = memoryKv();
+      const key = "FL-SUBC0-KEEP";
+      await kv.put("test:license:" + key, JSON.stringify(activeRecord({
+        plan: "template",
+        stripe_customer: "cus_subc",
+        status: "active",
+      })));
+      await kv.put("test:license-customer:cus_subc", key);
+      const env = testEnv(kv);
+      const res = await postWebhook(env, {
+        id: "evt_sub_created_unmatched",
+        livemode: false,
+        type: "customer.subscription.created",
+        data: { object: {
+          id: "sub_nomatch1",
+          customer: "cus_subc",
+          schedule: "sub_sched_other",
+          status: "active",
+        } },
+      }, TEST_SECRET);
+      assert.equal((await res.json()).ignored, "unmatched_event");
+      assert.equal((await kv.get("test:license:" + key, "json")).plan, "template");
+      const alert = logs.map(parseLog).find(row => row && row.event === "unmatched_event");
+      assert.equal(alert.type, "customer.subscription.created");
+      assert.equal(alert.id, "match1");
+    } finally {
+      console.warn = orig;
+    }
+  });
+
+  it("does not apply an unmatched subscription.updated to an existing license", async () => {
+    const logs = [];
+    const orig = console.warn;
+    console.warn = (line) => logs.push(String(line));
+    try {
+      const kv = memoryKv();
+      const key = "FL-SUBU0-KEEP";
+      await kv.put("license:" + key, JSON.stringify(activeRecord({
+        plan: "membership",
+        stripe_customer: "cus_subu",
+        status: "active",
+      })));
+      await kv.put("license-customer:cus_subu", key);
+      const env = testEnv(kv);
+      const res = await postWebhook(env, {
+        id: "evt_sub_updated_unmatched",
+        livemode: true,
+        type: "customer.subscription.updated",
+        data: { object: { id: "sub_nomatch2", customer: "cus_subu", status: "past_due" } },
+      }, LIVE_SECRET);
+      assert.equal((await res.json()).ignored, "unmatched_event");
+      assert.equal((await kv.get("license:" + key, "json")).plan, "membership");
+      const alert = logs.map(parseLog).find(row => row && row.event === "unmatched_event");
+      assert.equal(alert.type, "customer.subscription.updated");
+      assert.equal(alert.id, "match2");
+    } finally {
+      console.warn = orig;
+    }
+  });
+
+  it("does not apply an unmatched subscription.deleted to an existing license", async () => {
+    const logs = [];
+    const orig = console.warn;
+    console.warn = (line) => logs.push(String(line));
+    try {
+      const kv = memoryKv();
+      const key = "FL-SUBD0-KEEP";
+      await kv.put("license:" + key, JSON.stringify(activeRecord({
+        plan: "membership",
+        stripe_customer: "cus_subd",
+        status: "active",
+      })));
+      await kv.put("license-customer:cus_subd", key);
+      const env = testEnv(kv);
+      const res = await postWebhook(env, {
+        id: "evt_sub_deleted_unmatched",
+        livemode: true,
+        type: "customer.subscription.deleted",
+        data: { object: { id: "sub_nomatch3", customer: "cus_subd", status: "canceled" } },
+      }, LIVE_SECRET);
+      assert.equal((await res.json()).ignored, "unmatched_event");
+      const rec = await kv.get("license:" + key, "json");
+      assert.equal(rec.plan, "membership");
+      assert.equal(rec.status, "active");
+      const alert = logs.map(parseLog).find(row => row && row.event === "unmatched_event");
+      assert.equal(alert.type, "customer.subscription.deleted");
+      assert.equal(alert.id, "match3");
+    } finally {
+      console.warn = orig;
+    }
   });
 });
 
