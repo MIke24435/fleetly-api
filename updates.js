@@ -11,10 +11,16 @@ export const REGISTRY_DB_MISMATCH = "4d266c58-4d6d-447f-a72b-0a29d80b3a27";
 
 export const MEMBERSHIP_WINDOW_DAYS = 182;
 
-export const UPDATE_BEGIN = "=== BEGIN FLEETLY UPDATE v1 ===";
-export const UPDATE_END = "=== END FLEETLY UPDATE v1 ===";
+// Bare address. The apply-update skill rejects a display name.
+export const UPDATES_FROM = "updates@fleetlybots.com";
 
-export const UPDATES_FROM = "Fleetly Updates <updates@fleetlybots.com>";
+// Receipts the buyer's bot sends after applying. The skill uses only this
+// address and will not guess one.
+export const UPDATES_RECEIPTS_TO = "fleetly+receipts@mail.grokbot.com";
+
+// The buyer's bot stops reading an email at 50,000 characters. Stay under
+// that, including the note line and the JSON wrapper.
+export const UPDATE_EMAIL_MAX_CHARS = 40000;
 
 // Seeded skills are stored under API slugs. Emails must use the template
 // trigger the buyer actually types. The registry Trigger field wins when
@@ -65,10 +71,6 @@ export function entitlementCutoff(purchased) {
 
 export function licenseEnding(key) {
   return String(key || "").slice(-4);
-}
-
-export function membershipStatus(plan) {
-  return plan === "membership" ? "active" : "none";
 }
 
 export function licenseIsActive(lic) {
@@ -359,11 +361,58 @@ export function nextVersionMap(previous, items) {
   return map;
 }
 
-export function subjectLine(updateId, items) {
-  const list = items || [];
-  const n = list.length;
-  const m = list.filter(item => item.membership_required).length;
-  return "[Fleetly Update] " + updateId + " · " + n + " changes, " + m + " membership-required";
+export function licenseLast5(key) {
+  return String(key || "").slice(-5);
+}
+
+// X.Y or X.Y.Z, optional leading v. Content hashes and other labels are not
+// Fleetly versions and do not take part in the bump.
+export function parseFleetlyVersion(value) {
+  const m = String(value == null ? "" : value).trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?$/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3] || 0)];
+}
+
+function cmpFleetlyVersion(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+// The version apply-update stamps on every row it replaces. It has to be
+// higher than any version already on a skill, including the version this
+// sender stamped last time, or the bot treats the row as not older and
+// will not apply.
+export function nextFleetlyVersion(versions) {
+  let best = null;
+  for (const value of versions || []) {
+    const parsed = parseFleetlyVersion(value);
+    if (!parsed) continue;
+    if (!best || cmpFleetlyVersion(parsed, best) > 0) best = parsed;
+  }
+  if (!best) return "1.0.0";
+  return best[0] + "." + best[1] + "." + (best[2] + 1);
+}
+
+export function subjectLine(updateId, version) {
+  return "[Fleetly Update v" + version + "] " + updateId;
+}
+
+const APPLY_UPDATE_TRIGGER = "apply update";
+
+export function isApplyUpdateItem(item) {
+  const trigger = item && (item.trigger || item.match) || "";
+  const normalized = String(trigger).trim().toLowerCase().replace(/:$/, "").replace(/\s+/g, " ");
+  if (normalized === APPLY_UPDATE_TRIGGER) return true;
+  const key = String((item && item.storageKey) || "");
+  return key === "skill:apply-update";
+}
+
+function emailAction(action) {
+  if (action === "update") return "replace";
+  if (action === "deprecate") return "retire";
+  return action;
 }
 
 export function formatUpdateId(date, seq) {
@@ -371,43 +420,25 @@ export function formatUpdateId(date, seq) {
   return "FU-" + ymd + "-" + String(seq).padStart(2, "0");
 }
 
-function publicItem(item) {
-  const out = {
-    type: item.type,
-    match: item.match,
-    action: item.action,
-    old_version: item.old_version,
-    new_version: item.new_version,
-    membership_required: !!item.membership_required,
+function publicChange(item) {
+  const gated = !!item.membership_required;
+  const action = emailAction(item.action);
+  const retiring = action === "retire";
+  // Gated skills stay in the list so the buyer sees them, but the
+  // instructions that would install the skill are not included.
+  const instructions = gated || retiring
+    ? ""
+    : (item.text == null ? (item.instructions == null ? "" : item.instructions) : item.text);
+  const change = {
+    action: action,
+    trigger: String(item.trigger || item.match || ""),
+    instructions: instructions,
+    version: String(item.version || item.new_version || item.old_version || ""),
+    membership_required: gated,
   };
-  if (item.membership_required) {
-    out.note = MEMBERSHIP_REQUIRED_NOTE;
-  } else if (item.action !== "deprecate") {
-    out.text = item.text == null ? "" : item.text;
-  }
-  return out;
-}
-
-function humanLine(item) {
-  const kind = item.type === "kb" ? "kb" : "skill";
-  const name = JSON.stringify(String(item.match));
-  if (item.membership_required) {
-    return "- add " + kind + " " + name + " → " + item.new_version + " — " + MEMBERSHIP_REQUIRED_NOTE;
-  }
-  if (item.action === "deprecate") {
-    return "- deprecate " + kind + " " + name + " " + item.old_version + " → retired";
-  }
-  if (item.action === "update") {
-    return "- update " + kind + " " + name + " " + item.old_version + " → " + item.new_version;
-  }
-  return "- add " + kind + " " + name + " → " + item.new_version;
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  if (item.type) change.type = item.type;
+  if (gated) change.note = MEMBERSHIP_REQUIRED_NOTE;
+  return change;
 }
 
 export class LicenseKeyLeakError extends Error {
@@ -418,75 +449,140 @@ export class LicenseKeyLeakError extends Error {
   }
 }
 
+export class UpdateTooLargeError extends Error {
+  constructor(trigger, length) {
+    super("a single update change exceeds " + UPDATE_EMAIL_MAX_CHARS
+      + " characters (" + length + "): " + trigger);
+    this.name = "UpdateTooLargeError";
+    this.code = "change_too_large";
+    this.trigger = trigger;
+    this.length = length;
+  }
+}
+
+function fleetlyVersionFor(opts, items) {
+  if (opts.fleetlyUpdate) return String(opts.fleetlyUpdate);
+  const versions = [];
+  for (const item of items) {
+    versions.push(item.version, item.new_version, item.old_version);
+  }
+  return nextFleetlyVersion(versions);
+}
+
+function noteLine(updateId, count) {
+  return "Fleetly skill update " + updateId + ": " + count + " skills updated.";
+}
+
 export function renderUpdateEmail(opts) {
   const items = opts.items || [];
-  const ending = licenseEnding(opts.licenseKey);
-  const membership = membershipStatus(opts.plan);
-  const n = items.length;
-  const m = items.filter(item => item.membership_required).length;
-  const header = [
-    "Product: Fleetly",
-    "Update: " + opts.updateId,
-    "Date: " + opts.date,
-    "Key ending: " + ending,
-    "Membership: " + membership,
-    "Changes: " + n,
-    "Membership-required: " + m,
-  ].join("\n");
-  const summary = items.length ? items.map(humanLine).join("\n") : "No changes.";
-  const machine = JSON.stringify({
-    v: 1,
+  const changes = items.map(publicChange);
+  const count = changes.length;
+  const version = fleetlyVersionFor(opts, items);
+  const last5 = licenseLast5(opts.licenseKey);
+  const payload = {
+    fleetly_update: version,
     update_id: opts.updateId,
-    date: opts.date,
-    product: "Fleetly",
-    license_ending: ending,
-    membership: membership,
-    changes: n,
-    membership_required: m,
-    items: items.map(publicItem),
-  }, null, 2);
-  const unsub = opts.unsubscribeUrl
-    ? "To stop these Fleetly update emails, open " + opts.unsubscribeUrl
-    : "To stop these Fleetly update emails, use the unsubscribe link from Fleetly.";
-  const text = [
-    header,
-    "",
-    summary,
-    "",
-    "Unedited rows apply on their own. Customized rows stay as you left them.",
-    "",
-    UPDATE_BEGIN,
-    machine,
-    UPDATE_END,
-    "",
-    unsub,
-    "",
-  ].join("\n");
-  const html = "<pre style=\"font-family:ui-monospace,monospace;white-space:pre-wrap\">"
-    + escapeHtml(text) + "</pre>";
+    count: count,
+    license_last5: last5,
+  };
+  const receipts = opts.receiptsTo == null ? UPDATES_RECEIPTS_TO : opts.receiptsTo;
+  if (receipts) payload.receipts_to = receipts;
+  payload.changes = changes;
+  const text = noteLine(opts.updateId, count) + "\n\n" + JSON.stringify(payload);
   const key = String(opts.licenseKey || "");
-  if (key.length > 4 && (text.includes(key) || html.includes(key))) {
-    throw new LicenseKeyLeakError();
-  }
+  if (key.length > 5 && text.includes(key)) throw new LicenseKeyLeakError();
   return {
-    subject: subjectLine(opts.updateId, items),
+    subject: subjectLine(opts.updateId, version),
     text: text,
-    html: html,
-    license_ending: ending,
+    license_ending: licenseEnding(opts.licenseKey),
+    license_last5: last5,
+    fleetly_update: version,
   };
 }
 
-export function parseMachineBlock(text) {
-  // Markers are whole lines. Item text is JSON, so a copy of either marker
-  // inside an instruction stays on the JSON line and does not close the block.
-  const lines = String(text || "").split("\n");
-  const start = lines.indexOf(UPDATE_BEGIN);
-  let end = -1;
-  for (let i = lines.length - 1; i > start; i--) {
-    if (lines[i] === UPDATE_END) { end = i; break; }
+// One note line, a blank line, then one JSON object. Instruction text is
+// inside the JSON string, so a blank line in a skill does not split the body.
+export function parseUpdateBody(text) {
+  const raw = String(text || "").replace(/\r\n/g, "\n").trim();
+  const sep = raw.indexOf("\n\n");
+  if (sep < 0) return null;
+  const note = raw.slice(0, sep);
+  if (note.includes("\n")) return null;
+  return JSON.parse(raw.slice(sep + 2).trim());
+}
+
+// Same-width stand-in so packing measures the body the real id will produce.
+const PROBE_UPDATE_ID = "FU-00000000-00";
+
+function renderedLength(group, opts, updateId) {
+  return renderUpdateEmail({
+    updateId: updateId || PROBE_UPDATE_ID,
+    licenseKey: opts.licenseKey,
+    fleetlyUpdate: opts.fleetlyUpdate,
+    receiptsTo: opts.receiptsTo,
+    items: group,
+  }).text.length;
+}
+
+// Pack changes into bodies of at most UPDATE_EMAIL_MAX_CHARS. The apply
+// update skill is held for the last email so the bot parses every part
+// with the skill it already has.
+export function splitUpdateItems(items, opts) {
+  const list = items || [];
+  const options = opts || {};
+  const rest = [];
+  const pinned = [];
+  for (const item of list) {
+    if (isApplyUpdateItem(item)) pinned.push(item);
+    else rest.push(item);
   }
-  if (start < 0 || end < 0) return null;
-  return JSON.parse(lines.slice(start + 1, end).join("\n"));
+  const version = options.fleetlyUpdate || fleetlyVersionFor(options, list);
+  const measureOpts = {
+    licenseKey: options.licenseKey,
+    fleetlyUpdate: version,
+    receiptsTo: options.receiptsTo,
+  };
+
+  function assertGroupFits(group, label) {
+    if (!group.length) return;
+    const length = renderedLength(group, measureOpts);
+    if (length > UPDATE_EMAIL_MAX_CHARS) {
+      throw new UpdateTooLargeError(label, length);
+    }
+  }
+
+  for (const item of rest) assertGroupFits([item], String(item.match || item.trigger || ""));
+  for (const item of pinned) assertGroupFits([item], String(item.match || item.trigger || "apply update"));
+  assertGroupFits(pinned, "apply update");
+
+  const groups = [];
+  let current = [];
+  for (const item of rest) {
+    if (!current.length) {
+      current = [item];
+      continue;
+    }
+    const length = renderedLength(current.concat([item]), measureOpts);
+    if (length > UPDATE_EMAIL_MAX_CHARS) {
+      groups.push(current);
+      current = [item];
+    } else {
+      current.push(item);
+    }
+  }
+
+  if (pinned.length) {
+    const trial = current.concat(pinned);
+    const length = current.length ? renderedLength(trial, measureOpts) : 0;
+    if (!current.length || length <= UPDATE_EMAIL_MAX_CHARS) {
+      current = trial;
+    } else {
+      groups.push(current);
+      current = pinned.slice();
+    }
+  }
+  if (current.length) groups.push(current);
+  return groups;
 }
 
 export function makeUnsubToken() {

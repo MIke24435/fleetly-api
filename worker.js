@@ -19,18 +19,22 @@ import {
 } from "./licensing.js";
 
 import {
-  MEMBERSHIP_REQUIRED_NOTE,
   REGISTRY_DB_MISMATCH,
   REGISTRY_QUERY_DB,
+  UPDATE_EMAIL_MAX_CHARS,
   UPDATES_FROM,
-  UPDATE_BEGIN,
+  UPDATES_RECEIPTS_TO,
+  LicenseKeyLeakError,
+  UpdateTooLargeError,
   diffForLicense,
   formatUpdateId,
   isMembershipGated,
   contentVersion,
   kbFromContentPage,
   makeUnsubToken,
+  nextFleetlyVersion,
   nextVersionMap,
+  splitUpdateItems,
   preservedAddedDate,
   renderUpdateEmail,
   skillFromRegistryPage,
@@ -1762,17 +1766,21 @@ async function loadUpdateCatalog(env) {
   return items;
 }
 
-async function peekUpdateId(env, date) {
+async function peekUpdateIds(env, date, count) {
   const ymd = date.replace(/-/g, "");
-  const n = parseInt(await env.LICENSES.get("updates-seq:" + ymd) || "0", 10) + 1;
-  return formatUpdateId(date, n);
+  const start = parseInt(await env.LICENSES.get("updates-seq:" + ymd) || "0", 10);
+  const ids = [];
+  for (let i = 1; i <= count; i++) ids.push(formatUpdateId(date, start + i));
+  return ids;
 }
 
-async function reserveUpdateId(env, date) {
+async function reserveUpdateIds(env, date, count) {
+  const ids = await peekUpdateIds(env, date, count);
+  if (!count) return ids;
   const ymd = date.replace(/-/g, "");
-  const n = parseInt(await env.LICENSES.get("updates-seq:" + ymd) || "0", 10) + 1;
-  await env.LICENSES.put("updates-seq:" + ymd, String(n));
-  return formatUpdateId(date, n);
+  const start = parseInt(await env.LICENSES.get("updates-seq:" + ymd) || "0", 10);
+  await env.LICENSES.put("updates-seq:" + ymd, String(start + count));
+  return ids;
 }
 
 async function ensureUnsubToken(env, key, lic, testMode) {
@@ -1792,7 +1800,6 @@ async function sendUpdateEmail(env, to, rendered, unsubscribeUrl) {
     to: [to],
     subject: rendered.subject,
     text: rendered.text,
-    html: rendered.html,
   };
   if (unsubscribeUrl) {
     payload.headers = { "List-Unsubscribe": "<" + unsubscribeUrl + ">" };
@@ -2018,72 +2025,165 @@ async function runUpdates(env, options) {
     return { ok: false, error: "not_configured", dry_run: false, status: 503 };
   }
 
-  let updateId = null;
-  if (pending.length) {
-    updateId = dryRun ? await peekUpdateId(env, date) : await reserveUpdateId(env, date);
+  const storedVersion = await env.LICENSES.get("updates-release-version") || "";
+  const fleetlyUpdate = nextFleetlyVersion(
+    catalog.map(row => row.version).concat(storedVersion ? [storedVersion] : [])
+  );
+  const receiptsTo = (env && env.UPDATES_RECEIPTS_TO) || UPDATES_RECEIPTS_TO;
+
+  const planned = [];
+  for (const row of pending) {
+    const ending = licenseEnding(row.key);
+    let groups;
+    try {
+      groups = splitUpdateItems(row.items, {
+        licenseKey: row.key,
+        fleetlyUpdate: fleetlyUpdate,
+        receiptsTo: receiptsTo,
+      });
+    } catch (e) {
+      if (e instanceof UpdateTooLargeError || (e && e.code === "change_too_large")) {
+        return {
+          ok: false,
+          error: "change_too_large",
+          message: e.message,
+          trigger: e.trigger,
+          length: e.length,
+          dry_run: dryRun,
+          status: 400,
+        };
+      }
+      if (e instanceof LicenseKeyLeakError || (e && e.code === "license_key_leak")) {
+        skipped.push({ license_ending: ending, reason: "render_blocked" });
+        continue;
+      }
+      throw e;
+    }
+    planned.push({ row: row, groups: groups });
   }
 
+  const partCount = planned.reduce((n, plan) => n + plan.groups.length, 0);
+  const updateIds = partCount
+    ? (dryRun ? await peekUpdateIds(env, date, partCount) : await reserveUpdateIds(env, date, partCount))
+    : [];
+
   const emails = [];
-  for (const row of pending) {
+  let idCursor = 0;
+  let anySent = false;
+  for (const plan of planned) {
+    const row = plan.row;
     const ending = licenseEnding(row.key);
     let token = row.lic.updates_unsub_token || "";
     if (!token && !dryRun) token = await ensureUnsubToken(env, row.key, row.lic, row.test);
     const unsubscribeUrl = token
       ? updatesBase(env) + "/api/updates/unsubscribe?token=" + encodeURIComponent(token)
       : "";
-    let rendered;
-    try {
-      rendered = renderUpdateEmail({
-        updateId: updateId,
-        date: date,
-        licenseKey: row.key,
-        plan: row.lic.plan,
-        items: row.items,
-        unsubscribeUrl: unsubscribeUrl,
-      });
-    } catch (e) {
-      skipped.push({ license_ending: ending, reason: "render_blocked" });
-      continue;
+    const partIds = [];
+    const renderedParts = [];
+    let renderFailed = false;
+    for (const group of plan.groups) {
+      const updateId = updateIds[idCursor++];
+      partIds.push(updateId);
+      let rendered;
+      try {
+        rendered = renderUpdateEmail({
+          updateId: updateId,
+          licenseKey: row.key,
+          fleetlyUpdate: fleetlyUpdate,
+          receiptsTo: receiptsTo,
+          items: group,
+        });
+      } catch (e) {
+        if (e instanceof LicenseKeyLeakError || (e && e.code === "license_key_leak")) {
+          skipped.push({ license_ending: ending, reason: "render_blocked" });
+          renderFailed = true;
+          break;
+        }
+        throw e;
+      }
+      if (rendered.text.length > UPDATE_EMAIL_MAX_CHARS) {
+        return {
+          ok: false,
+          error: "change_too_large",
+          message: "rendered update email exceeds " + UPDATE_EMAIL_MAX_CHARS + " characters",
+          length: rendered.text.length,
+          dry_run: dryRun,
+          status: 400,
+        };
+      }
+      renderedParts.push(rendered);
     }
-    const preview = {
-      to: row.to,
-      subject: rendered.subject,
-      text: rendered.text,
-      html: rendered.html,
-      license_ending: rendered.license_ending,
-      changes: row.items.length,
-      membership_required: row.items.filter(item => item.membership_required).length,
-    };
+    if (renderFailed) continue;
+
     if (dryRun) {
-      preview.dry_run = true;
-      emails.push(preview);
+      for (let i = 0; i < renderedParts.length; i++) {
+        const rendered = renderedParts[i];
+        emails.push({
+          to: row.to,
+          subject: rendered.subject,
+          text: rendered.text,
+          license_ending: rendered.license_ending,
+          update_id: partIds[i],
+          changes: plan.groups[i].length,
+          membership_required: plan.groups[i].filter(item => item.membership_required).length,
+          dry_run: true,
+        });
+      }
       continue;
     }
-    let result;
-    try {
-      result = await sendUpdateEmail(env, row.to, rendered, unsubscribeUrl);
-    } catch (e) {
-      skipped.push({ license_ending: ending, reason: "send_failed" });
-      continue;
+
+    let sendFailed = false;
+    for (let i = 0; i < renderedParts.length; i++) {
+      const rendered = renderedParts[i];
+      let result;
+      try {
+        result = await sendUpdateEmail(env, row.to, rendered, unsubscribeUrl);
+      } catch (e) {
+        skipped.push({ license_ending: ending, reason: "send_failed", update_id: partIds[i] });
+        sendFailed = true;
+        break;
+      }
+      if (!result.sent) {
+        skipped.push({
+          license_ending: ending,
+          reason: "send_failed",
+          status: result.status,
+          update_id: partIds[i],
+        });
+        sendFailed = true;
+        break;
+      }
+      emails.push({
+        to: row.to,
+        subject: rendered.subject,
+        text: rendered.text,
+        license_ending: rendered.license_ending,
+        update_id: partIds[i],
+        changes: plan.groups[i].length,
+        membership_required: plan.groups[i].filter(item => item.membership_required).length,
+        dry_run: false,
+        sent: true,
+      });
     }
-    if (!result.sent) {
-      skipped.push({ license_ending: ending, reason: "send_failed", status: result.status });
-      continue;
-    }
+    if (sendFailed) continue;
+    anySent = true;
     await env.LICENSES.put(row.sentKey, JSON.stringify({
-      update_id: updateId,
+      update_id: partIds[partIds.length - 1],
+      update_ids: partIds,
       sent_at: new Date().toISOString(),
+      fleetly_update: fleetlyUpdate,
       versions: nextVersionMap(row.sent.versions || {}, row.items),
     }));
-    preview.dry_run = false;
-    preview.sent = true;
-    emails.push(preview);
   }
+
+  if (anySent) await env.LICENSES.put("updates-release-version", fleetlyUpdate);
 
   return {
     ok: true,
     dry_run: dryRun,
-    update_id: updateId,
+    update_id: updateIds[0] || null,
+    update_ids: updateIds,
+    fleetly_update: partCount ? fleetlyUpdate : null,
     date: date,
     sent: emails.filter(email => email.sent).length,
     emails: emails,

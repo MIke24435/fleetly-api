@@ -5,8 +5,10 @@ import {
   MEMBERSHIP_REQUIRED_NOTE,
   REGISTRY_DB_MISMATCH,
   REGISTRY_QUERY_DB,
-  UPDATE_BEGIN,
-  UPDATE_END,
+  UPDATE_EMAIL_MAX_CHARS,
+  UPDATES_FROM,
+  UPDATES_RECEIPTS_TO,
+  UpdateTooLargeError,
   contentVersion,
   diffForLicense,
   entitlementCutoff,
@@ -14,9 +16,12 @@ import {
   isMembershipGated,
   kbFromContentPage,
   licenseEnding,
+  licenseLast5,
+  nextFleetlyVersion,
   nextVersionMap,
-  parseMachineBlock,
+  parseUpdateBody,
   renderUpdateEmail,
+  splitUpdateItems,
   isRetiredRegistryRow,
   legacyTriggerToSlug,
   PREEXISTING_SKILL_ADDED,
@@ -452,6 +457,24 @@ describe("last-sent diffing", () => {
   });
 });
 
+function assertApplyUpdateMail(mail, updateId) {
+  assert.equal(UPDATES_FROM, "updates@fleetlybots.com");
+  assert.match(mail.subject, /^\[Fleetly Update v\d+\.\d+\.\d+\] FU-\d{8}-\d{2}$/);
+  assert.equal(mail.subject, "[Fleetly Update v" + mail.fleetly_update + "] " + updateId);
+  const parts = mail.text.split("\n\n");
+  assert.equal(parts.length, 2);
+  assert.equal(parts[0].includes("\n"), false);
+  const parsed = parseUpdateBody(mail.text);
+  assert.deepEqual(parsed, JSON.parse(parts[1]));
+  assert.equal(parsed.fleetly_update, mail.fleetly_update);
+  assert.match(parsed.fleetly_update, /^\d+\.\d+\.\d+$/);
+  assert.equal(parsed.update_id, updateId);
+  assert.equal(parsed.count, parsed.changes.length);
+  assert.equal(parts[0], "Fleetly skill update " + updateId + ": " + parsed.count + " skills updated.");
+  assert.equal(Object.prototype.hasOwnProperty.call(mail, "html"), false);
+  return parsed;
+}
+
 describe("email rendering", () => {
   const rendered = renderUpdateEmail({
     updateId: "FU-20261015-01",
@@ -493,51 +516,73 @@ describe("email rendering", () => {
     ],
   });
 
-  it("uses the spec subject, header, and machine block", () => {
-    assert.equal(rendered.subject, "[Fleetly Update] FU-20261015-01 · 3 changes, 1 membership-required");
-    assert.match(rendered.text, /Product: Fleetly/);
-    assert.match(rendered.text, /Update: FU-20261015-01/);
-    assert.match(rendered.text, /Date: 2026-10-15/);
-    assert.match(rendered.text, /Key ending: WXYZ/);
-    assert.match(rendered.text, /Membership: none/);
-    assert.match(rendered.text, /Changes: 3/);
-    assert.match(rendered.text, /Membership-required: 1/);
-    assert.ok(rendered.text.includes(UPDATE_BEGIN));
-    assert.ok(rendered.text.includes(UPDATE_END));
-    assert.match(rendered.text, /To stop these Fleetly update emails, open https:\/\/api.fleetlybots.com\/api\/updates\/unsubscribe\?token=abc123/);
+  it("uses the apply-update subject, note line, and JSON body", () => {
+    assert.equal(nextFleetlyVersion(["1.3", "1.0", "3"]), "1.3.1");
+    assert.equal(rendered.subject, "[Fleetly Update v1.3.1] FU-20261015-01");
+    assert.equal(rendered.fleetly_update, "1.3.1");
+    const parsed = assertApplyUpdateMail(rendered, "FU-20261015-01");
+    assert.equal(parsed.count, 3);
+    assert.equal(parsed.license_last5, licenseLast5(KEY));
+    assert.equal(parsed.license_last5, "-WXYZ");
+    assert.equal(parsed.receipts_to, UPDATES_RECEIPTS_TO);
+    assert.equal(rendered.text.includes("=== BEGIN FLEETLY UPDATE"), false);
+    assert.equal(rendered.text.includes("Key ending:"), false);
+    assert.equal(rendered.text.includes("unsubscribe"), false);
   });
 
   it("never includes the full license key", () => {
     assert.equal(licenseEnding(KEY), "WXYZ");
-    const blob = rendered.subject + "\n" + rendered.text + "\n" + rendered.html;
+    assert.equal(licenseLast5(KEY), "-WXYZ");
+    const blob = rendered.subject + "\n" + rendered.text;
     assert.equal(blob.includes(KEY), false);
     assert.equal(blob.includes("FL-HELLO"), false);
     assert.equal(blob.includes("HELLO-WXYZ"), false);
-    assert.ok(blob.includes("WXYZ"));
+    assert.ok(blob.includes("-WXYZ"));
   });
 
-  it("puts the template trigger and the full new text in the machine block", () => {
-    const machine = parseMachineBlock(rendered.text);
-    assert.equal(machine.license_ending, "WXYZ");
-    assert.equal(machine.membership_required, 1);
-    const skill = machine.items.find(item => item.match === "my tasks:");
-    assert.equal(skill.action, "update");
-    assert.equal(skill.old_version, "1.2");
-    assert.equal(skill.new_version, "1.3");
-    assert.match(skill.text, /list the open work/);
-    assert.equal(JSON.stringify(machine).includes("my-tasks"), false);
-    const gated = machine.items.find(item => item.match === "clean:");
+  it("puts the template trigger and the full new text in the JSON changes", () => {
+    const parsed = parseUpdateBody(rendered.text);
+    assert.equal(parsed.license_last5, "-WXYZ");
+    const skill = parsed.changes.find(item => item.trigger === "my tasks:");
+    assert.equal(skill.action, "replace");
+    assert.equal(skill.version, "1.3");
+    assert.equal(skill.membership_required, false);
+    assert.match(skill.instructions, /list the open work/);
+    assert.match(skill.instructions, /<b>phone<\/b>/);
+    assert.equal(JSON.stringify(parsed).includes("my-tasks"), false);
+    const gated = parsed.changes.find(item => item.trigger === "clean:");
+    assert.equal(gated.action, "add");
     assert.equal(gated.membership_required, true);
     assert.equal(gated.note, MEMBERSHIP_REQUIRED_NOTE);
-    assert.equal(Object.prototype.hasOwnProperty.call(gated, "text"), false);
+    assert.equal(gated.instructions, "");
     assert.equal(rendered.text.includes("GATED_SECRET_INSTRUCTIONS"), false);
-    const article = machine.items.find(item => item.type === "kb");
-    assert.equal(article.match, "Reset a license");
-    assert.equal(article.text, "Ask for the last four characters only.");
+    const article = parsed.changes.find(item => item.type === "kb");
+    assert.equal(article.trigger, "Reset a license");
+    assert.equal(article.action, "add");
+    assert.equal(article.instructions, "Ask for the last four characters only.");
   });
 
-  it("keeps the machine block intact when the new text contains the markers", () => {
-    const noisy = "line one\n" + UPDATE_BEGIN + "\n" + UPDATE_END + "\nstill the instruction";
+  it("retires a deprecated skill without sending its old text", () => {
+    const mail = renderUpdateEmail({
+      updateId: "FU-20261015-03",
+      licenseKey: KEY,
+      fleetlyUpdate: "1.3.1",
+      items: [{
+        type: "skill", match: "archive:", action: "deprecate",
+        old_version: "1.2", new_version: null, text: "SECRET_OLD_TEXT",
+        membership_required: false,
+      }],
+    });
+    const parsed = parseUpdateBody(mail.text);
+    assert.equal(parsed.changes[0].action, "retire");
+    assert.equal(parsed.changes[0].trigger, "archive:");
+    assert.equal(parsed.changes[0].instructions, "");
+    assert.equal(parsed.changes[0].version, "1.2");
+    assert.equal(mail.text.includes("SECRET_OLD_TEXT"), false);
+  });
+
+  it("keeps instruction text intact when it contains newlines", () => {
+    const noisy = "line one\n=== BEGIN FLEETLY UPDATE v1 ===\n=== END FLEETLY UPDATE v1 ===\nstill the instruction";
     const mail = renderUpdateEmail({
       updateId: "FU-20261015-01",
       date: "2026-10-15",
@@ -549,13 +594,14 @@ describe("email rendering", () => {
         text: noisy,
       }],
     });
-    const machine = parseMachineBlock(mail.text);
-    assert.equal(machine.items[0].text, noisy);
+    const parsed = parseUpdateBody(mail.text);
+    assert.equal(parsed.changes[0].instructions, noisy);
+    assert.equal(parsed.changes[0].action, "replace");
   });
 
-  it("escapes HTML and refuses to render a body that contains the full key", () => {
-    assert.match(rendered.html, /&lt;b&gt;phone&lt;\/b&gt;/);
-    assert.equal(rendered.html.includes("<b>"), false);
+  it("sends text only and refuses a body that contains the full key", () => {
+    assert.equal(Object.prototype.hasOwnProperty.call(rendered, "html"), false);
+    assert.match(parseUpdateBody(rendered.text).changes[0].instructions, /<b>phone<\/b>/);
     assert.throws(() => renderUpdateEmail({
       updateId: "FU-20261015-01",
       date: "2026-10-15",
@@ -569,18 +615,159 @@ describe("email rendering", () => {
     }));
   });
 
-  it("labels an active membership", () => {
+  it("stamps a version higher than an active membership's skill versions", () => {
     const mail = renderUpdateEmail({
       updateId: "FU-20261015-02",
       date: "2026-10-15",
       licenseKey: KEY,
       plan: "membership",
-      items: [],
+      fleetlyUpdate: "7.0.0",
+      items: [{
+        type: "skill", match: "fleet:", action: "replace",
+        version: "1.4", membership_required: false,
+        text: "When the user says fleet: list the roster.",
+      }],
     });
-    assert.match(mail.text, /Membership: active/);
+    const parsed = assertApplyUpdateMail(mail, "FU-20261015-02");
+    assert.equal(parsed.fleetly_update, "7.0.0");
+    assert.equal(parsed.changes[0].version, "1.4");
+    assert.equal(parsed.changes[0].action, "replace");
     assert.equal(mail.text.includes(KEY), false);
   });
 });
+
+describe("update email splitting", () => {
+  const fakeKey = "FL-HELLO-a211a";
+
+  function longChange(n, instructions) {
+    return {
+      storageKey: "skill:skill-" + n,
+      type: "skill",
+      match: "skill " + n + ":",
+      action: "update",
+      old_version: "1.0",
+      new_version: "1.4",
+      text: instructions,
+      membership_required: false,
+    };
+  }
+
+  it("bumps above the highest Fleetly skill version and ignores content hashes", () => {
+    assert.equal(nextFleetlyVersion(["1.4", "1.10", "h00a1b2c3", "retired"]), "1.10.1");
+    assert.equal(nextFleetlyVersion(["6.2.5", "1.4.9"]), "6.2.6");
+    assert.equal(nextFleetlyVersion(["v7.0.0"]), "7.0.1");
+    assert.equal(nextFleetlyVersion([]), "1.0.0");
+  });
+
+  it("splits a 32-change update of about 90k characters and keeps apply update last", () => {
+    const filler = "When the user says skill: follow this instruction. ".repeat(56);
+    assert.ok(filler.length > 2500);
+    const items = [];
+    items.push({
+      storageKey: "skill:apply-update",
+      type: "skill",
+      match: "apply update",
+      action: "update",
+      old_version: "1.3",
+      new_version: "1.4",
+      text: "Apply the Fleetly update email that just arrived.",
+      membership_required: false,
+    });
+    for (let n = 1; n <= 31; n++) items.push(longChange(n, filler + " item " + n));
+
+    const whole = renderUpdateEmail({
+      updateId: "FU-20261215-01",
+      licenseKey: fakeKey,
+      fleetlyUpdate: "7.0.0",
+      items: items,
+    });
+    assert.ok(whole.text.length > 85000 && whole.text.length < 95000, "got " + whole.text.length);
+    assert.ok(whole.text.length > UPDATE_EMAIL_MAX_CHARS);
+
+    const groups = splitUpdateItems(items, {
+      licenseKey: fakeKey,
+      fleetlyUpdate: "7.0.0",
+    });
+    assert.ok(groups.length >= 3, "parts " + groups.length);
+    assert.equal(groups.reduce((n, group) => n + group.length, 0), 32);
+
+    const mails = groups.map((group, index) => renderUpdateEmail({
+      updateId: "FU-20261215-" + String(index + 1).padStart(2, "0"),
+      licenseKey: fakeKey,
+      fleetlyUpdate: "7.0.0",
+      items: group,
+    }));
+    const seen = [];
+    mails.forEach((mail, index) => {
+      const updateId = "FU-20261215-" + String(index + 1).padStart(2, "0");
+      const parsed = assertApplyUpdateMail(mail, updateId);
+      assert.equal(mail.text.length <= UPDATE_EMAIL_MAX_CHARS, true, mail.text.length);
+      assert.equal(parsed.fleetly_update, "7.0.0");
+      assert.equal(parsed.license_last5, "a211a");
+      assert.equal(parsed.count, groups[index].length);
+      assert.equal(parsed.changes.length, groups[index].length);
+      const payload = { from: UPDATES_FROM, subject: mail.subject, text: mail.text };
+      assert.equal(payload.from, "updates@fleetlybots.com");
+      assert.equal(JSON.parse(mail.text.split("\n\n")[1]).update_id, updateId);
+      for (const change of parsed.changes) seen.push(change.trigger);
+      const applyAt = parsed.changes.findIndex(change => change.trigger === "apply update");
+      if (index < mails.length - 1) assert.equal(applyAt, -1);
+      else {
+        assert.equal(applyAt, parsed.changes.length - 1);
+        assert.equal(parsed.changes[applyAt].action, "replace");
+        assert.equal(parsed.changes[applyAt].version, "1.4");
+      }
+    });
+    assert.equal(seen.filter(trigger => trigger === "apply update").length, 1);
+    for (let n = 1; n <= 31; n++) assert.ok(seen.includes("skill " + n + ":"));
+    assert.equal(mailHigher(mails[0].fleetly_update, "1.4"), true);
+  });
+
+  it("fails when one change cannot fit in a single email", () => {
+    const huge = "x".repeat(UPDATE_EMAIL_MAX_CHARS);
+    assert.throws(() => splitUpdateItems([
+      longChange(1, huge),
+    ], { licenseKey: fakeKey, fleetlyUpdate: "7.0.0" }), UpdateTooLargeError);
+    try {
+      splitUpdateItems([longChange(1, huge)], { licenseKey: fakeKey, fleetlyUpdate: "7.0.0" });
+      assert.fail("expected a throw");
+    } catch (e) {
+      assert.equal(e.code, "change_too_large");
+      assert.match(e.message, /40000/);
+      assert.equal(e.trigger, "skill 1:");
+    }
+  });
+
+  it("leaves a short update in one email with apply update still included", () => {
+    const items = [
+      longChange(1, "When the user says skill 1: do the small thing."),
+      {
+        storageKey: "skill:apply-update",
+        type: "skill",
+        match: "apply update",
+        action: "update",
+        old_version: "1.3",
+        new_version: "1.4",
+        text: "Apply the newest Fleetly update.",
+        membership_required: false,
+      },
+    ];
+    const groups = splitUpdateItems(items, { licenseKey: fakeKey, fleetlyUpdate: "7.0.1" });
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0][1].match, "apply update");
+  });
+});
+
+function mailHigher(version, than) {
+  const parse = (value) => String(value).split(".").map(Number);
+  const a = parse(version);
+  const b = parse(than);
+  while (b.length < 3) b.push(0);
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
 
 describe("endpoints", () => {
   it("registers a coordinator idempotently and rejects a bad license", async () => {
@@ -671,20 +858,24 @@ describe("endpoints", () => {
     assert.equal(body.sent, 0);
     assert.equal(fetches, 0);
     assert.equal(await kv.get("updates-seq:20261015"), null);
+    assert.equal(await kv.get("updates-release-version"), null);
     assert.equal(await kv.get("updates-sent:" + KEY), null);
     assert.equal(body.emails.length, 1);
     assert.equal(body.emails[0].to, "coord@example.com");
-    assert.equal(body.emails[0].subject, "[Fleetly Update] FU-20261015-01 · 2 changes, 1 membership-required");
+    assert.equal(body.fleetly_update, "1.3.1");
+    assert.equal(body.emails[0].subject, "[Fleetly Update v1.3.1] FU-20261015-01");
     const blob = JSON.stringify(body);
     assert.equal(blob.includes(KEY), false);
     assert.equal(blob.includes("FL-HELLO"), false);
-    assert.match(body.emails[0].text, /Key ending: WXYZ/);
-    assert.match(body.emails[0].text, /my tasks:/);
+    assert.equal(body.emails[0].html, undefined);
+    const parsed = parseUpdateBody(body.emails[0].text);
+    assert.equal(parsed.license_last5, "-WXYZ");
+    assert.equal(parsed.count, 2);
+    assert.match(parsed.changes.find(item => item.trigger === "my tasks:").instructions, /open work/);
     assert.equal(body.emails[0].text.includes("my-tasks"), false);
     assert.equal(body.emails[0].text.includes("GATED_SECRET_INSTRUCTIONS"), false);
+    assert.equal(parsed.changes.find(item => item.trigger === "clean:").membership_required, true);
     assert.match(body.emails[0].text, new RegExp(MEMBERSHIP_REQUIRED_NOTE));
-    const machine = parseMachineBlock(body.emails[0].text);
-    assert.equal(machine.items.find(item => item.match === "my tasks:").text.includes("open work"), true);
 
     const asString = await post(env, "/api/admin/send-updates", { dry_run: "false", date: "2026-10-15" }, {
       "x-admin-secret": "s3cret",
@@ -722,15 +913,22 @@ describe("endpoints", () => {
     assert.equal(body.sent, 1);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "https://api.resend.com/emails");
-    assert.equal(calls[0].body.from, "Fleetly Updates <updates@fleetlybots.com>");
+    assert.equal(calls[0].body.from, "updates@fleetlybots.com");
+    assert.equal(Object.prototype.hasOwnProperty.call(calls[0].body, "html"), false);
     assert.deepEqual(calls[0].body.to, ["coord@example.com"]);
+    assert.equal(calls[0].body.subject, "[Fleetly Update v1.3.1] FU-20261015-01");
+    const sentMail = parseUpdateBody(calls[0].body.text);
+    assert.equal(sentMail.update_id, "FU-20261015-01");
+    assert.equal(sentMail.count, sentMail.changes.length);
+    assert.equal(sentMail.fleetly_update, "1.3.1");
     assert.equal(calls[0].body.text.includes(KEY), false);
-    assert.equal(calls[0].body.html.includes(KEY), false);
     assert.match(calls[0].body.headers["List-Unsubscribe"], /token=tok-1/);
     const stored = JSON.parse(await kv.get("updates-sent:" + KEY));
     assert.equal(stored.update_id, "FU-20261015-01");
+    assert.equal(stored.fleetly_update, "1.3.1");
     assert.equal(stored.versions["skill:my-tasks"], "1.3");
     assert.equal(stored.versions["skill:clean"], "gated:1.0");
+    assert.equal(await kv.get("updates-release-version"), "1.3.1");
     assert.equal(await kv.get("updates-sent:" + OTHER), null);
 
     calls.length = 0;
@@ -744,6 +942,97 @@ describe("endpoints", () => {
     assert.equal(calls.length, 0);
     assert.equal(second.skipped.some(row => row.reason === "no_changes" && row.license_ending === "WXYZ"), true);
     assert.equal(JSON.stringify(second).includes(KEY), false);
+  });
+
+  it("splits a send into sequential emails and puts apply update last", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    const slugs = ["alpha", "beta", "apply-update"];
+    await kv.put("skill-index", JSON.stringify(slugs));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.2", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.2", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("skill-record:apply-update", JSON.stringify({
+      slug: "apply-update", match: "apply update", version: "1.4", added: "2026-10-08",
+      text: "Apply the newest Fleetly update email.", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push(JSON.parse(init.body));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const sent = await post(env, "/api/admin/send-updates", {
+      dry_run: false,
+      date: "2026-12-15",
+      key: KEY,
+    }, { "x-admin-secret": "s3cret" });
+    const body = await sent.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.sent, calls.length);
+    assert.ok(calls.length >= 2);
+    assert.deepEqual(body.update_ids, calls.map((_, i) => "FU-20261215-" + String(i + 1).padStart(2, "0")));
+    calls.forEach((payload, index) => {
+      assert.equal(payload.from, "updates@fleetlybots.com");
+      assert.equal(Object.prototype.hasOwnProperty.call(payload, "html"), false);
+      assert.ok(payload.text.length <= UPDATE_EMAIL_MAX_CHARS);
+      const parsed = parseUpdateBody(payload.text);
+      const updateId = "FU-20261215-" + String(index + 1).padStart(2, "0");
+      assert.equal(payload.subject, "[Fleetly Update v" + parsed.fleetly_update + "] " + updateId);
+      assert.equal(parsed.update_id, updateId);
+      assert.equal(parsed.count, parsed.changes.length);
+      assert.equal(parsed.license_last5, "-WXYZ");
+      assert.equal(parsed.fleetly_update, body.fleetly_update);
+      const applyAt = parsed.changes.findIndex(change => change.trigger === "apply update");
+      if (index < calls.length - 1) assert.equal(applyAt, -1);
+      else assert.equal(applyAt, parsed.changes.length - 1);
+    });
+    const stored = JSON.parse(await kv.get("updates-sent:" + KEY));
+    assert.equal(stored.versions["skill:alpha"], "1.2");
+    assert.equal(stored.versions["skill:apply-update"], "1.4");
+    assert.equal(await kv.get("updates-seq:20261215"), String(calls.length));
+  });
+
+  it("refuses to send when one change is over the size cap", async () => {
+    const kv = memoryKv();
+    await kv.put("skill-index", JSON.stringify(["huge"]));
+    await kv.put("skill-record:huge", JSON.stringify({
+      slug: "huge",
+      match: "huge:",
+      version: "1.0",
+      added: "2026-10-08",
+      text: "z".repeat(UPDATE_EMAIL_MAX_CHARS),
+      deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+    })));
+    let fetches = 0;
+    const env = testEnv(kv, { fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); } });
+    const res = await post(env, "/api/admin/send-updates", {
+      dry_run: false,
+      date: "2026-12-15",
+      key: KEY,
+    }, { "x-admin-secret": "s3cret" });
+    const body = await res.json();
+    assert.equal(res.status, 400);
+    assert.equal(body.ok, false);
+    assert.equal(body.error, "change_too_large");
+    assert.equal(body.trigger, "huge:");
+    assert.equal(fetches, 0);
+    assert.equal(await kv.get("updates-seq:20261215"), null);
+    assert.equal(await kv.get("updates-sent:" + KEY), null);
+    assert.equal(JSON.stringify(body).includes(KEY), false);
   });
 
   it("skips opt-out and turns the flag on from the unsubscribe link", async () => {
