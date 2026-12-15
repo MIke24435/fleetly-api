@@ -4,7 +4,6 @@
 // email, customer, or payment indexes with live keys.
 
 import {
-  adminAuthorized,
   cancellationHtml,
   classifyRefund,
   isActiveLicense,
@@ -101,14 +100,6 @@ async function requireActiveLicense(env, key) {
     return { ok: false, response: json({ ok: false, error: "license", message: LICENSE_MSG }, 403) };
   }
   return { ok: true, record: found.record, test: found.test, storageKey: found.storageKey };
-}
-
-async function requireAdmin(request, env) {
-  const provided = request.headers.get("x-admin-secret") || "";
-  if (!await adminAuthorized(provided, env && env.ADMIN_SECRET)) {
-    return json({ ok: false, error: "unauthorized" }, 401);
-  }
-  return null;
 }
 
 // Legacy /api/admin/* uses the same named operator keys, audit log, and
@@ -224,16 +215,19 @@ async function handleTicket(request, env) {
 
 // ---- Ticket resolution email: notify the buyer when their ticket is closed ----
 async function handleTicketNotify(request, env) {
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.ticket-notify", response);
   let body;
-  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "bad_json" }, 400); }
+  try { body = await request.json(); } catch (e) { return done(json({ ok: false, error: "bad_json" }, 400)); }
   const ticketNo = (body.ticket || "").trim().toUpperCase();
-  if (!ticketNo) return json({ ok: false, error: "ticket_required" }, 400);
-  if (!env.NOTION_TOKEN || !env.RESEND_API_KEY) return json({ ok: false, error: "not_configured" }, 503);
+  if (!ticketNo) return done(json({ ok: false, error: "ticket_required" }, 400));
+  if (!env.NOTION_TOKEN || !env.RESEND_API_KEY) return done(json({ ok: false, error: "not_configured" }, 503));
 
   // Find the ticket in Notion by number.
   let page = null;
   try {
-    const q = await fetch("https://api.notion.com/v1/databases/a9b6f458-a3e5-4664-8780-c85d3cc6a237/query", {
+    const q = await http(env)("https://api.notion.com/v1/databases/a9b6f458-a3e5-4664-8780-c85d3cc6a237/query", {
       method: "POST",
       headers: {
         "Authorization": "Bearer " + env.NOTION_TOKEN,
@@ -245,11 +239,11 @@ async function handleTicketNotify(request, env) {
         page_size: 1,
       }),
     });
-    if (!q.ok) return json({ ok: false, error: "notion_query_failed" }, 502);
+    if (!q.ok) return done(json({ ok: false, error: "not_sent" }, 502));
     const qj = await q.json();
     page = (qj.results && qj.results[0]) || null;
-  } catch (e) { return json({ ok: false, error: "notion_query_failed" }, 502); }
-  if (!page) return json({ ok: false, error: "ticket_not_found" }, 404);
+  } catch (e) { return done(json({ ok: false, error: "not_sent" }, 502)); }
+  if (!page) return done(json({ ok: false, error: "not_sent" }, 404));
 
   const props = page.properties || {};
   const rich = (p) => (props[p] && props[p].rich_text || []).map(x => x.plain_text).join("");
@@ -258,11 +252,11 @@ async function handleTicketNotify(request, env) {
   const buyerEmail = (buyerField.match(/[^\s()]+@[^\s()]+/) || [""])[0];
   const resolution = rich("Resolution");
   const customMessage = (body.message || "").trim().slice(0, 2000);
-  if (!buyerEmail) return json({ ok: false, error: "missing_email" }, 400);
-  if (!resolution && !customMessage) return json({ ok: false, error: "missing_resolution_or_message" }, 400);
+  if (!buyerEmail) return done(json({ ok: false, error: "not_sent" }, 400));
+  if (!resolution && !customMessage) return done(json({ ok: false, error: "not_sent" }, 400));
 
   try {
-    const r = await fetch("https://api.resend.com/emails", {
+    const r = await http(env)("https://api.resend.com/emails", {
       method: "POST",
       headers: {
         "Authorization": "Bearer " + env.RESEND_API_KEY,
@@ -282,8 +276,8 @@ async function handleTicketNotify(request, env) {
             + "<p>— The Fleetly team</p>",
       }),
     });
-    if (!r.ok) return json({ ok: false, error: "email_failed" }, 502);
-  } catch (e) { return json({ ok: false, error: "email_failed" }, 502); }
+    if (!r.ok) return done(json({ ok: false, error: "not_sent" }, 502));
+  } catch (e) { return done(json({ ok: false, error: "not_sent" }, 502)); }
 
   // Log the message on the ticket page as administrator-feedback history.
   try {
@@ -291,7 +285,7 @@ async function handleTicketNotify(request, env) {
     const logText = customMessage
       ? "[" + now + "] Administrator update sent: " + customMessage
       : "[" + now + "] Resolution email sent: " + resolution;
-    await fetch("https://api.notion.com/v1/blocks/" + page.id + "/children", {
+    await http(env)("https://api.notion.com/v1/blocks/" + page.id + "/children", {
       method: "PATCH",
       headers: {
         "Authorization": "Bearer " + env.NOTION_TOKEN,
@@ -305,7 +299,7 @@ async function handleTicketNotify(request, env) {
     });
   } catch (e) { /* history is a courtesy */ }
 
-  return json({ ok: true, notified: buyerEmail, ticket: ticketNo });
+  return done(json({ ok: true }));
 }
 
 // ---- EmailOnly delivery (Task #234, V1.x): assign a task to an AI that
@@ -317,20 +311,60 @@ async function handleTicketNotify(request, env) {
 // EmailOnly delivery is fleetlybots@gmail.com (the account the EmailOnly
 // AI reads); a task is open while no "Done: Task #N" exists in that
 // inbox's Sent mail.
+const EMAIL_TASK_INTERNAL = [
+  "fleetlybots@gmail.com",
+  "hello@fleetlybots.com",
+  "fleetly+done@mail.grokbot.com",
+];
+
+function mailboxKey(email) {
+  const parts = String(email || "").trim().toLowerCase().split("@");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return "";
+  return parts[0].split("+")[0] + "@" + parts[1];
+}
+
+function emailTaskAllowed(to, extras) {
+  const target = String(to || "").trim().toLowerCase();
+  const allowed = new Set();
+  for (const item of extras) {
+    const text = String(item || "").trim().toLowerCase();
+    if (text) allowed.add(text);
+  }
+  if (allowed.has(target)) return true;
+  const key = mailboxKey(target);
+  if (!key) return false;
+  for (const item of allowed) if (mailboxKey(item) === key) return true;
+  return false;
+}
+
+async function emailTaskRecipients(request, env, body) {
+  const configured = String(env && env.EMAIL_TASK_ALLOWLIST || "").split(/[\s,]+/).filter(Boolean);
+  const extras = configured.length ? configured : EMAIL_TASK_INTERNAL.slice();
+  const key = String(body.key || "").trim();
+  if (key) {
+    const found = await loadLicense(env, key);
+    if (found && found.record && found.record.email) extras.push(found.record.email);
+  }
+  return extras;
+}
+
 async function handleEmailTask(request, env) {
-  const denied = await requireAdmin(request, env);
-  if (denied) return denied;
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.email-task", response);
   let body;
-  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "bad_json" }, 400); }
+  try { body = await request.json(); } catch (e) { return done(json({ ok: false, error: "bad_json" }, 400)); }
   const taskNumber = parseInt(body.taskNumber, 10);
-  if (!Number.isInteger(taskNumber) || taskNumber < 1) return json({ ok: false, error: "task_number_required" }, 400);
+  if (!Number.isInteger(taskNumber) || taskNumber < 1) return done(json({ ok: false, error: "task_number_required" }, 400));
   const to = String(body.to || "").trim();
-  if (!/^[^\s()]+@[^\s()]+$/.test(to)) return json({ ok: false, error: "to_required" }, 400);
+  if (!/^[^\s()]+@[^\s()]+$/.test(to)) return done(json({ ok: false, error: "to_required" }, 400));
   const prompt = String(body.prompt || "").trim();
-  if (!prompt) return json({ ok: false, error: "prompt_required" }, 400);
-  if (prompt.length > 20000) return json({ ok: false, error: "prompt_too_long" }, 400);
+  if (!prompt) return done(json({ ok: false, error: "prompt_required" }, 400));
+  if (prompt.length > 20000) return done(json({ ok: false, error: "prompt_too_long" }, 400));
+  const allowed = await emailTaskRecipients(request, env, body);
+  if (!emailTaskAllowed(to, allowed)) return done(json({ ok: false, error: "recipient_rejected" }, 403));
   const title = String(body.title || "").trim().slice(0, 200);
-  if (!env.RESEND_API_KEY) return json({ ok: false, error: "not_configured" }, 503);
+  if (!env.RESEND_API_KEY) return done(json({ ok: false, error: "not_configured" }, 503));
   const subject = "Task #" + taskNumber;
   const replyLine = "When you are done, reply with a NEW email to fleetly+done@mail.grokbot.com, subject exactly \"Done: Task #" + taskNumber + "\", body = the full result.";
   const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -354,9 +388,9 @@ async function handleEmailTask(request, env) {
         text: text,
       }),
     });
-    if (!r.ok) return json({ ok: false, error: "email_failed" }, 502);
-  } catch (e) { return json({ ok: false, error: "email_failed" }, 502); }
-  return json({ ok: true, task: taskNumber, to: to });
+    if (!r.ok) return done(json({ ok: false, error: "email_failed" }, 502));
+  } catch (e) { return done(json({ ok: false, error: "email_failed" }, 502)); }
+  return done(json({ ok: true, task: taskNumber }));
 }
 
 // ---- Waitlist: form signup -> Beta Testers database ----
@@ -2175,7 +2209,7 @@ export default {
   async fetch(request, env, ctx) {
     env = withLicenseSilo(env, ctx);
     if (stagingSecretRejected(env)) {
-      return json({ ok: false, error: "staging_secret_rejected" }, 503);
+      return json({ ok: false, error: "qa_secret_rejected" }, 503);
     }
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -2328,7 +2362,7 @@ export default {
   async scheduled(event, env, ctx) {
     env = withLicenseSilo(env, ctx);
     if (stagingSecretRejected(env)) {
-      console.log(JSON.stringify({ event: "staging_secret_rejected" }));
+      console.log(JSON.stringify({ event: "qa_secret_rejected" }));
       return;
     }
     const cron = event && event.cron;

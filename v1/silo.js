@@ -3,9 +3,9 @@
 // in unit tests. License identity comes from the caller (the Worker), never
 // from tool arguments.
 
-import { insertRow, updateRow } from "./schema.js";
+import { insertRow, updateRow, tableColumns } from "./schema.js";
 import { ulid } from "./ulid.js";
-import { sha256Hex, hmacHex, encryptBytes, decryptBytes, contentAad, bytesToB64, b64ToBytes } from "./crypto.js";
+import { sha256Hex, hmacHex, encryptBytes, decryptBytes, contentAad, bytesToB64, b64ToBytes, contentHashHex, CONTENT_HASH_INFO } from "./crypto.js";
 import { buildMetric } from "./metrics.js";
 import { writeOpenCounts } from "./counts.js";
 import { utf8 } from "./backup.js";
@@ -264,7 +264,7 @@ async function queueTask(ctx, args) {
   }
   const request = clip(requiredText(args.request || args.prompt, "request_required", "A request is required."), 8000);
   const prompt = args.prompt ? clip(args.prompt, 16000) : request;
-  const hash = await sha256Hex(request.trim().toLowerCase());
+  const hash = await lookupHash(ctx, request);
   if (!args.force) {
     const existing = ctx.sql.all(
       `SELECT * FROM tasks WHERE request_hash = ? AND parent_task_id IS NULL
@@ -796,7 +796,7 @@ async function saveReport(ctx, args) {
   const name = clip(requiredText(args.name, "name_required", "A report name is required."), 80);
   const spec = requiredText(args.spec || args.spec_md, "spec_required", "A report spec is required.");
   const now = ctx.now();
-  const nameHash = await sha256Hex(name.toLowerCase());
+  const nameHash = await lookupHash(ctx, name);
   const existing = ctx.sql.all(`SELECT id FROM saved_reports WHERE name_hash = ?`, [nameHash]);
   const reportId = existing[0] ? existing[0].id : ulid(Date.parse(now));
   const sealedName = await sealText(ctx, "saved_reports:" + reportId + ":name", name);
@@ -846,7 +846,7 @@ async function saveReport(ctx, args) {
 
 async function loadReport(ctx, args) {
   const name = requiredText(args.name, "name_required", "A report name is required.");
-  const nameHash = await sha256Hex(name.trim().toLowerCase());
+  const nameHash = await lookupHash(ctx, name);
   const rows = ctx.sql.all(`SELECT id, name, spec_md, style, updated_at FROM saved_reports WHERE name_hash = ?`, [nameHash]);
   if (!rows[0]) {
     const stored = ctx.sql.all(`SELECT id, name FROM saved_reports ORDER BY updated_at LIMIT 20`);
@@ -918,11 +918,26 @@ export function fireScheduled(sql, taskId, nowIso) {
   return sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId])[0];
 }
 
+function nullLinkableHashes(sql) {
+  const jobs = [
+    ["tasks", "request_hash"],
+    ["saved_reports", "name_hash"],
+    ["saved_queries", "name_hash"],
+  ];
+  for (const [table, column] of jobs) {
+    if (!tableColumns(sql, table).has(column)) continue;
+    sql.run(`UPDATE ${table} SET ${column} = NULL WHERE ${column} IS NOT NULL`);
+  }
+}
+
 export async function shredSilo(ctx) {
   // Drop the local copy of the data key before blob deletion. A retry that
-  // fails on R2 still leaves the ciphertext unreadable.
+  // fails on R2 still leaves the ciphertext unreadable. Hashes go first so a
+  // failed blob delete cannot leave a lookup key for the deleted text.
+  nullLinkableHashes(ctx.sql);
   ctx.sql.run(`DELETE FROM settings WHERE key = 'wrapped_data_key'`);
   ctx.dataKey = null;
+  ctx.hashKey = null;
   if (ctx.license) ctx.license.wrapped_data_key = null;
   setSetting(ctx.sql, "shred_progress", "key_dropped");
   if (ctx.blobs && ctx.blobs.deletePrefix) await ctx.blobs.deletePrefix(ctx.license.id + "/");
@@ -1011,6 +1026,7 @@ export async function sweepLicense(ctx, options) {
           result_r2_key: null,
           external_ref: null,
           required_tags: null,
+          request_hash: null,
           status: "expired",
         });
         expired += 1;
@@ -1078,6 +1094,64 @@ async function syncCron(ctx, task) {
     status: task.status,
     next_run_at: due ? task.next_run_at : null,
   });
+}
+
+async function lookupHash(ctx, text) {
+  if (!ctx.hashKey) throw new SiloError("encryption_unconfigured", "Encryption is not configured.");
+  return contentHashHex(ctx.hashKey, String(text || "").trim().toLowerCase());
+}
+
+async function plainField(ctx, recordKey, stored) {
+  if (stored == null || stored === "") return null;
+  if (String(stored).startsWith("enc:")) {
+    try { return await openText(ctx, recordKey, stored); } catch (e) { return null; }
+  }
+  return String(stored);
+}
+
+// Rewrites unsalted SHA-256 lookup hashes to the per-license HMAC. Safe to
+// run again: the scheme flag skips a silo that already finished.
+export async function migrateContentHashes(ctx) {
+  if (!ctx || !ctx.hashKey || ctx.shredded) return { skipped: true };
+  if (getSetting(ctx.sql, "content_hash_scheme") === CONTENT_HASH_INFO) return { skipped: true };
+  let tasks = 0;
+  let reports = 0;
+  let queries = 0;
+  const taskRows = ctx.sql.all(`SELECT id, request, request_hash FROM tasks WHERE request_hash IS NOT NULL`);
+  for (const row of taskRows) {
+    const plain = await plainField(ctx, "tasks:" + row.id + ":request", row.request);
+    const next = plain ? await contentHashHex(ctx.hashKey, plain.trim().toLowerCase()) : null;
+    updateRow(ctx.sql, "tasks", row.id, { request_hash: next });
+    tasks += 1;
+  }
+  if (tableColumns(ctx.sql, "saved_reports").has("name_hash")) {
+    const rows = ctx.sql.all(`SELECT id, name FROM saved_reports WHERE name IS NOT NULL OR name_hash IS NOT NULL`);
+    for (const row of rows) {
+      const plain = await plainField(ctx, "saved_reports:" + row.id + ":name", row.name);
+      updateRow(ctx.sql, "saved_reports", row.id, {
+        name_hash: plain ? await contentHashHex(ctx.hashKey, plain.trim().toLowerCase()) : null,
+      });
+      reports += 1;
+    }
+  }
+  if (tableColumns(ctx.sql, "saved_queries").has("name_hash")) {
+    const rows = ctx.sql.all(`SELECT id, name FROM saved_queries WHERE name IS NOT NULL OR name_hash IS NOT NULL`);
+    for (const row of rows) {
+      const plain = await plainField(ctx, "saved_queries:" + row.id + ":name", row.name);
+      updateRow(ctx.sql, "saved_queries", row.id, {
+        name_hash: plain ? await contentHashHex(ctx.hashKey, plain.trim().toLowerCase()) : null,
+      });
+      queries += 1;
+    }
+  }
+  setSetting(ctx.sql, "content_hash_scheme", CONTENT_HASH_INFO);
+  const meta = ctx.sql.all(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'content_hash_meta'`);
+  if (meta.length) {
+    const existing = ctx.sql.all(`SELECT id FROM content_hash_meta WHERE id = 1`);
+    if (existing.length) ctx.sql.run(`UPDATE content_hash_meta SET scheme = ? WHERE id = 1`, [CONTENT_HASH_INFO]);
+    else ctx.sql.run(`INSERT INTO content_hash_meta (id, scheme) VALUES (1, ?)`, [CONTENT_HASH_INFO]);
+  }
+  return { tasks, reports, queries };
 }
 
 async function prepareTask(ctx, fields) {

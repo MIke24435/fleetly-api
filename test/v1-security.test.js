@@ -101,8 +101,10 @@ describe("v1 security review", { concurrency: false }, () => {
   });
 
   it("clears the wrapped key before blob deletion and a retry finishes", async () => {
-    const { env, shared, blobs } = await makeEnv();
+    const { env, shared, blobs, silos } = await makeEnv();
     const created = await register(env);
+    await mcp(env, KEY, "tasks", { action: "queue", request: "HASH-ME", assigned_ai: "Claude" });
+    await mcp(env, KEY, "reports", { action: "save", name: "Hash Report", spec: "spec" });
     await blobs.put(created.license_id + "/results/keep", new Uint8Array([1, 2, 3]));
     const original = env.__testBlobs.deletePrefix.bind(env.__testBlobs);
     let fail = true;
@@ -123,6 +125,10 @@ describe("v1 security review", { concurrency: false }, () => {
     assert.equal(row[0].status, "inactive");
     assert.equal(row[0].wrapped_data_key, null);
     assert.equal(row[0].shred_state, "key_cleared");
+    const { sqlOf } = await import("../v1/harness.js");
+    const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT request_hash FROM tasks")[0].request_hash, null);
+    assert.equal(sql.all("SELECT name_hash FROM saved_reports")[0].name_hash, null);
     const retry = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/shred", {
       method: "POST",
       headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
@@ -244,6 +250,7 @@ describe("v1 security review", { concurrency: false }, () => {
     await runSweeps(env, { stuck: false, retention: true });
     assert.equal(sql.all("SELECT status, request FROM tasks WHERE task_no = 1")[0].status, "expired");
     assert.equal(sql.all("SELECT request FROM tasks WHERE task_no = 1")[0].request, null);
+    assert.equal(sql.all("SELECT request_hash FROM tasks WHERE task_no = 1")[0].request_hash, null);
     assert.equal(Number(sql.all("SELECT retention_warned FROM tasks WHERE task_no = 2")[0].retention_warned), 1);
     assert.equal(String(sql.all("SELECT request FROM tasks WHERE task_no = 2")[0].request).startsWith("enc:"), true);
   });
@@ -558,13 +565,38 @@ describe("v1 security review", { concurrency: false }, () => {
     const staging = Object.assign({}, env, { FLEETLY_ENV: "staging", DATA_KEY_MASTER: MASTER, METRICS_PEPPER: PEPPER });
     const res = await worker.fetch(new Request("https://staging.mcp.fleetlybots.com/api/v1/health"), staging);
     assert.equal(res.status, 503);
-    assert.equal((await res.json()).error, "staging_secret_rejected");
+    assert.equal((await res.json()).error, "qa_secret_rejected");
     const fresh = Object.assign({}, staging, {
       DATA_KEY_MASTER: "09".repeat(32),
       METRICS_PEPPER: "staging-pepper-not-the-fixture",
     });
     const ok = await worker.fetch(new Request("https://staging.mcp.fleetlybots.com/api/v1/health"), fresh);
     assert.equal(ok.status, 200);
+    const production = Object.assign({}, env, { FLEETLY_ENV: "production", DATA_KEY_MASTER: MASTER, METRICS_PEPPER: PEPPER });
+    const blocked = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), production);
+    assert.equal(blocked.status, 503);
+    assert.equal((await blocked.json()).error, "qa_secret_rejected");
+    const pepperOnly = Object.assign({}, env, {
+      FLEETLY_ENV: "production",
+      DATA_KEY_MASTER: "09".repeat(32),
+      METRICS_PEPPER: PEPPER,
+    });
+    const pepperBlocked = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), pepperOnly);
+    assert.equal(pepperBlocked.status, 503);
+    const live = Object.assign({}, env, {
+      FLEETLY_ENV: "production",
+      DATA_KEY_MASTER: "09".repeat(32),
+      METRICS_PEPPER: "production-pepper-not-the-fixture",
+    });
+    const open = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), live);
+    assert.equal(open.status, 200);
+    const garbage = Object.assign({}, env, {
+      FLEETLY_ENV: "production",
+      DATA_KEY_MASTER: "not-a-key",
+      METRICS_PEPPER: "production-pepper-not-the-fixture",
+    });
+    const closed = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), garbage);
+    assert.equal(closed.status, 503);
     const toml = (await import("node:fs")).readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
     assert.equal(toml.includes(MASTER), false);
     assert.match(toml, /wrangler secret put DATA_KEY_MASTER --env staging/);
@@ -573,5 +605,121 @@ describe("v1 security review", { concurrency: false }, () => {
     assert.match(toml, /storage = "sqlite"/);
     assert.equal(toml.includes("new_sqlite_classes"), false);
     assert.equal(toml.includes("durable_objects"), false);
+  });
+
+  it("keys request and name hashes with the license data key and clears them", async () => {
+    const { contentHashHex, deriveHashKey, sha256Hex, unwrapLicenseKeys } = await import("../v1/crypto.js");
+    const { migrateContentHashes } = await import("../v1/silo.js");
+    const { migrateDo } = await import("../v1/schema.js");
+    const { DatabaseSync } = await import("node:sqlite");
+    const { sqlFromNodeDatabase } = await import("../v1/sql.js");
+    const { env, shared, silos } = await makeEnv();
+    const { sqlOf } = await import("../v1/harness.js");
+    const created = await register(env);
+    await mcp(env, KEY, "tasks", { action: "queue", request: "HASH-REQUEST", assigned_ai: "Claude" });
+    await mcp(env, KEY, "reports", { action: "save", name: "Hash Name", spec: "body" });
+    const sql = sqlOf(silos, created.license_id);
+    const requestHash = sql.all("SELECT request_hash FROM tasks")[0].request_hash;
+    const nameHash = sql.all("SELECT name_hash FROM saved_reports")[0].name_hash;
+    const unsaltedRequest = await sha256Hex("hash-request");
+    const unsaltedName = await sha256Hex("hash name");
+    assert.notEqual(requestHash, unsaltedRequest);
+    assert.notEqual(nameHash, unsaltedName);
+    const wrapped = (await shared.db.all("SELECT wrapped_data_key FROM licenses WHERE id = ?", [created.license_id]))[0].wrapped_data_key;
+    const keys = await unwrapLicenseKeys(wrapped, MASTER);
+    assert.equal(requestHash, await contentHashHex(keys.hashKey, "hash-request"));
+    assert.equal(nameHash, await contentHashHex(keys.hashKey, "hash name"));
+    assert.equal(keys.dataKey.extractable, false);
+    assert.equal(keys.hashKey.extractable, false);
+
+    const db = new DatabaseSync(":memory:");
+    const legacy = sqlFromNodeDatabase(db);
+    migrateDo(legacy, "lic-legacy");
+    const old = await sha256Hex("old request");
+    legacy.run(
+      `INSERT INTO tasks (id, task_no, request, request_hash, status, created_at) VALUES ('t-old', 1, 'Old request', ?, 'inbox', '2026-12-15T00:00:00.000Z')`,
+      [old],
+    );
+    legacy.run(
+      `INSERT INTO saved_reports (id, name, name_hash, spec_md) VALUES ('r-old', 'Weekly', ?, 'spec')`,
+      [await sha256Hex("weekly")],
+    );
+    const raw = new Uint8Array(32).fill(9);
+    const hashKey = await deriveHashKey(raw);
+    const ctx = {
+      sql: legacy,
+      hashKey,
+      dataKey: keys.dataKey,
+      license: { id: "lic-legacy", dek_version: 1 },
+      shredded: false,
+    };
+    const first = await migrateContentHashes(ctx);
+    assert.equal(first.tasks, 1);
+    assert.equal(first.reports, 1);
+    const rewritten = legacy.all("SELECT request_hash FROM tasks WHERE id = 't-old'")[0].request_hash;
+    assert.equal(rewritten, await contentHashHex(hashKey, "old request"));
+    assert.notEqual(rewritten, old);
+    assert.equal(legacy.all("SELECT name_hash FROM saved_reports")[0].name_hash, await contentHashHex(hashKey, "weekly"));
+    assert.equal(legacy.all("SELECT scheme FROM content_hash_meta")[0].scheme, "fleetly-hash-v1");
+    const second = await migrateContentHashes(ctx);
+    assert.equal(second.skipped, true);
+    assert.equal(legacy.all("SELECT request_hash FROM tasks WHERE id = 't-old'")[0].request_hash, rewritten);
+  });
+
+  it("requires a named admin key for ticket notify and hides the buyer email", async () => {
+    const { env, shared } = await makeEnv();
+    const buyer = "buyer-notify@example.com";
+    const calls = [];
+    env.NOTION_TOKEN = "ntn_test";
+    env.RESEND_API_KEY = "re_test";
+    env.fetch = async (url, init) => {
+      calls.push({ url: String(url), body: init && init.body ? JSON.parse(init.body) : null });
+      if (String(url).includes("notion.com")) {
+        return new Response(JSON.stringify({
+          results: [{
+            id: "page-1",
+            properties: {
+              Ticket: { title: [{ plain_text: "T-100" }] },
+              Buyer: { rich_text: [{ plain_text: "Buyer (" + buyer + ")" }] },
+              Resolution: { rich_text: [{ plain_text: "Fixed." }] },
+            },
+          }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ id: "email_1" }), { status: 200 });
+    };
+    const open = await worker.fetch(new Request("https://api.fleetlybots.com/api/tickets/notify", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ticket: "T-100" }),
+    }), env);
+    assert.equal(open.status, 401);
+    const secret = await worker.fetch(new Request("https://api.fleetlybots.com/api/tickets/notify", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-secret": "test-admin-secret" },
+      body: JSON.stringify({ ticket: "T-100" }),
+    }), env);
+    assert.equal(secret.status, 401);
+    const limited = await worker.fetch(new Request("https://api.fleetlybots.com/api/tickets/notify", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ ticket: "T-100" }),
+    }), Object.assign({}, env, { RL_ADMIN: { async limit() { return { success: false }; } } }));
+    assert.equal(limited.status, 429);
+    const sent = await worker.fetch(new Request("https://api.fleetlybots.com/api/tickets/notify", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ ticket: "T-100" }),
+    }), env);
+    const body = await sent.json();
+    assert.equal(sent.status, 200);
+    assert.equal(body.ok, true);
+    assert.equal(JSON.stringify(body).includes(buyer), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(body, "notified"), false);
+    const resend = calls.find(call => call.url.includes("api.resend.com"));
+    assert.deepEqual(resend.body.to, [buyer]);
+    const audits = await shared.db.all("SELECT action, result FROM admin_audit WHERE action = 'legacy.ticket-notify'");
+    assert.equal(audits.some(row => row.result === "ok"), true);
+    assert.equal(JSON.stringify(audits).includes(buyer), false);
   });
 });

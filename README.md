@@ -48,6 +48,11 @@ Legacy `POST /api/admin/*` routes use the named operator key
 (`x-admin-key`), `admin_audit`, and `RL_ADMIN`. `x-admin-secret` does not
 authorize them.
 
+`request_hash` and `name_hash` are an HMAC of the normalized text under a
+per-license subkey (`HKDF` info `fleetly-hash-v1` from that license's data
+key). The sweeper and shred clear those hashes. Production and staging
+refuse the QA master-key and pepper fingerprints.
+
 Sealed free-text metadata, same AES-GCM scheme as task content:
 `tasks.external_ref`, `tasks.required_tags`, `connections.account_label`,
 `connections.webhook_url`, `connections.schedule_json`,

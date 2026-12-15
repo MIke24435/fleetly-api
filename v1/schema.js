@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const TABLES = new Set([
   "tasks",
@@ -171,11 +171,22 @@ const V4 = [
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_queries_name_hash ON saved_queries(name_hash)`,
 ];
 
+// Marker for the keyed content-hash migration. Recomputing request_hash and
+// name_hash needs the license data key, so the SQL step only adds this table.
+// The Durable Object fills it after HKDF, once existing rows are rewritten.
+const V5 = [
+  `CREATE TABLE IF NOT EXISTS content_hash_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    scheme TEXT
+  )`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
   { version: 3, statements: V3 },
   { version: 4, statements: V4 },
+  { version: 5, statements: V5 },
 ];
 
 export function ensureMeta(sql) {

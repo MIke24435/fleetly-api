@@ -58,7 +58,10 @@ export async function hmacHex(secret, message) {
   return bytesToHex(new Uint8Array(sig));
 }
 
-// The QA fixture is 32 bytes of 0x07. Staging must not boot with it.
+export const CONTENT_HASH_INFO = "fleetly-hash-v1";
+export const QA_PEPPER = "test-pepper";
+
+// The QA fixture is 32 bytes of 0x07. Production and staging must not boot with it.
 export function isQaMasterKey(secret) {
   let raw;
   try { raw = decodeMasterKey(secret); } catch (e) { return false; }
@@ -67,11 +70,51 @@ export function isQaMasterKey(secret) {
   return true;
 }
 
-export function stagingSecretRejected(env) {
-  if (!env || env.FLEETLY_ENV !== "staging") return false;
-  if (isQaMasterKey(env.DATA_KEY_MASTER)) return true;
-  if (env.METRICS_PEPPER === "test-pepper") return true;
+// Non-empty master that is not a real 32-byte key, or is the QA fixture.
+// An unset master is not this fingerprint (legacy routes still run).
+export function masterFingerprintRejected(secret) {
+  if (secret == null || String(secret).trim() === "") return false;
+  try {
+    const raw = decodeMasterKey(secret);
+    if (!raw || raw.length !== 32) return true;
+    let qa = true;
+    for (let i = 0; i < raw.length; i++) if (raw[i] !== 7) qa = false;
+    return qa;
+  } catch (e) {
+    return true;
+  }
+}
+
+export function deployedSecretRejected(env) {
+  if (!env) return false;
+  const stage = String(env.FLEETLY_ENV || "");
+  if (stage !== "production" && stage !== "staging") return false;
+  if (masterFingerprintRejected(env.DATA_KEY_MASTER)) return true;
+  if (env.METRICS_PEPPER === QA_PEPPER) return true;
   return false;
+}
+
+export const stagingSecretRejected = deployedSecretRejected;
+
+export async function deriveHashKey(raw) {
+  const base = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new Uint8Array(32),
+      info: enc.encode(CONTENT_HASH_INFO),
+    },
+    base,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    ["sign"],
+  );
+}
+
+export async function contentHashHex(hashKey, text) {
+  const sig = await crypto.subtle.sign("HMAC", hashKey, enc.encode(String(text)));
+  return bytesToHex(new Uint8Array(sig));
 }
 
 // 32-byte master key as base64 or hex only. A raw string is not a key.
@@ -117,21 +160,33 @@ export async function wrapDataKey(dataKey, masterSecret) {
   return bytesToB64(wrapped);
 }
 
-export async function unwrapDataKey(wrappedB64, masterSecret) {
+export async function unwrapLicenseKeys(wrappedB64, masterSecret) {
   const master = decodeMasterKey(masterSecret);
   if (!master) throw new Error("DATA_KEY_MASTER missing");
   const wrapped = b64ToBytes(wrappedB64);
   if (!wrapped) throw new Error("wrapped data key is not base64");
   const wrapping = await importWrapKey(master);
-  return crypto.subtle.unwrapKey(
+  // Extract once so HKDF can derive the hash subkey, then re-import the
+  // data key as non-extractable and wipe the raw bytes.
+  const extractable = await crypto.subtle.unwrapKey(
     "raw",
     wrapped,
     wrapping,
     "AES-KW",
     { name: "AES-GCM" },
-    false,
+    true,
     ["encrypt", "decrypt"],
   );
+  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", extractable));
+  const dataKey = await importDataKey(raw, ["encrypt", "decrypt"]);
+  const hashKey = await deriveHashKey(raw);
+  raw.fill(0);
+  return { dataKey, hashKey };
+}
+
+export async function unwrapDataKey(wrappedB64, masterSecret) {
+  const keys = await unwrapLicenseKeys(wrappedB64, masterSecret);
+  return keys.dataKey;
 }
 
 export function contentAad(licenseId, recordKey, version) {

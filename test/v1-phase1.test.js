@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import worker from "../worker.js";
 import { sqlFromNodeDatabase } from "../v1/sql.js";
 import { MIGRATIONS, currentVersion, migrateDo } from "../v1/schema.js";
-import { hmacHex, sha256Hex, wrapDataKey, unwrapDataKey, generateDataKey } from "../v1/crypto.js";
+import { hmacHex, sha256Hex, wrapDataKey, unwrapDataKey, generateDataKey, deriveHashKey } from "../v1/crypto.js";
 import { runTool } from "../v1/silo.js";
 import { exportLicense, restoreLicense, exportZip, readZipJson } from "../v1/backup.js";
 import { signS3Request } from "../v1/blobs.js";
@@ -182,8 +182,8 @@ describe("v1 phase 1", { concurrency: false }, () => {
 
   it("migrates a fresh database and a previous-version database", async () => {
     const fresh = freshDb();
-    assert.equal(migrateDo(fresh, "lic-fresh"), 4);
-    assert.equal(currentVersion(fresh), 4);
+    assert.equal(migrateDo(fresh, "lic-fresh"), 5);
+    assert.equal(currentVersion(fresh), 5);
     const indexes = fresh.all(`SELECT name FROM sqlite_master WHERE type = 'index'`).map(row => row.name);
     for (const name of [
       "idx_tasks_status_created",
@@ -204,12 +204,16 @@ describe("v1 phase 1", { concurrency: false }, () => {
     assert.equal(currentVersion(previous), 1);
     const shared = (await makeEnv()).shared;
     const dataKey = await generateDataKey();
+    const rawKey = new Uint8Array(await crypto.subtle.exportKey("raw", dataKey));
+    const hashKey = await deriveHashKey(rawKey);
+    rawKey.fill(0);
     const ctx = {
       sql: previous,
       shared,
       blobs: null,
       kv: null,
       dataKey,
+      hashKey,
       license: { id: "lic-prev", plan_tier: "template", channel: "stable", internal: 0, dek_version: 1 },
       actor: { kind: "owner", connection_id: null, vendor: null },
       now: () => "2026-12-15T00:00:00.000Z",
@@ -359,7 +363,7 @@ describe("v1 phase 1", { concurrency: false }, () => {
     assert.match(shown.text, /Tables only/);
 
     const health = await mcp(env, KEY_A, "health check:", {});
-    assert.match(health.text, /schema v4/);
+    assert.match(health.text, /schema v5/);
     const help = await mcp(env, KEY_A, "help:", {});
     assert.match(help.text, /quota board/);
     const setup = await mcp(env, KEY_A, "setup", {});

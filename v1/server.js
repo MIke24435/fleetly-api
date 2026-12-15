@@ -6,7 +6,7 @@ import { secretsMatch, licenseEnding } from "../licensing.js";
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
 import { createShared } from "./shared.js";
-import { unwrapDataKey, sha256Hex, hmacHex, generateDataKey, wrapDataKey, randomBytes, bytesToB64, contentAad, stagingSecretRejected } from "./crypto.js";
+import { unwrapLicenseKeys, sha256Hex, hmacHex, generateDataKey, wrapDataKey, randomBytes, bytesToB64, contentAad, stagingSecretRejected } from "./crypto.js";
 import { ulid } from "./ulid.js";
 import { blobsFromR2, blobsFromS3, encryptingBlobs } from "./blobs.js";
 import { kvFromBinding, readOpenCounts, formatOpenSummary, deleteOpenCounts } from "./counts.js";
@@ -22,6 +22,7 @@ import {
   shredSilo,
   sweepLicense,
   describeTask,
+  migrateContentHashes,
   RETENTION_FALLBACK_DAYS,
 } from "./silo.js";
 
@@ -119,6 +120,7 @@ export class LicenseSilo {
       });
       if (!license) return siloJson({ ok: false, error: "isolation" }, 403);
       const ctx = await this.context(license, body);
+      if (body.op !== "shred") await migrateContentHashes(ctx);
       if (body.op === "cron") {
         const task = fireScheduled(this.sql, body.task_id, ctx.now());
         if (task) {
@@ -196,8 +198,11 @@ export class LicenseSilo {
       actor = { kind: "connection", connection_id: rows[0].id, vendor: rows[0].vendor };
     }
     let dataKey = null;
+    let hashKey = null;
     if (license.wrapped_data_key && this.env && this.env.DATA_KEY_MASTER && !license.shredded) {
-      dataKey = await unwrapDataKey(license.wrapped_data_key, this.env.DATA_KEY_MASTER);
+      const keys = await unwrapLicenseKeys(license.wrapped_data_key, this.env.DATA_KEY_MASTER);
+      dataKey = keys.dataKey;
+      hashKey = keys.hashKey;
     }
     const shared = await ensureShared(this.env);
     const retentionDays = shared
@@ -217,6 +222,7 @@ export class LicenseSilo {
       pepper: this.env && this.env.METRICS_PEPPER,
       publicBase: (this.env && this.env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com",
       dataKey,
+      hashKey,
     };
   }
 }
@@ -271,7 +277,7 @@ export async function recordLegacyAudit(request, env, operator, action, result) 
 
 export async function handleV1Request(request, env, deps) {
   if (stagingSecretRejected(env)) {
-    return v1Json({ ok: false, error: "staging_secret_rejected" }, 503, { admin: true });
+    return v1Json({ ok: false, error: "qa_secret_rejected" }, 503, { admin: true });
   }
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
