@@ -3,6 +3,87 @@
 export const TEMPLATE_AMOUNT_CENTS = 4900;
 export const MEMBERSHIP_AMOUNT_CENTS = 800; // $8/mo Updates & Support (was $6/mo membership). Refund classification keys off this amount.
 
+// Countries Fleetly will not sell into at launch. One list so it can be
+// removed in a single place. EU 27, plus the rest of the EEA (Iceland,
+// Liechtenstein, Norway) and the UK. Stripe country codes are ISO 3166-1
+// alpha-2: the UK is GB, Greece is GR. UK and EL are accepted by
+// normalizeBuyerCountry and are not second entries.
+//
+// Stripe Checkout cannot reject a billing country when the session is
+// created. allowed_countries applies to shipping only, and Fleetly does
+// not collect a shipping address. The worker enforces this list on
+// checkout.session.completed, before any license is written or emailed.
+export const BLOCKED_BUYER_COUNTRIES = Object.freeze([
+  "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
+  "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
+  "SI", "ES", "SE",
+  "IS", "LI", "NO",
+  "GB",
+]);
+
+const BLOCKED_BUYER_COUNTRY_SET = new Set(BLOCKED_BUYER_COUNTRIES);
+
+export function normalizeBuyerCountry(value) {
+  const code = String(value == null ? "" : value).trim().toUpperCase();
+  if (code === "UK") return "GB";
+  if (code === "EL") return "GR";
+  return code;
+}
+
+export function isBlockedBuyerCountry(value) {
+  const code = normalizeBuyerCountry(value);
+  return code.length === 2 && BLOCKED_BUYER_COUNTRY_SET.has(code);
+}
+
+// Billing address, shipping address, card issuing country, and the
+// billing country stored on the payment method. Any one match refuses
+// the sale. A missing country is not a match.
+export function buyerRegionBlock(signals) {
+  const src = signals || {};
+  const countries = [];
+  for (const field of ["billing", "shipping", "card", "paymentMethodBilling"]) {
+    const code = normalizeBuyerCountry(src[field]);
+    if (!isBlockedBuyerCountry(code) || countries.includes(code)) continue;
+    countries.push(code);
+  }
+  return { blocked: countries.length > 0, countries: countries };
+}
+
+export function checkoutAddressCountries(session) {
+  const details = session && session.customer_details;
+  const billing = details && details.address && details.address.country || "";
+  const collected = session && session.collected_information && session.collected_information.shipping_details;
+  const shippingAddress = (collected && collected.address)
+    || (session && session.shipping_details && session.shipping_details.address)
+    || (session && session.shipping && session.shipping.address)
+    || null;
+  return {
+    billing: billing,
+    shipping: shippingAddress && shippingAddress.country || "",
+  };
+}
+
+// Buyer-facing copy. Short, and it does not say the block is permanent.
+export function regionRefusalEmail(refunded) {
+  const subject = "Fleetly isn't available in your region yet";
+  const text = refunded
+    ? "Thanks for your order. Fleetly isn't available in your region yet, so we've refunded this payment. It will go back to your original payment method.\n\n— The Fleetly team"
+    : "Thanks for your order. Fleetly isn't available in your region yet.\n\n— The Fleetly team";
+  const html = refunded
+    ? "<p>Thanks for your order. Fleetly isn't available in your region yet, so we've refunded this payment. It will go back to your original payment method.</p><p>— The Fleetly team</p>"
+    : "<p>Thanks for your order. Fleetly isn't available in your region yet.</p><p>— The Fleetly team</p>";
+  return { subject: subject, text: text, html: html };
+}
+
+// Dashboard-only defense in depth. Custom Radar rules need Radar for
+// Fraud Teams. The checkout webhook withholds the key when this rule is
+// off or a payment gets through. Paste the returned line under
+// Radar → Rules → Block.
+export function regionRadarBlockRule() {
+  const list = BLOCKED_BUYER_COUNTRIES.map(code => "'" + code.toLowerCase() + "'").join(", ");
+  return "Block if :card_country: IN (" + list + ") OR :billing_address_country: IN (" + list + ")";
+}
+
 // A $49 checkout is the template purchase. Stripe Tax can push the
 // charged total above $49 (e.g. $50.47 in Maryland), so the pre-tax
 // subtotal is the stable signal: amount_subtotal stays 4900 with or

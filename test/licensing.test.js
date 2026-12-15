@@ -5,12 +5,17 @@ import worker, { newPurchaseLicenseEmail } from "../worker.js";
 import { SETUP_MAP_URL } from "../setup-map-bytes.js";
 import {
   cancellationHtml,
+  BLOCKED_BUYER_COUNTRIES,
+  buyerRegionBlock,
   classifyRefund,
+  isBlockedBuyerCountry,
   isTemplateCheckout,
   nextPurchaseDate,
   ownsTemplateAfterCheckout,
   planForSubscriptionStatus,
   publicLicenseView,
+  regionRadarBlockRule,
+  regionRefusalEmail,
   secretsMatch,
 } from "../licensing.js";
 import { ADMIN_KEY, attachNamedAdmin } from "../v1/harness.js";
@@ -666,7 +671,8 @@ describe("licensing hardening", { concurrency: false }, () => {
       subscription: "sub_test_1",
     }), TEST_SECRET);
     assert.equal((await sub.json()).issued, true);
-    assert.equal(stripeCalls.length, 0);
+    // Card-country reads run before fulfillment. They are not a schedule.
+    assert.equal(stripeCalls.some(c => c.url.includes("/v1/subscription_schedules")), false);
   });
 
   it("does not create a second schedule when the buyer checks out again", async () => {
@@ -682,7 +688,7 @@ describe("licensing hardening", { concurrency: false }, () => {
       payment_intent: "pi_test_sched_2",
     }), TEST_SECRET);
     assert.equal((await second.json()).issued, true);
-    assert.equal(stripeCalls.length, nCalls);
+    assert.equal(stripeCalls.slice(nCalls).some(c => c.method === "POST" && c.url.includes("/v1/subscription_schedules")), false);
   });
 
   it("does not schedule when the checkout session has no customer", async () => {
@@ -697,7 +703,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(body.issued, true);
     assert.equal(body.updates_schedule.created, false);
     assert.equal(body.updates_schedule.error, "missing_customer_or_payment");
-    assert.equal(stripeCalls.length, 0);
+    assert.equal(stripeCalls.some(c => c.url.includes("/v1/subscription_schedules")), false);
     const key = await kv.get("test:license-email:buyer@example.com");
     const rec = await kv.get("test:license:" + key, "json");
     assert.equal(rec.plan, "template");
@@ -867,7 +873,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     // The refund mapping for the second checkout also points at the
     // paying key, so a refund of it revokes the right record.
     assert.equal((await kv.get("test:stripe-payment:pi_test_sched_2", "json")).key, key);
-    assert.equal(stripeCalls.length, nCalls);
+    assert.equal(stripeCalls.slice(nCalls).some(c => c.method === "POST" && c.url.includes("/v1/subscription_schedules")), false);
   });
 
   it("drops membership on past_due and unpaid, and cancellation mail hides the key", async () => {
@@ -1448,7 +1454,357 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(plain.html.includes("Customer Portal"), false);
     assert.equal(plain.text.includes("Customer Portal"), false);
   });
+
+  it("blocks the EU, the rest of the EEA, and the UK from one list", () => {
+    assert.equal(BLOCKED_BUYER_COUNTRIES.length, 31);
+    assert.equal(new Set(BLOCKED_BUYER_COUNTRIES).size, 31);
+    const eu = ["AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"];
+    for (const code of eu.concat(["IS", "LI", "NO", "GB"])) {
+      assert.equal(isBlockedBuyerCountry(code), true, code);
+    }
+    for (const code of ["US", "CA", "AU", "CH", "JP", "MX", "NZ", "BR", ""]) {
+      assert.equal(isBlockedBuyerCountry(code), false, code);
+    }
+    assert.equal(isBlockedBuyerCountry("uk"), true);
+    assert.equal(isBlockedBuyerCountry(" EL "), true);
+    assert.equal(buyerRegionBlock({ billing: "US", card: "GB" }).blocked, true);
+    assert.equal(buyerRegionBlock({ billing: "DE", card: "US" }).blocked, true);
+    assert.equal(buyerRegionBlock({ billing: "US", card: "US", shipping: "NO" }).countries.join(","), "NO");
+    assert.equal(buyerRegionBlock({}).blocked, false);
+    assert.equal(buyerRegionBlock({ billing: "CH", card: "CH" }).blocked, false);
+    const mail = regionRefusalEmail(true);
+    assert.equal(mail.subject, "Fleetly isn't available in your region yet");
+    assert.equal((mail.subject + mail.text + mail.html).toLowerCase().includes("never"), false);
+    assert.equal(regionRefusalEmail(false).text.includes("refunded"), false);
+    const rule = regionRadarBlockRule();
+    assert.match(rule, /^Block if :card_country: IN \(.+\) OR :billing_address_country: IN \(.+\)$/);
+    for (const code of BLOCKED_BUYER_COUNTRIES) {
+      const quoted = "'" + code.toLowerCase() + "'";
+      assert.equal(rule.split(quoted).length, 3, code);
+    }
+    assert.equal(rule.includes("'us'"), false);
+    assert.equal(rule.includes("'ch'"), false);
+  });
+
+  it("refunds a blocked billing country and does not issue or email a key", async () => {
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const emails = [];
+    const env = regionEnv(kv, stripeCalls, emails, { card: "US" });
+    const res = await postWebhook(env, regionCheckout({
+      event: { id: "evt_region_de", livemode: false },
+      customer_details: { email: "berlin@example.com", name: "Ada", address: { country: "DE" } },
+    }), TEST_SECRET);
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.issued, false);
+    assert.equal(body.refused, "region");
+    assert.equal(body.refunded, true);
+    assert.equal(body.email_sent, true);
+    assert.equal(storedLicenseRecords(kv).length, 0);
+    assert.equal(emails.length, 1);
+    assert.match(emails[0].subject, /isn't available in your region yet/);
+    assert.equal(JSON.stringify(emails[0]).toLowerCase().includes("never"), false);
+    assert.equal(JSON.stringify(emails[0]).includes("FL-"), false);
+    const refund = stripeCalls.find(c => c.url.includes("/v1/refunds"));
+    assert.ok(refund);
+    assert.equal(refund.method, "POST");
+    assert.match(refund.body, /payment_intent=pi_region/);
+    assert.equal(refund.idempotency, "fleetly-region-refund-pi_region");
+    assert.equal(stripeCalls.some(c => c.url.includes("/v1/subscription_schedules")), false);
+    assert.equal((await kv.get("test:stripe-payment:pi_region", "json")).product, "region_refusal");
+  });
+
+  it("refunds a UK card with a US billing address and leaves a US card alone", async () => {
+    const kv = memoryKv();
+    const blockedCalls = [];
+    const blockedMail = [];
+    const blocked = regionEnv(kv, blockedCalls, blockedMail, { card: "GB", pmBilling: "US" });
+    const refused = await postWebhook(blocked, regionCheckout({
+      event: { id: "evt_region_gb_card", livemode: false },
+      id: "cs_region_gb",
+      payment_intent: "pi_region_gb",
+      customer_details: { email: "mixed@example.com", name: "Pat", address: { country: "US" } },
+    }), TEST_SECRET);
+    assert.equal((await refused.json()).refused, "region");
+    assert.equal(storedLicenseRecords(kv).length, 0);
+    assert.equal(blockedMail.length, 1);
+    assert.equal(blockedCalls.some(c => c.method === "POST" && c.url.includes("/v1/subscription_schedules")), false);
+
+    const allowedCalls = [];
+    const allowedMail = [];
+    const allowed = regionEnv(kv, allowedCalls, allowedMail, { card: "US", pmBilling: "US" });
+    const ok = await postWebhook(allowed, regionCheckout({
+      event: { id: "evt_region_us", livemode: false },
+      id: "cs_region_us",
+      payment_intent: "pi_region_us",
+      customer: "cus_us",
+      customer_details: { email: "austin@example.com", name: "Sam", address: { country: "US" } },
+    }), TEST_SECRET);
+    const okBody = await ok.json();
+    assert.equal(okBody.issued, true);
+    assert.equal(okBody.updates_schedule.created, true);
+    const key = await kv.get("test:license-email:austin@example.com");
+    assert.match(key, /^FL-/);
+    assert.equal((await kv.get("test:license:" + key, "json")).status, "active");
+    assert.match(allowedMail.map(m => m.subject).join("\n"), /the key you received at purchase/);
+  });
+
+  it("issues a key when the country is missing, and refuses when the card country is still blocked", async () => {
+    const kv = memoryKv();
+    const openCalls = [];
+    const open = regionEnv(kv, openCalls, [], { card: "" });
+    const missing = await postWebhook(open, regionCheckout({
+      event: { id: "evt_region_missing", livemode: false },
+      id: "cs_region_missing",
+      payment_intent: "pi_region_missing",
+      customer_details: { email: "nocountry@example.com", name: "No Country" },
+    }), TEST_SECRET);
+    assert.equal((await missing.json()).issued, true);
+    assert.match(await kv.get("test:license-email:nocountry@example.com"), /^FL-/);
+
+    const cardCalls = [];
+    const cardMail = [];
+    const cardEnv = regionEnv(kv, cardCalls, cardMail, { card: "NO" });
+    const refused = await postWebhook(cardEnv, regionCheckout({
+      event: { id: "evt_region_no_card", livemode: false },
+      id: "cs_region_no",
+      payment_intent: "pi_region_no",
+      customer_details: { email: "oslo@example.com", name: "No Address" },
+    }), TEST_SECRET);
+    assert.equal((await refused.json()).refused, "region");
+    assert.equal(await kv.get("test:license-email:oslo@example.com"), null);
+    assert.equal(cardMail.length, 1);
+  });
+
+  it("does not issue a key when the card country cannot be read", async () => {
+    const kv = memoryKv();
+    const env = testEnv(kv, {
+      STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+      STRIPE_UPDATES_PRICE_ID_TEST: "price_test_8",
+      fetch: async (url) => {
+        if (String(url).includes("/v1/payment_intents/")) {
+          return new Response(JSON.stringify({ error: { message: "stripe down" } }), { status: 500 });
+        }
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const res = await postWebhook(env, regionCheckout({
+      event: { id: "evt_region_down", livemode: false },
+      customer_details: { email: "retry@example.com", name: "Retry", address: { country: "US" } },
+    }), TEST_SECRET);
+    assert.equal(res.status, 500);
+    assert.equal((await res.json()).error, "region_check_failed");
+    assert.equal(storedLicenseRecords(kv).length, 0);
+  });
+
+  it("keeps an existing key when a later blocked checkout is refunded or disputed", async () => {
+    const kv = memoryKv();
+    const emails = [];
+    const env = regionEnv(kv, [], emails, { card: "IE" });
+    await kv.put("test:license:FL-KEEP1-AAAA", JSON.stringify(activeRecord({
+      email: "keep@example.com",
+      stripe_customer: "cus_test",
+      plan: "membership",
+      purchased: "2026-06-01",
+    })));
+    await kv.put("test:license-customer:cus_test", "FL-KEEP1-AAAA");
+    await kv.put("test:license-email:keep@example.com", "FL-KEEP1-AAAA");
+    const checkout = await postWebhook(env, regionCheckout({
+      event: { id: "evt_region_again", livemode: false },
+      customer: "cus_test",
+      customer_details: { email: "keep@example.com", name: "Keep", address: { country: "US" } },
+    }), TEST_SECRET);
+    assert.equal((await checkout.json()).refused, "region");
+    assert.equal((await kv.get("test:license:FL-KEEP1-AAAA", "json")).status, "active");
+    assert.equal((await kv.get("test:license:FL-KEEP1-AAAA", "json")).purchased, "2026-06-01");
+
+    const refund = await postWebhook(env, {
+      id: "evt_region_refund",
+      livemode: false,
+      type: "charge.refunded",
+      data: { object: {
+        payment_intent: "pi_region",
+        customer: "cus_test",
+        amount: 4900,
+        amount_refunded: 4900,
+        refunded: true,
+      } },
+    }, TEST_SECRET);
+    assert.equal((await refund.json()).ignored, "region_refusal");
+    assert.equal((await kv.get("test:license:FL-KEEP1-AAAA", "json")).status, "active");
+
+    const dispute = await postWebhook(env, {
+      id: "evt_region_dispute",
+      livemode: false,
+      type: "charge.dispute.created",
+      data: { object: {
+        payment_intent: "pi_region",
+        customer: "cus_test",
+        billing_details: { email: "keep@example.com" },
+      } },
+    }, TEST_SECRET);
+    assert.equal((await dispute.json()).ignored, "region_refusal");
+    assert.equal((await kv.get("test:license:FL-KEEP1-AAAA", "json")).plan, "membership");
+  });
+
+  it("cancels a blocked subscription checkout and retries a failed refund without issuing a key", async () => {
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const emails = [];
+    let refundFails = true;
+    const env = testEnv(kv, {
+      STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+      fetch: async (url, init) => {
+        const u = String(url);
+        if (u.includes("api.stripe.com")) {
+          stripeCalls.push({ method: (init && init.method) || "GET", url: u });
+          if (u.includes("/v1/refunds")) {
+            if (refundFails) {
+              return new Response(JSON.stringify({ error: { message: "temporary" } }), { status: 500 });
+            }
+            return new Response(JSON.stringify({ id: "re_region_sub" }), { status: 200 });
+          }
+          if (u.includes("/v1/subscriptions/")) {
+            return new Response(JSON.stringify({ id: "sub_region", status: "canceled" }), { status: 200 });
+          }
+          return new Response("{}", { status: 200 });
+        }
+        if (u.includes("api.resend.com")) emails.push(JSON.parse(init.body));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const event = regionCheckout({
+      event: { id: "evt_region_sub", livemode: false },
+      mode: "subscription",
+      subscription: "sub_region",
+      customer_details: { email: "paris@example.com", name: "Paris", address: { country: "FR" } },
+    });
+    const first = await postWebhook(env, event, TEST_SECRET);
+    assert.equal(first.status, 500);
+    assert.equal(storedLicenseRecords(kv).length, 0);
+    assert.equal(emails.length, 0);
+    refundFails = false;
+    const second = await postWebhook(env, event, TEST_SECRET);
+    const body = await second.json();
+    assert.equal(second.status, 200);
+    assert.equal(body.issued, false);
+    assert.equal(body.refunded, true);
+    assert.equal(emails.length, 1);
+    assert.equal(storedLicenseRecords(kv).length, 0);
+    assert.ok(stripeCalls.some(c => c.method === "DELETE" && c.url.includes("/v1/subscriptions/sub_region")));
+    const deleted = await postWebhook(env, {
+      id: "evt_region_sub_deleted",
+      livemode: false,
+      type: "customer.subscription.deleted",
+      data: { object: { id: "sub_region", customer: "cus_test", status: "canceled" } },
+    }, TEST_SECRET);
+    assert.equal((await deleted.json()).ignored, "region_refusal");
+  });
+
+  it("treats an already-refunded payment as settled and still withholds the key", async () => {
+    const kv = memoryKv();
+    const emails = [];
+    const env = testEnv(kv, {
+      STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+      fetch: async (url, init) => {
+        const u = String(url);
+        if (u.includes("/v1/refunds")) {
+          return new Response(JSON.stringify({ error: { message: "Charge ch_1 has already been refunded." } }), { status: 400 });
+        }
+        if (u.includes("api.resend.com")) emails.push(JSON.parse(init.body));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const res = await postWebhook(env, regionCheckout({
+      event: { id: "evt_region_done", livemode: false },
+      customer_details: { email: "reykjavik@example.com", name: "Rey", address: { country: "IS" } },
+    }), TEST_SECRET);
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.refused, "region");
+    assert.equal(body.refunded, true);
+    assert.equal(emails.length, 1);
+    assert.equal(storedLicenseRecords(kv).length, 0);
+  });
+
+  it("sells to a Switzerland buyer the same way it sells to a US buyer", async () => {
+    const kv = memoryKv();
+    const emails = [];
+    const env = regionEnv(kv, [], emails, { card: "CH", pmBilling: "CH" });
+    const res = await postWebhook(env, regionCheckout({
+      event: { id: "evt_region_ch", livemode: false },
+      id: "cs_region_ch",
+      payment_intent: "pi_region_ch",
+      customer: "cus_ch",
+      customer_details: { email: "zurich@example.com", name: "Zurich", address: { country: "CH" } },
+    }), TEST_SECRET);
+    const body = await res.json();
+    assert.equal(body.issued, true);
+    assert.equal(body.updates_schedule.created, true);
+    assert.match(await kv.get("test:license-email:zurich@example.com"), /^FL-/);
+    assert.match(emails.map(m => m.subject).join("\n"), /the key you received at purchase/);
+  });
 });
+
+function storedLicenseRecords(kv) {
+  return [...kv.store.keys()].filter(k => /(^|:)license:[^:-]/.test(k));
+}
+
+function regionCheckout(overrides) {
+  return testCheckoutEvent(Object.assign({
+    event: { id: "evt_region", livemode: false },
+    id: "cs_region",
+    payment_intent: "pi_region",
+    customer: "cus_test",
+    amount_subtotal: 4900,
+    amount_total: 5047,
+  }, overrides || {}));
+}
+
+function regionEnv(kv, stripeCalls, emails, card) {
+  const country = card && Object.prototype.hasOwnProperty.call(card, "card") ? card.card : "US";
+  const pmBilling = card && card.pmBilling ? card.pmBilling : "";
+  return testEnv(kv, {
+    STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+    STRIPE_UPDATES_PRICE_ID_TEST: "price_test_8",
+    fetch: async (url, init) => {
+      const u = String(url);
+      if (u.includes("api.stripe.com")) {
+        const headers = init && init.headers ? init.headers : {};
+        stripeCalls.push({
+          method: (init && init.method) || "GET",
+          url: u,
+          body: init && init.body ? String(init.body) : "",
+          idempotency: headers["Idempotency-Key"] || headers["idempotency-key"] || "",
+        });
+        if (u.includes("/v1/payment_intents/")) {
+          return new Response(JSON.stringify({ id: "pi_region", payment_method: "pm_region" }), { status: 200 });
+        }
+        if (u.includes("/attach")) {
+          return new Response(JSON.stringify({ id: "pm_region", customer: "cus_test" }), { status: 200 });
+        }
+        if (u.includes("/v1/payment_methods/")) {
+          return new Response(JSON.stringify({
+            id: "pm_region",
+            card: country ? { country: country } : {},
+            billing_details: { address: pmBilling ? { country: pmBilling } : {} },
+            customer: "cus_test",
+          }), { status: 200 });
+        }
+        if (u.includes("/v1/refunds")) {
+          return new Response(JSON.stringify({ id: "re_region", status: "succeeded" }), { status: 200 });
+        }
+        if (u.includes("/v1/subscription_schedules")) {
+          return new Response(JSON.stringify({ id: "sub_sched_region" }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      }
+      if (u.includes("api.resend.com")) emails.push(JSON.parse(init.body));
+      return new Response("{}", { status: 200 });
+    },
+  });
+}
 
 function skills(env, key) {
   return worker.fetch(new Request(
