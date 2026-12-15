@@ -10,3 +10,70 @@ Cloudflare Worker behind `api.fleetlybots.com`.
 Skill content is embedded in `worker.js` (seeded from the Fleet Skills
 registry). License keys live in KV as `license:<KEY>` →
 `{"email","status":"active","created"}`. Deploys automatically on push.
+
+## Fleetly V1 server
+
+The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.
+`POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key or
+an OAuth bearer minted at `POST /api/v1/oauth/token`. Tool arguments do not
+select the license.
+
+Each license is one Durable Object (`LicenseSilo`) with its own SQLite
+database. The class is a wrangler export, reached as `ctx.exports.LicenseSilo`,
+so a pull-request version upload does not need a migration tag production
+does not have yet. Shared D1 (`FLEETLY_DB`) holds licenses, hashed keys, the AI
+catalog, `plan_features`, cron pointers, and content-free metrics. R2
+(`FLEETLY_BLOBS`) holds large results. KV (`OPEN_TASKS`) holds per-AI open
+counts for `GET /api/v1/open-tasks`.
+
+Stable licenses answer `Fleetly 1.0`. A license or key with `channel=beta`
+answers `Fleetly 1.1 beta`. `wrangler deploy --env staging` is a separate
+Worker with its own D1 database and Durable Object namespace. Replace the
+placeholder ids in `wrangler.toml` before that deploy.
+
+Until `FLEETLY_DB` is bound, `/mcp` returns 503 and the existing license
+routes are unchanged. V1 admin calls use a named operator key in the
+`x-admin-key` header, stored only as a hash. The first operator is created
+with `POST /api/v1/admin/operators` while `ADMIN_BOOTSTRAP_KEY` matches and
+no operators exist. Register, shred, and fan-out each write an `admin_audit`
+row. A connection key from onboard or rotate is shown once.
+
+Due tasks and stuck claims run every minute. Retention runs at 03:00 UTC.
+The audit chain is checked every hour. Staging links use
+`https://staging.mcp.fleetlybots.com`. Staging needs its own
+`DATA_KEY_MASTER`, `METRICS_PEPPER`, `ADMIN_BOOTSTRAP_KEY`, and
+`AUDIT_CHAIN_KEY` (`wrangler secret put <NAME> --env staging`). It rejects
+the QA fixture key (32 bytes of `0x07`), the test pepper, a missing
+`AUDIT_CHAIN_KEY`, and the QA audit-chain fixture.
+
+Legacy `POST /api/admin/*` routes use the named operator key
+(`x-admin-key`), `admin_audit`, and `RL_ADMIN`. `x-admin-secret` does not
+authorize them.
+
+`request_hash` and `name_hash` are an HMAC of the normalized text under a
+per-license subkey (`HKDF` info `fleetly-hash-v1` from that license's data
+key). The sweeper and shred clear those hashes. Production and staging
+refuse the QA master-key and pepper fingerprints, and they refuse a
+missing or QA `AUDIT_CHAIN_KEY`.
+
+`admin_audit.row_hash` is an HMAC-SHA256 under `AUDIT_CHAIN_KEY`. That
+secret is not stored in D1. After the hash-chain backfill, a seal row
+closes updates. The hourly cron writes the chain head (seq and hash) to
+KV and includes it in the admin log. When `RESEND_API_KEY` and
+`AUDIT_DIGEST_TO` are set, the same line is emailed. `AUDIT_DIGEST_TO`
+stays optional. Production logs a warning when it is unset. A broken chain is
+logged as `audit_chain_broken`.
+
+Sealed free-text metadata, same AES-GCM scheme as task content:
+`tasks.external_ref`, `tasks.required_tags`, `connections.account_label`,
+`connections.webhook_url`, `connections.schedule_json`,
+`connections.capability_tags`, `saved_reports.name`, `saved_queries.name`,
+`attachments.filename`, and the `report_style` setting. Status, timestamps,
+hashes, vendor, plan, and other enums stay plaintext. Report and query
+names are looked up by `name_hash`.
+
+Tests need Node 22 (`node:sqlite`). Run `npm test`.
+
+Secrets are wrangler secrets, never committed. Names: `DATA_KEY_MASTER`
+(base64 32 bytes), `METRICS_PEPPER`, and `AUDIT_CHAIN_KEY`. See
+`.dev.vars.example`.

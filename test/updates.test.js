@@ -25,6 +25,7 @@ import {
   templateTriggerFor,
   triggerToSlug,
 } from "../updates.js";
+import { ADMIN_KEY, attachNamedAdmin } from "../v1/harness.js";
 
 const KEY = "FL-HELLO-WXYZ";
 const OTHER = "FL-OTHER-ABCD";
@@ -72,9 +73,18 @@ function rich(text) {
 }
 
 async function post(env, path, body, headers) {
+  const hdrs = Object.assign({ "Content-Type": "application/json" }, headers || {});
+  if (String(path).startsWith("/api/admin")) {
+    await attachNamedAdmin(env, ADMIN_KEY);
+    const secret = hdrs["x-admin-secret"] || hdrs["X-Admin-Secret"];
+    if (secret === env.ADMIN_SECRET) hdrs["x-admin-key"] = ADMIN_KEY;
+    else if (secret && !hdrs["x-admin-key"]) hdrs["x-admin-key"] = "not-a-named-admin-key";
+    delete hdrs["x-admin-secret"];
+    delete hdrs["X-Admin-Secret"];
+  }
   return worker.fetch(new Request("https://api.fleetlybots.com" + path, {
     method: "POST",
-    headers: Object.assign({ "Content-Type": "application/json" }, headers || {}),
+    headers: hdrs,
     body: JSON.stringify(body == null ? {} : body),
   }), env);
 }
