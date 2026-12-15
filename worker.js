@@ -6,6 +6,8 @@
 import {
   cancellationHtml,
   classifyRefund,
+  MEMBERSHIP_AMOUNT_CENTS,
+  TEMPLATE_AMOUNT_CENTS,
   isActiveLicense,
   buyerRegionBlock,
   checkoutAddressCountries,
@@ -1720,6 +1722,31 @@ function moneyChargeId(obj) {
   return id.indexOf("ch_") === 0 ? id : "";
 }
 
+// Checkout stores stripe-invoice:<id>. A charge.refunded payload can still
+// name that id on the charge or on one of its refunds even when the charge
+// has no payment intent. stripe-node 18.4.0 (API version 2025-07-30.basil)
+// does not define Charge.invoice or Refund.invoice; this only reads a value
+// the webhook already carried, and only to load the saved mapping.
+function eventInvoiceId(obj) {
+  if (!obj) return "";
+  const direct = stripeId(obj.invoice);
+  if (direct) return direct;
+  const refunds = obj.refunds && Array.isArray(obj.refunds.data) ? obj.refunds.data : [];
+  for (const refund of refunds) {
+    const id = stripeId(refund && refund.invoice);
+    if (id) return id;
+  }
+  return "";
+}
+
+function productlessNeedsBasilInvoice(mapping, charge) {
+  if (mapping && mapping.product) return false;
+  const amount = Number(charge && charge.amount) || 0;
+  if (amount >= TEMPLATE_AMOUNT_CENTS) return false;
+  if (amount === MEMBERSHIP_AMOUNT_CENTS) return false;
+  return true;
+}
+
 async function subscriptionIdForInvoice(env, testMode, invoiceId) {
   if (!invoiceId) return { id: "" };
   if (!stripeSecretKey(env, testMode)) return { error: "not_configured" };
@@ -1767,39 +1794,52 @@ async function resolveMoneyTarget(obj, env, testMode) {
   const paymentIntent = stripeId(obj && obj.payment_intent);
   const chargeId = moneyChargeId(obj);
   let subscriptionId = stripeId(obj && obj.subscription);
+  const namedInvoice = eventInvoiceId(obj);
   const found = [];
   if (paymentIntent) found.push(await readMapping(env, testMode, "stripe-payment:", paymentIntent));
   if (chargeId) found.push(await readMapping(env, testMode, "stripe-charge:", chargeId));
   if (subscriptionId) found.push(await readMapping(env, testMode, "stripe-subscription:", subscriptionId));
+  if (namedInvoice) found.push(await readMapping(env, testMode, "stripe-invoice:", namedInvoice));
   for (const mapping of found) {
     if (isRegionRefusal(mapping)) return { key: "", mapping: mapping };
   }
+  let hit = null;
   for (const mapping of found) {
-    if (mapping && mapping.key) return { key: mapping.key, mapping: mapping };
+    if (mapping && mapping.key) {
+      hit = { key: mapping.key, mapping: mapping };
+      break;
+    }
   }
-  if (!subscriptionId && paymentIntent) {
+  let basilInvoiceId = "";
+  const needSubscription = !hit && !subscriptionId && !!paymentIntent;
+  const needBasilInvoice = !!paymentIntent && productlessNeedsBasilInvoice(hit && hit.mapping, obj);
+  if (needSubscription || needBasilInvoice) {
     const payments = await invoiceIdsForPaymentIntent(env, testMode, paymentIntent);
     if (payments.error) return { error: payments.error };
-    const hits = [];
-    for (const invoiceId of payments.ids || []) {
-      const sub = await subscriptionIdForInvoice(env, testMode, invoiceId);
-      if (sub.error) return { error: sub.error };
-      if (!sub.id) continue;
-      const mapped = await mappingForSubscription(env, testMode, sub.id);
-      if (mapped && isRegionRefusal(mapped.mapping)) return mapped;
-      if (mapped && mapped.key) hits.push(mapped);
-      subscriptionId = subscriptionId || sub.id;
+    basilInvoiceId = (payments.ids && payments.ids[0]) || "";
+    if (needSubscription) {
+      const hits = [];
+      for (const invoiceId of payments.ids || []) {
+        const sub = await subscriptionIdForInvoice(env, testMode, invoiceId);
+        if (sub.error) return { error: sub.error };
+        if (!sub.id) continue;
+        const mapped = await mappingForSubscription(env, testMode, sub.id);
+        if (mapped && isRegionRefusal(mapped.mapping)) return mapped;
+        if (mapped && mapped.key) hits.push(mapped);
+        subscriptionId = subscriptionId || sub.id;
+      }
+      if (hits.length === 1) hit = hits[0];
+      else if (hits.length > 1) return { review: true, ref: paymentIntent };
     }
-    if (hits.length === 1) return hits[0];
-    if (hits.length > 1) return { review: true, ref: paymentIntent };
   }
+  if (hit) return { key: hit.key, mapping: hit.mapping, invoiceId: basilInvoiceId };
   const customerId = stripeId(obj && obj.customer);
   if (customerId && env.LICENSES && (paymentIntent || subscriptionId)) {
     const loaded = await loadByCustomer(env, customerId, testMode);
     const record = loaded && loaded.record;
     const unscoped = record && !record.stripe_payment_intent && !record.stripe_subscription;
     if (loaded && (chargeMatchesLicense(record, paymentIntent, subscriptionId) || (paymentIntent && unscoped))) {
-      return { key: loaded.key, mapping: null };
+      return { key: loaded.key, mapping: null, invoiceId: basilInvoiceId };
     }
   }
   if (paymentIntent || chargeId) return { review: true, ref: paymentIntent || chargeId };
@@ -1845,7 +1885,7 @@ async function handleChargeRefunded(obj, env, testMode, event) {
   const storageKey = licenseStorageKey(target.key, testMode);
   const record = await env.LICENSES.get(storageKey, "json");
   if (!record) return json({ ok: true, revoked: false, reason: "no_license" });
-  const decision = classifyRefund(obj, target.mapping);
+  const decision = classifyRefund(obj, target.mapping, target.invoiceId);
   if (decision.action === "revoke") {
     record.status = "revoked";
     record.revoked_at = new Date().toISOString().split("T")[0];

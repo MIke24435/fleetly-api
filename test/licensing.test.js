@@ -212,6 +212,16 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(classifyRefund(
       { amount: 600, amount_refunded: 600, refunded: true },
       null).action, "ignore");
+    // A mapping with no product does not read charge.invoice. Membership
+    // comes from the invoice id the basil invoice_payments list resolved.
+    const productless = { key: "FL-NOPROD-0001" };
+    assert.equal(classifyRefund(
+      { amount: 848, amount_refunded: 848, refunded: true, invoice: "in_legacy" },
+      productless).action, "ignore");
+    assert.equal(classifyRefund(
+      { amount: 848, amount_refunded: 848, refunded: true },
+      productless,
+      "in_basil").action, "drop_membership");
     assert.equal(planForSubscriptionStatus("past_due"), "template");
     assert.equal(planForSubscriptionStatus("unpaid"), "template");
     assert.equal(planForSubscriptionStatus("active"), "membership");
@@ -2080,6 +2090,93 @@ describe("licensing hardening", { concurrency: false }, () => {
     }, TEST_SECRET);
     assert.equal((await legitRefund.json()).revoked, true);
     assert.equal((await kv.get("test:license:" + key, "json")).status, "revoked");
+  });
+
+  it("revokes a full refund that names the checkout invoice and has no payment intent", async () => {
+    const kv = memoryKv();
+    const env = regionEnv(kv, [], [], { card: "US" });
+    const checkout = await postWebhook(env, regionCheckout({
+      event: { id: "evt_inv_checkout", livemode: false },
+      id: "cs_inv_refund",
+      payment_intent: "pi_inv_checkout",
+      invoice: "in_sub_named",
+      customer: "cus_inv",
+      mode: "payment",
+      amount_subtotal: 4900,
+      amount_total: 4900,
+      customer_details: { email: "invoice-refund@example.com", name: "Invoice", address: { country: "US" } },
+    }), TEST_SECRET);
+    assert.equal((await checkout.json()).issued, true);
+    const key = await kv.get("test:license-email:invoice-refund@example.com");
+    assert.equal((await kv.get("test:stripe-invoice:in_sub_named", "json")).product, "template");
+
+    const refund = await postWebhook(env, {
+      id: "evt_inv_refund",
+      livemode: false,
+      type: "charge.refunded",
+      data: { object: {
+        id: "ch_inv_refund",
+        object: "charge",
+        customer: "cus_inv",
+        amount: 4900,
+        amount_refunded: 4900,
+        refunded: true,
+        refunds: {
+          object: "list",
+          data: [{ id: "re_inv", object: "refund", invoice: "in_sub_named" }],
+        },
+      } },
+    }, TEST_SECRET);
+    const body = await refund.json();
+    assert.equal(body.revoked, true);
+    assert.equal((await kv.get("test:license:" + key, "json")).status, "revoked");
+    assert.equal(await kv.get("test:unmatched-money:evt_inv_refund"), null);
+  });
+
+  it("drops membership from a product-less mapping using the basil invoice payment", async () => {
+    const kv = memoryKv();
+    const key = "FL-PLAIN-848X";
+    await kv.put("test:license:" + key, JSON.stringify(activeRecord({
+      plan: "membership",
+      owns_template: true,
+      stripe_customer: "cus_plain",
+      stripe_subscription: "sub_plain",
+      stripe_payment_intent: "pi_checkout_only",
+      status: "active",
+    })));
+    await kv.put("test:license-customer:cus_plain", key);
+    await kv.put("test:stripe-subscription:sub_plain", JSON.stringify({ key: key }));
+    const env = testEnv(kv, {
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes("/v1/invoice_payments")) {
+          return new Response(JSON.stringify(basilInvoicePayments("inpay_plain", "in_plain", "pi_plain_renew", false)), { status: 200 });
+        }
+        if (u.includes("/v1/invoices/in_plain")) {
+          return new Response(JSON.stringify(basilSubscriptionInvoice("in_plain", "sub_plain")), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const refund = await postWebhook(env, {
+      id: "evt_plain_refund",
+      livemode: false,
+      type: "charge.refunded",
+      data: { object: {
+        id: "ch_plain",
+        object: "charge",
+        payment_intent: "pi_plain_renew",
+        customer: "cus_plain",
+        amount: 848,
+        amount_refunded: 848,
+        refunded: true,
+      } },
+    }, TEST_SECRET);
+    assert.equal((await refund.json()).membership_dropped, true);
+    const record = await kv.get("test:license:" + key, "json");
+    assert.equal(record.status, "active");
+    assert.equal(record.plan, "template");
+    assert.equal(await kv.get("test:unmatched-money:evt_plain_refund"), null);
   });
 
   it("does not dispute a license from the customer or email alone", async () => {

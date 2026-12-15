@@ -192,11 +192,11 @@ export function ownsTemplateAfterCheckout(record, mode, includesTemplate) {
 
 // Full refund of the template purchase revokes the key. Any refund of a
 // membership charge only drops the plan. Receipt email is not an input.
-export function classifyRefund(charge, mapping) {
+export function classifyRefund(charge, mapping, resolvedInvoiceId) {
   const amount = Number(charge && charge.amount) || 0;
   const refundedAmount = Number(charge && charge.amount_refunded) || 0;
   const full = !!(charge && (charge.refunded === true || (amount > 0 && refundedAmount >= amount)));
-  const product = (mapping && mapping.product) || inferRefundProduct(charge);
+  const product = (mapping && mapping.product) || inferRefundProduct(charge, resolvedInvoiceId);
   if (product === "template") {
     if (full) return { action: "revoke", product: "template" };
     return { action: "ignore", reason: "partial_template_refund", product: "template" };
@@ -208,16 +208,17 @@ export function classifyRefund(charge, mapping) {
   return { action: "ignore", reason: "unknown_charge", product: "" };
 }
 
-function inferRefundProduct(charge) {
+function inferRefundProduct(charge, resolvedInvoiceId) {
   if (!charge) return "";
   // A $49 charge is the template even when it arrives on a subscription
   // invoice (the $49 one-time price plus the $8/mo updates subscription).
   // With Stripe Tax a $49 purchase totals $50.47 (5047 cents), so the
-  // check is a floor, not an exact amount: the store sells nothing else
-  // at $49 or more without an invoice, and every membership charge
-  // arrives on an invoice.
+  // check is a floor, not an exact amount.
   if (Number(charge.amount) >= TEMPLATE_AMOUNT_CENTS) return "template";
-  if (charge.invoice) return "membership";
+  // resolvedInvoiceId comes from the basil invoice_payments list
+  // (stripe-node 18.4.0, API version 2025-07-30.basil). Charge has no
+  // invoice field in that version, so a leftover charge.invoice is ignored.
+  if (resolvedInvoiceId) return "membership";
   if (Number(charge.amount) === MEMBERSHIP_AMOUNT_CENTS) return "membership";
   return "";
 }
