@@ -14,6 +14,7 @@ import {
   makeLicenseKey,
   nextPurchaseDate,
   ownsTemplateAfterCheckout,
+  paymentRefFromInvoice,
   publicLicenseView,
   regionRefusalEmail,
   stripeId,
@@ -1074,7 +1075,7 @@ function stripeFormEncode(value, prefix, out) {
 const STRIPE_API_VERSION = "2025-07-30.basil";
 async function stripeApi(env, testMode, method, path, params, headers) {
   const secret = stripeSecretKey(env, testMode);
-  if (!secret) return { ok: false, error: "not_configured" };
+  if (!secret) return { ok: false, error: "not_configured", code: "not_configured" };
   const init = {
     method: method,
     headers: {
@@ -1091,13 +1092,15 @@ async function stripeApi(env, testMode, method, path, params, headers) {
   try {
     res = await http(env)("https://api.stripe.com" + path, init);
   } catch (e) {
-    return { ok: false, error: "fetch_error" };
+    return { ok: false, error: "fetch_error", code: "fetch_error" };
   }
   let data = null;
   try { data = await res.json(); } catch (e) { data = null; }
   if (!res.ok) {
-    const msg = data && data.error && data.error.message ? data.error.message : "stripe_" + res.status;
-    return { ok: false, error: msg, status: res.status };
+    const err = data && data.error || {};
+    const code = err.code || ("stripe_" + res.status);
+    const msg = err.message || code;
+    return { ok: false, error: msg, code: code, status: res.status };
   }
   return { ok: true, data: data };
 }
@@ -1262,13 +1265,35 @@ function cardSignalsFromCharge(charge) {
   return { card: card, paymentMethodBilling: billing };
 }
 
+function maskSessionId(id) {
+  const text = String(id || "");
+  if (!text) return "";
+  return text.slice(-6);
+}
+
+function logRegionAlert(event, sessionId, code) {
+  try {
+    const row = { event: event, session: maskSessionId(sessionId) };
+    if (code) row.code = code;
+    console.warn(JSON.stringify(row));
+  } catch (e) { /* logging must not break the webhook */ }
+}
+
+function countrySignalPresent(signals) {
+  const src = signals || {};
+  for (const field of ["billing", "shipping", "card", "paymentMethodBilling"]) {
+    const code = String(src[field] == null ? "" : src[field]).trim();
+    if (code) return true;
+  }
+  return false;
+}
+
 // Card issuing country is not on the checkout session. Read it from the
-// PaymentIntent's payment method (or its charge) when a secret is set.
-// No secret means there is no card signal: address countries still apply.
-// A failed read is not treated as "some other country".
+// PaymentIntent's payment method (or its charge). A missing secret or a
+// failed read is a retryable failure: the caller must not issue a key.
 async function loadCheckoutCardSignals(env, testMode, session) {
   if (!stripeSecretKey(env, testMode)) {
-    return { ok: true, skipped: true, card: "", paymentMethodBilling: "" };
+    return { ok: false, code: "not_configured" };
   }
   const pi = session && session.payment_intent;
   if (pi && typeof pi === "object") {
@@ -1282,7 +1307,7 @@ async function loadCheckoutCardSignals(env, testMode, session) {
   const piId = stripeId(pi);
   if (!piId) return { ok: true, skipped: true, card: "", paymentMethodBilling: "" };
   const loaded = await stripeApi(env, testMode, "GET", "/v1/payment_intents/" + encodeURIComponent(piId));
-  if (!loaded.ok) return { ok: false, error: loaded.error || "payment_intent_lookup_failed" };
+  if (!loaded.ok) return { ok: false, code: loaded.code || "payment_intent_lookup_failed" };
   const data = loaded.data || {};
   if (data.payment_method && typeof data.payment_method === "object") {
     return Object.assign({ ok: true }, cardSignalsFromPaymentMethod(data.payment_method));
@@ -1290,7 +1315,7 @@ async function loadCheckoutCardSignals(env, testMode, session) {
   const pmId = typeof data.payment_method === "string" ? data.payment_method : "";
   if (pmId) {
     const pm = await stripeApi(env, testMode, "GET", "/v1/payment_methods/" + encodeURIComponent(pmId));
-    if (!pm.ok) return { ok: false, error: pm.error || "payment_method_lookup_failed" };
+    if (!pm.ok) return { ok: false, code: pm.code || "payment_method_lookup_failed" };
     return Object.assign({ ok: true }, cardSignalsFromPaymentMethod(pm.data));
   }
   if (data.latest_charge && typeof data.latest_charge === "object") {
@@ -1299,67 +1324,100 @@ async function loadCheckoutCardSignals(env, testMode, session) {
   const chargeId = stripeId(data.latest_charge);
   if (!chargeId) return { ok: true, card: "", paymentMethodBilling: "" };
   const charge = await stripeApi(env, testMode, "GET", "/v1/charges/" + encodeURIComponent(chargeId));
-  if (!charge.ok) return { ok: false, error: charge.error || "charge_lookup_failed" };
+  if (!charge.ok) return { ok: false, code: charge.code || "charge_lookup_failed" };
   return Object.assign({ ok: true }, cardSignalsFromCharge(charge.data));
 }
 
-function refundAlreadySettled(error) {
-  const msg = String(error || "").toLowerCase();
+function refundAlreadySettled(res) {
+  if (res && res.code === "charge_already_refunded") return true;
+  const msg = String(res && res.error || "").toLowerCase();
   return msg.includes("already been refunded") || msg.includes("charge_already_refunded");
 }
 
-function subscriptionCancelSettled(res) {
-  if (res && res.ok) return true;
-  const msg = String(res && res.error || "").toLowerCase();
-  return msg.includes("already canceled") || msg.includes("already cancelled") || msg.includes("no such subscription");
+function subscriptionStatusCanceled(sub) {
+  const status = sub && sub.status;
+  return status === "canceled" || status === "cancelled";
 }
 
-async function resolveCheckoutPaymentIntent(env, testMode, session) {
+// Settled when Stripe says the subscription status is canceled. A delete
+// that does not return that status is checked with a follow-up read.
+async function cancelRefusedSubscription(env, testMode, subscriptionId) {
+  const cancelled = await stripeApi(env, testMode, "DELETE",
+    "/v1/subscriptions/" + encodeURIComponent(subscriptionId));
+  if (subscriptionStatusCanceled(cancelled.data)) return { ok: true };
+  if (cancelled.ok && (!cancelled.data || !cancelled.data.status)) return { ok: true };
+  const loaded = await stripeApi(env, testMode, "GET",
+    "/v1/subscriptions/" + encodeURIComponent(subscriptionId));
+  if (subscriptionStatusCanceled(loaded.data)) return { ok: true };
+  return { ok: false, code: (!cancelled.ok && cancelled.code) || (!loaded.ok && loaded.code) || "subscription_cancel_failed" };
+}
+
+async function resolveCheckoutPayment(env, testMode, session) {
   const direct = stripeId(session && session.payment_intent);
-  if (direct) return { id: direct };
+  if (direct) return { id: direct, chargeId: "" };
   const invoiceId = stripeId(session && session.invoice);
-  if (!invoiceId) return { id: "" };
-  if (!stripeSecretKey(env, testMode)) return { error: "not_configured" };
+  if (!invoiceId) return { id: "", chargeId: "" };
+  if (!stripeSecretKey(env, testMode)) return { code: "not_configured" };
   const invoice = await stripeApi(env, testMode, "GET", "/v1/invoices/" + encodeURIComponent(invoiceId));
-  if (!invoice.ok) return { error: invoice.error || "invoice_lookup_failed" };
-  return { id: stripeId(invoice.data && invoice.data.payment_intent) };
+  if (!invoice.ok) return { code: invoice.code || "invoice_lookup_failed" };
+  let ref = paymentRefFromInvoice(invoice.data);
+  if (!ref.paymentIntent && !ref.charge) {
+    const listed = await stripeApi(env, testMode, "GET",
+      "/v1/invoices/" + encodeURIComponent(invoiceId) + "/payments");
+    if (!listed.ok) return { code: listed.code || "invoice_payments_lookup_failed" };
+    ref = paymentRefFromInvoice({ payments: listed.data });
+  }
+  if (!ref.paymentIntent && !ref.charge) return { code: "missing_payment_intent" };
+  return { id: ref.paymentIntent || "", chargeId: ref.charge || "" };
+}
+
+async function putRegionMarker(env, name) {
+  const existing = parseJson(await env.LICENSES.get(name), null);
+  // A row that already points at a license key is the buyer's real
+  // payment. A region refusal must not replace it.
+  if (existing && existing.key) return;
+  await env.LICENSES.put(name, JSON.stringify({ key: "", product: "region_refusal", ignore: true }));
 }
 
 async function markRegionRefusal(env, testMode, session, paymentIntentId) {
   if (!env.LICENSES) return;
   const prefix = nsPrefix(testMode);
-  const mapping = JSON.stringify({ key: "", product: "region_refusal", ignore: true });
   const sessionId = session && session.id || "";
   const subscriptionId = stripeId(session && session.subscription);
   const invoiceId = stripeId(session && session.invoice);
-  if (sessionId) await env.LICENSES.put(prefix + "stripe-checkout:" + sessionId, mapping);
-  if (paymentIntentId) await env.LICENSES.put(prefix + "stripe-payment:" + paymentIntentId, mapping);
-  if (subscriptionId) await env.LICENSES.put(prefix + "stripe-subscription:" + subscriptionId, mapping);
-  if (invoiceId) await env.LICENSES.put(prefix + "stripe-invoice:" + invoiceId, mapping);
+  const customerId = stripeId(session && session.customer);
+  if (sessionId) await putRegionMarker(env, prefix + "stripe-checkout:" + sessionId);
+  if (paymentIntentId) await putRegionMarker(env, prefix + "stripe-payment:" + paymentIntentId);
+  if (subscriptionId) await putRegionMarker(env, prefix + "stripe-subscription:" + subscriptionId);
+  if (invoiceId) await putRegionMarker(env, prefix + "stripe-invoice:" + invoiceId);
+  if (customerId) await putRegionMarker(env, prefix + "stripe-customer-region:" + customerId);
 }
 
-async function settleRegionRefusal(env, testMode, session, paymentIntentId) {
+async function settleRegionRefusal(env, testMode, session, payment) {
+  const paymentIntentId = payment && payment.id || "";
+  const chargeId = payment && payment.chargeId || "";
   const amount = Number(session && session.amount_total);
-  const charged = amount > 0 || !!paymentIntentId;
-  if (charged && !paymentIntentId) return { ok: false, error: "missing_payment_intent", refunded: false };
+  const charged = amount > 0 || !!paymentIntentId || !!chargeId;
+  if (charged && !paymentIntentId && !chargeId) return { ok: false, code: "missing_payment_intent", refunded: false };
   let refunded = false;
   // A zero-total session has nothing to send back. Any other payment
-  // intent is refunded in full, tax included, by omitting `amount`.
-  if (paymentIntentId && amount !== 0) {
-    const res = await stripeApi(env, testMode, "POST", "/v1/refunds", {
-      payment_intent: paymentIntentId,
-      reason: "requested_by_customer",
-    }, { "Idempotency-Key": "fleetly-region-refund-" + paymentIntentId });
-    if (res.ok || refundAlreadySettled(res.error)) refunded = true;
-    else return { ok: false, error: res.error || "refund_failed", refunded: false };
+  // is refunded in full, tax included, by omitting `amount`. The
+  // idempotency key stays fleetly-region-refund- plus the payment id.
+  const refundId = paymentIntentId || chargeId;
+  if (refundId && amount !== 0) {
+    const params = { reason: "requested_by_customer" };
+    if (paymentIntentId) params.payment_intent = paymentIntentId;
+    else params.charge = chargeId;
+    const res = await stripeApi(env, testMode, "POST", "/v1/refunds", params, {
+      "Idempotency-Key": "fleetly-region-refund-" + refundId,
+    });
+    if (res.ok || refundAlreadySettled(res)) refunded = true;
+    else return { ok: false, code: res.code || "refund_failed", refunded: false };
   }
   const subscriptionId = stripeId(session && session.subscription);
   if (subscriptionId) {
-    const cancelled = await stripeApi(env, testMode, "DELETE",
-      "/v1/subscriptions/" + encodeURIComponent(subscriptionId));
-    if (!subscriptionCancelSettled(cancelled)) {
-      return { ok: false, error: (cancelled && cancelled.error) || "subscription_cancel_failed", refunded: refunded };
-    }
+    const cancelled = await cancelRefusedSubscription(env, testMode, subscriptionId);
+    if (!cancelled.ok) return { ok: false, code: cancelled.code || "subscription_cancel_failed", refunded: refunded };
   }
   return { ok: true, refunded: refunded };
 }
@@ -1399,26 +1457,21 @@ async function sendRegionRefusalEmail(env, email, testMode, sessionId, refunded)
 // mapping is stored first so a charge.refunded or subscription.deleted
 // event cannot revoke a different key on the same Stripe customer.
 async function refuseRegionCheckout(obj, env, testMode, block) {
-  const payment = await resolveCheckoutPaymentIntent(env, testMode, obj);
-  if (payment.error) {
-    return json({ ok: false, error: "region_refund_failed", detail: payment.error }, 500);
+  const payment = await resolveCheckoutPayment(env, testMode, obj);
+  if (payment.code) {
+    logRegionAlert("region_refund_failed", obj.id, payment.code);
+    return json({ ok: false, error: "region_refund_failed" }, 500);
   }
   await markRegionRefusal(env, testMode, obj, payment.id || "");
-  const settled = await settleRegionRefusal(env, testMode, obj, payment.id || "");
+  const settled = await settleRegionRefusal(env, testMode, obj, payment);
   if (!settled.ok) {
-    return json({ ok: false, error: "region_refund_failed", detail: settled.error }, 500);
+    logRegionAlert("region_refund_failed", obj.id, settled.code || "refund_failed");
+    return json({ ok: false, error: "region_refund_failed" }, 500);
   }
   const email = ((obj.customer_details && obj.customer_details.email) || obj.customer_email || "").trim();
   const mail = await sendRegionRefusalEmail(env, email, testMode, obj.id || "", settled.refunded);
   if (mail.retry) return json({ ok: false, error: "region_email_failed" }, 500);
-  try {
-    console.warn(JSON.stringify({
-      event: "region_refusal",
-      session: obj.id || "",
-      countries: block.countries,
-      refunded: settled.refunded,
-    }));
-  } catch (e) { /* logging must never break the webhook */ }
+  logRegionAlert("region_refusal", obj.id);
   return json({
     ok: true,
     issued: false,
@@ -1430,31 +1483,32 @@ async function refuseRegionCheckout(obj, env, testMode, block) {
 }
 
 async function handleCheckoutCompleted(obj, env, testMode) {
+  if (!stripeSecretKey(env, testMode)) {
+    logRegionAlert("region_check_failed", obj.id, "not_configured");
+    return json({ ok: false, error: "region_check_failed" }, 500);
+  }
   const address = checkoutAddressCountries(obj);
   let card = { card: "", paymentMethodBilling: "" };
   // An address that is already in the blocked list is enough. The card
   // read still runs for everyone else, including a US billing address
-  // paired with a UK-issued card.
+  // paired with a UK-issued card. A failed read retries; it does not
+  // issue a key.
   if (!buyerRegionBlock(address).blocked) {
     card = await loadCheckoutCardSignals(env, testMode, obj);
     if (!card.ok) {
-      try {
-        console.warn(JSON.stringify({
-          event: "region_check_failed",
-          session: obj.id || "",
-          error: card.error || "",
-        }));
-      } catch (e) { /* logging must never break the webhook */ }
-      return json({ ok: false, error: "region_check_failed", detail: card.error }, 500);
+      logRegionAlert("region_check_failed", obj.id, card.code || "region_check_failed");
+      return json({ ok: false, error: "region_check_failed" }, 500);
     }
   }
-  const block = buyerRegionBlock({
+  const signals = {
     billing: address.billing,
     shipping: address.shipping,
     card: card.card,
     paymentMethodBilling: card.paymentMethodBilling,
-  });
+  };
+  const block = buyerRegionBlock(signals);
   if (block.blocked) return refuseRegionCheckout(obj, env, testMode, block);
+  if (!countrySignalPresent(signals)) logRegionAlert("region_unknown", obj.id);
   const email = ((obj.customer_details && obj.customer_details.email) || obj.customer_email || "").trim();
   const name = (obj.customer_details && obj.customer_details.name) || "";
   const mode = obj.mode === "subscription" ? "subscription" : "payment";
@@ -1615,16 +1669,45 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   return json({ ok: true, issued: true, email_sent: mail.sent, test: !!testMode, updates_schedule: updatesSchedule });
 }
 
+function chargeMatchesLicense(record, paymentIntent, subscriptionId) {
+  if (!record) return false;
+  if (paymentIntent && record.stripe_payment_intent && record.stripe_payment_intent === paymentIntent) return true;
+  if (subscriptionId && record.stripe_subscription && record.stripe_subscription === subscriptionId) return true;
+  return false;
+}
+
 async function resolveRefundTarget(obj, env, testMode) {
   const prefix = nsPrefix(testMode);
   const paymentIntent = stripeId(obj.payment_intent);
+  const customerId = stripeId(obj.customer);
+  const subscriptionId = stripeId(obj.subscription);
   let mapping = null;
   if (env.LICENSES && paymentIntent) {
     mapping = parseJson(await env.LICENSES.get(prefix + "stripe-payment:" + paymentIntent), null);
   }
+  if (isRegionRefusal(mapping)) return { key: "", mapping: mapping };
+  const customerRefused = customerId
+    ? await regionRefusalRecorded(env, testMode, "stripe-customer-region:", customerId) : false;
+  // A charge.refunded with no payment intent cannot be tied to a license.
+  // Falling through to the customer would revoke an earlier purchase.
+  if (!paymentIntent) {
+    if (customerRefused) return { key: "", mapping: { ignore: true, product: "region_refusal" } };
+    return { key: "", mapping: mapping };
+  }
   let key = mapping && mapping.key ? mapping.key : "";
-  if (!key && env.LICENSES && obj.customer) {
-    key = await env.LICENSES.get(prefix + "license-customer:" + stripeId(obj.customer)) || "";
+  if (!key && customerRefused) {
+    return { key: "", mapping: { ignore: true, product: "region_refusal" } };
+  }
+  if (!key && env.LICENSES && customerId) {
+    const loaded = await loadByCustomer(env, customerId, testMode);
+    // Customer fallback only when this charge is the license's payment
+    // intent or subscription. Rows that never stored either id still
+    // resolve by customer, which is how an $8 refund finds its key.
+    const record = loaded && loaded.record;
+    const unscoped = record && !record.stripe_payment_intent && !record.stripe_subscription;
+    if (loaded && (chargeMatchesLicense(record, paymentIntent, subscriptionId) || unscoped)) {
+      key = loaded.key;
+    }
   }
   return { key: key, mapping: mapping };
 }

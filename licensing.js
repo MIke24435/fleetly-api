@@ -5,9 +5,11 @@ export const MEMBERSHIP_AMOUNT_CENTS = 800; // $8/mo Updates & Support (was $6/m
 
 // Countries Fleetly will not sell into at launch. One list so it can be
 // removed in a single place. EU 27, plus the rest of the EEA (Iceland,
-// Liechtenstein, Norway) and the UK. Stripe country codes are ISO 3166-1
-// alpha-2: the UK is GB, Greece is GR. UK and EL are accepted by
-// normalizeBuyerCountry and are not second entries.
+// Liechtenstein, Norway), the UK, UK crown dependencies, and EU outermost
+// regions that Stripe bills under their own codes. Switzerland stays off
+// the list. Stripe country codes are ISO 3166-1 alpha-2: the UK is GB,
+// Greece is GR. UK and EL are accepted by normalizeBuyerCountry and are
+// not second entries.
 //
 // Stripe Checkout cannot reject a billing country when the session is
 // created. allowed_countries applies to shipping only, and Fleetly does
@@ -19,6 +21,8 @@ export const BLOCKED_BUYER_COUNTRIES = Object.freeze([
   "SI", "ES", "SE",
   "IS", "LI", "NO",
   "GB",
+  // UK crown dependencies and EU outermost regions.
+  "GG", "JE", "IM", "GI", "AX", "GP", "MQ", "GF", "RE", "YT",
 ]);
 
 const BLOCKED_BUYER_COUNTRY_SET = new Set(BLOCKED_BUYER_COUNTRIES);
@@ -79,6 +83,38 @@ export function regionRefusalEmail(refunded) {
 // Fraud Teams. The checkout webhook withholds the key when this rule is
 // off or a payment gets through. Paste the returned line under
 // Radar → Rules → Block.
+// Basil invoices (2025-07-30, the version this worker pins) omit
+// invoice.payment_intent. The payment sits on invoice.payments[] as an
+// InvoicePayment: payment.payment_intent, or payment.charge when that
+// is the only id.
+export function paymentRefFromInvoice(invoice) {
+  const payments = invoice && invoice.payments;
+  const rows = Array.isArray(payments) ? payments
+    : (payments && Array.isArray(payments.data) ? payments.data : []);
+  let paymentIntent = "";
+  let charge = "";
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const payment = row.payment && typeof row.payment === "object" ? row.payment : row;
+    const status = String(row.status || "");
+    if (status && status !== "paid" && status !== "open") continue;
+    const pi = idOf(payment.payment_intent);
+    const ch = idOf(payment.charge);
+    if (status === "paid" && pi) return { paymentIntent: pi, charge: ch };
+    if (pi && !paymentIntent) paymentIntent = pi;
+    if (ch && !charge) charge = ch;
+  }
+  if (!paymentIntent && invoice) paymentIntent = idOf(invoice.payment_intent);
+  if (!charge && invoice) charge = idOf(invoice.charge);
+  return { paymentIntent: paymentIntent, charge: charge };
+}
+
+function idOf(value) {
+  if (!value) return "";
+  if (typeof value === "string") return value;
+  return value.id || "";
+}
+
 export function regionRadarBlockRule() {
   const list = BLOCKED_BUYER_COUNTRIES.map(code => "'" + code.toLowerCase() + "'").join(", ");
   return "Block if :card_country: IN (" + list + ") OR :billing_address_country: IN (" + list + ")";

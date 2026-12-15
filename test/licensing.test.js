@@ -12,6 +12,7 @@ import {
   isTemplateCheckout,
   nextPurchaseDate,
   ownsTemplateAfterCheckout,
+  paymentRefFromInvoice,
   planForSubscriptionStatus,
   publicLicenseView,
   regionRadarBlockRule,
@@ -48,6 +49,8 @@ function testEnv(kv, extra) {
     NOTION_TOKEN: "ntn_test",
     STRIPE_WEBHOOK_SECRET: LIVE_SECRET,
     STRIPE_WEBHOOK_SECRET_TEST: TEST_SECRET,
+    STRIPE_SECRET_KEY: "sk_live_fake",
+    STRIPE_SECRET_KEY_TEST: "sk_test_fake",
     fetch: async () => new Response("{}", { status: 200 }),
   }, extra || {});
 }
@@ -619,7 +622,7 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(body.issued, true);
     assert.equal(body.updates_schedule.created, false);
     assert.equal(body.updates_schedule.error, "not_configured");
-    assert.equal(stripeCalls.length, 0);
+    assert.equal(stripeCalls.some(url => String(url).includes("/v1/subscription_schedules")), false);
     const key = await kv.get("test:license-email:buyer@example.com");
     const rec = await kv.get("test:license:" + key, "json");
     assert.equal(rec.plan, "template");
@@ -1022,7 +1025,8 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(await kv.get("stripe-event:evt_once"), "done");
     const second = await postWebhook(env, event, LIVE_SECRET);
     assert.equal((await second.json()).deduped, true);
-    assert.equal(calls, 1);
+    // Card-country read, then the one welcome email. The retry adds neither.
+    assert.equal(calls, 2);
   });
 
   it("sends the welcome license email on a new purchase and leaves renewal mail unchanged", async () => {
@@ -1456,10 +1460,11 @@ describe("licensing hardening", { concurrency: false }, () => {
   });
 
   it("blocks the EU, the rest of the EEA, and the UK from one list", () => {
-    assert.equal(BLOCKED_BUYER_COUNTRIES.length, 31);
-    assert.equal(new Set(BLOCKED_BUYER_COUNTRIES).size, 31);
+    assert.equal(BLOCKED_BUYER_COUNTRIES.length, 41);
+    assert.equal(new Set(BLOCKED_BUYER_COUNTRIES).size, 41);
     const eu = ["AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"];
-    for (const code of eu.concat(["IS", "LI", "NO", "GB"])) {
+    const territories = ["GG", "JE", "IM", "GI", "AX", "GP", "MQ", "GF", "RE", "YT"];
+    for (const code of eu.concat(["IS", "LI", "NO", "GB"], territories)) {
       assert.equal(isBlockedBuyerCountry(code), true, code);
     }
     for (const code of ["US", "CA", "AU", "CH", "JP", "MX", "NZ", "BR", ""]) {
@@ -1745,7 +1750,225 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.match(await kv.get("test:license-email:zurich@example.com"), /^FL-/);
     assert.match(emails.map(m => m.subject).join("\n"), /the key you received at purchase/);
   });
+
+  it("refunds a basil invoice through invoice.payments", async () => {
+    const invoice = {
+      id: "in_basil",
+      object: "invoice",
+      payments: {
+        object: "list",
+        data: [{
+          id: "inpay_basil",
+          object: "invoice_payment",
+          status: "paid",
+          payment: { type: "payment_intent", payment_intent: "pi_basil" },
+        }],
+      },
+    };
+    assert.equal(Object.prototype.hasOwnProperty.call(invoice, "payment_intent"), false);
+    assert.equal(paymentRefFromInvoice(invoice).paymentIntent, "pi_basil");
+    assert.equal(paymentRefFromInvoice({
+      payments: { data: [{ status: "paid", payment: { type: "charge", charge: "ch_basil" } }] },
+    }).charge, "ch_basil");
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const emails = [];
+    const env = testEnv(kv, {
+      STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+      fetch: async (url, init) => {
+        const u = String(url);
+        if (u.includes("api.stripe.com")) {
+          const headers = init && init.headers ? init.headers : {};
+          stripeCalls.push({
+            method: (init && init.method) || "GET",
+            url: u,
+            body: init && init.body ? String(init.body) : "",
+            idempotency: headers["Idempotency-Key"] || "",
+          });
+          if (u.includes("/v1/invoices/in_basil")) {
+            return new Response(JSON.stringify(invoice), { status: 200 });
+          }
+          if (u.includes("/v1/refunds")) {
+            return new Response(JSON.stringify({ id: "re_basil", status: "succeeded" }), { status: 200 });
+          }
+          if (u.includes("/v1/subscriptions/sub_basil")) {
+            return new Response(JSON.stringify({ id: "sub_basil", status: "canceled" }), { status: 200 });
+          }
+          return new Response("{}", { status: 200 });
+        }
+        if (u.includes("api.resend.com")) emails.push(JSON.parse(init.body));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const res = await postWebhook(env, regionCheckout({
+      event: { id: "evt_basil", livemode: false },
+      id: "cs_basil_session",
+      payment_intent: "",
+      invoice: "in_basil",
+      mode: "subscription",
+      subscription: "sub_basil",
+      customer_details: { email: "basil@example.com", name: "Basil", address: { country: "DE" } },
+    }), TEST_SECRET);
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.issued, false);
+    assert.equal(body.refunded, true);
+    assert.equal(storedLicenseRecords(kv).length, 0);
+    const refund = stripeCalls.find(c => c.url.includes("/v1/refunds"));
+    assert.ok(refund);
+    assert.match(refund.body, /payment_intent=pi_basil/);
+    assert.equal(refund.idempotency, "fleetly-region-refund-pi_basil");
+    assert.equal(emails.length, 1);
+  });
+
+  it("treats a canceled subscription status as already cancelled", async () => {
+    const kv = memoryKv();
+    let reads = 0;
+    const env = testEnv(kv, {
+      STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+      fetch: async (url, init) => {
+        const u = String(url);
+        const method = (init && init.method) || "GET";
+        if (u.includes("/v1/refunds")) {
+          return new Response(JSON.stringify({ id: "re_status", status: "succeeded" }), { status: 200 });
+        }
+        if (u.includes("/v1/subscriptions/sub_status") && method === "DELETE") {
+          return new Response(JSON.stringify({ error: { code: "resource_missing", message: "nope" } }), { status: 404 });
+        }
+        if (u.includes("/v1/subscriptions/sub_status") && method === "GET") {
+          reads += 1;
+          return new Response(JSON.stringify({ id: "sub_status", status: "canceled" }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const res = await postWebhook(env, regionCheckout({
+      event: { id: "evt_sub_status", livemode: false },
+      id: "cs_sub_status",
+      subscription: "sub_status",
+      customer_details: { email: "status@example.com", name: "Status", address: { country: "DE" } },
+    }), TEST_SECRET);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).refunded, true);
+    assert.equal(reads, 1);
+    assert.equal(storedLicenseRecords(kv).length, 0);
+  });
+
+  it("does not issue a license when the Stripe secret or the card lookup fails", async () => {
+    const logs = [];
+    const orig = console.warn;
+    console.warn = (line) => logs.push(String(line));
+    try {
+      const kv = memoryKv();
+      const env = testEnv(kv, { STRIPE_SECRET_KEY: "", STRIPE_SECRET_KEY_TEST: "" });
+      const res = await postWebhook(env, regionCheckout({
+        event: { id: "evt_nosecret", livemode: false },
+        id: "cs_test_nosecretXYZ",
+        customer_details: { email: "nosecret@example.com", name: "No", address: { country: "US" } },
+      }), TEST_SECRET);
+      assert.equal(res.status, 500);
+      assert.equal((await res.json()).error, "region_check_failed");
+      assert.equal(storedLicenseRecords(kv).length, 0);
+      const alert = logs.map(parseLog).find(row => row && row.event === "region_check_failed");
+      assert.equal(alert.code, "not_configured");
+      assert.equal(alert.session, "retXYZ");
+      assert.equal(JSON.stringify(alert).includes("cs_"), false);
+
+      logs.length = 0;
+      const kv2 = memoryKv();
+      const env2 = testEnv(kv2, {
+        STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+        fetch: async (url) => {
+          if (String(url).includes("api.stripe.com")) {
+            return new Response(JSON.stringify({
+              error: { code: "rate_limit", message: "secret sk_test_fake too many" },
+            }), { status: 429 });
+          }
+          return new Response("{}", { status: 200 });
+        },
+      });
+      const res2 = await postWebhook(env2, regionCheckout({
+        event: { id: "evt_lookup", livemode: false },
+        id: "cs_lookup_session",
+        customer_details: { email: "lookup@example.com", name: "Look", address: { country: "US" } },
+      }), TEST_SECRET);
+      assert.equal(res2.status, 500);
+      assert.equal(storedLicenseRecords(kv2).length, 0);
+      const raw = logs.join("\n");
+      assert.equal(raw.includes("sk_test_fake"), false);
+      assert.equal(raw.includes("too many"), false);
+      const alert2 = logs.map(parseLog).find(row => row && row.event === "region_check_failed");
+      assert.equal(alert2.code, "rate_limit");
+      assert.equal(alert2.session, "ession");
+    } finally {
+      console.warn = orig;
+    }
+  });
+
+  it("completes a sale when every country signal is missing and logs region_unknown", async () => {
+    const logs = [];
+    const orig = console.warn;
+    console.warn = (line) => logs.push(String(line));
+    try {
+      const kv = memoryKv();
+      const env = regionEnv(kv, [], [], { card: "" });
+      const res = await postWebhook(env, regionCheckout({
+        event: { id: "evt_unknown_region", livemode: false },
+        id: "cs_unknown_region1",
+        payment_intent: "pi_unknown_region",
+        customer_details: { email: "unknown-region@example.com", name: "Unknown" },
+      }), TEST_SECRET);
+      assert.equal((await res.json()).issued, true);
+      assert.match(await kv.get("test:license-email:unknown-region@example.com"), /^FL-/);
+      const alert = logs.map(parseLog).find(row => row && row.event === "region_unknown");
+      assert.ok(alert);
+      assert.equal(alert.session, "egion1");
+      assert.equal(JSON.stringify(alert).includes("cs_unknown_region1"), false);
+    } finally {
+      console.warn = orig;
+    }
+  });
+
+  it("does not revoke an earlier license when a region-refused charge has no payment intent", async () => {
+    const kv = memoryKv();
+    const env = regionEnv(kv, [], [], { card: "DE" });
+    await kv.put("test:license:FL-KEEP2-BBBB", JSON.stringify(activeRecord({
+      email: "keep2@example.com",
+      stripe_customer: "cus_keep",
+      stripe_payment_intent: "pi_owned",
+      status: "active",
+      plan: "template",
+    })));
+    await kv.put("test:license-customer:cus_keep", "FL-KEEP2-BBBB");
+    await kv.put("test:stripe-payment:pi_owned", JSON.stringify({ key: "FL-KEEP2-BBBB", product: "template" }));
+    const checkout = await postWebhook(env, regionCheckout({
+      event: { id: "evt_keep_region", livemode: false },
+      id: "cs_keep_region",
+      payment_intent: "pi_owned",
+      customer: "cus_keep",
+      customer_details: { email: "keep2@example.com", name: "Keep", address: { country: "US" } },
+    }), TEST_SECRET);
+    assert.equal((await checkout.json()).refused, "region");
+    assert.equal((await kv.get("test:stripe-payment:pi_owned", "json")).key, "FL-KEEP2-BBBB");
+    const refund = await postWebhook(env, {
+      id: "evt_keep_refund",
+      livemode: false,
+      type: "charge.refunded",
+      data: { object: {
+        customer: "cus_keep",
+        amount: 4900,
+        amount_refunded: 4900,
+        refunded: true,
+      } },
+    }, TEST_SECRET);
+    assert.equal((await refund.json()).ignored, "region_refusal");
+    assert.equal((await kv.get("test:license:FL-KEEP2-BBBB", "json")).status, "active");
+  });
 });
+
+function parseLog(line) {
+  try { return JSON.parse(line); } catch (e) { return null; }
+}
 
 function storedLicenseRecords(kv) {
   return [...kv.store.keys()].filter(k => /(^|:)license:[^:-]/.test(k));
