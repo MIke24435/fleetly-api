@@ -115,6 +115,18 @@ function idOf(value) {
   return value.id || "";
 }
 
+// Basil invoices (2025-07-30) moved the subscription off invoice.subscription
+// onto invoice.parent.subscription_details.subscription. Older invoices
+// still use the top-level field.
+export function subscriptionIdFromInvoice(invoice) {
+  if (!invoice || typeof invoice !== "object") return "";
+  const parent = invoice.parent;
+  const details = parent && parent.subscription_details;
+  const fromParent = idOf(details && details.subscription);
+  if (fromParent) return fromParent;
+  return idOf(invoice.subscription);
+}
+
 export function regionRadarBlockRule() {
   const list = BLOCKED_BUYER_COUNTRIES.map(code => "'" + code.toLowerCase() + "'").join(", ");
   return "Block if :card_country: IN (" + list + ") OR :billing_address_country: IN (" + list + ")";
