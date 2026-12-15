@@ -4,7 +4,7 @@
 import { METRIC_FIELDS } from "./metrics.js";
 import { sha256Hex, hmacHex } from "./crypto.js";
 
-export const SHARED_VERSION = 2;
+export const SHARED_VERSION = 3;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -171,6 +171,7 @@ export async function migrateShared(db, auditKey) {
     `ALTER TABLE licenses ADD COLUMN shred_state TEXT`,
     `ALTER TABLE licenses ADD COLUMN ended_at TEXT`,
     `ALTER TABLE licenses ADD COLUMN current_key_hash TEXT`,
+    `ALTER TABLE licenses ADD COLUMN revoke_epoch INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE admin_audit ADD COLUMN seq INTEGER`,
     `ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`,
@@ -353,7 +354,7 @@ export function createShared(db, options) {
                 l.plan_tier, l.updates_until, l.channel, l.addons_json,
                 l.notify_prefs_json, l.status AS license_status, l.internal,
                 l.wrapped_data_key, l.kek_version, l.dek_version,
-                k.expires_at, k.scope, l.ended_at, l.current_key_hash
+                k.expires_at, k.scope, l.ended_at, l.current_key_hash, l.revoke_epoch
          FROM api_keys k
          JOIN licenses l ON l.id = k.license_id
          WHERE k.key_hash = ?`,
@@ -408,12 +409,18 @@ export function createShared(db, options) {
     },
 
     async revokeKey(licenseId, keyHash) {
-      const result = await db.run(
-        `UPDATE api_keys SET status = 'retired'
-         WHERE key_hash = ? AND license_id = ? AND kind = 'oauth' AND status = 'active'`,
-        [keyHash, licenseId],
-      );
-      return Number(result.changes || 0);
+      const results = await db.batch([
+        {
+          sql: `UPDATE api_keys SET status = 'retired'
+                WHERE key_hash = ? AND license_id = ? AND kind = 'oauth' AND status = 'active'`,
+          params: [keyHash, licenseId],
+        },
+        {
+          sql: `UPDATE licenses SET revoke_epoch = revoke_epoch + 1 WHERE id = ?`,
+          params: [licenseId],
+        },
+      ]);
+      return Number(results[0].changes || 0);
     },
 
     async retireKey(keyHash) {
@@ -473,6 +480,18 @@ export function createShared(db, options) {
                     WHERE feature_key = 'fleet.deactivate' AND plan_tier = ? AND enabled = 1
                   )`,
           params: [licenseId, name, planTier],
+        },
+        {
+          sql: `UPDATE licenses SET revoke_epoch = revoke_epoch + 1
+                WHERE id = ?
+                  AND EXISTS (
+                    SELECT 1 FROM plan_features
+                    WHERE feature_key = 'fleet.deactivate' AND plan_tier = ? AND enabled = 1
+                  )
+                  AND EXISTS (
+                    SELECT 1 FROM connections WHERE license_id = ? AND lower(vendor) = lower(?)
+                  )`,
+          params: [licenseId, planTier, licenseId, name],
         },
       ]);
       const enabled = !!(results[0].results[0] && Number(results[0].results[0].enabled) === 1);

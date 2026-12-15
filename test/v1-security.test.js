@@ -1321,4 +1321,67 @@ describe("v1 security review", { concurrency: false }, () => {
     }), env);
     assert.equal(quiet.headers.get("x-fleetly-timing"), null);
   });
+
+  it("returns a revoke while the KV deny is still writing, and the next call is rejected", async () => {
+    const { env, shared } = await makeEnv();
+    const { kvAllowAgrees } = await import("../v1/server.js");
+    await register(env);
+    const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    const realPut = env.LICENSES.put.bind(env.LICENSES);
+    let denyFinished = false;
+    env.LICENSES.put = async (key, value) => {
+      if (String(key).startsWith("deny:")) {
+        await new Promise(resolve => setTimeout(resolve, 2500));
+        denyFinished = true;
+      }
+      return realPut(key, value);
+    };
+    const pending = [];
+    const started = performance.now();
+    const res = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + KEY,
+        "x-admin-key": ADMIN_KEY,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "fleet", arguments: { action: "deactivate", vendor: "Claude" } },
+      }),
+    }), env, { waitUntil(promise) { pending.push(promise); } });
+    const elapsed = Math.round(performance.now() - started);
+    assert.equal(res.status, 200);
+    assert.match((await res.json()).result.content[0].text, /Deactivated Claude/);
+    assert.ok(elapsed < 300, "elapsed " + elapsed);
+    assert.equal(denyFinished, false);
+    const row = (await shared.db.all(
+      `SELECT k.key_hash, k.status, l.revoke_epoch
+       FROM api_keys k JOIN licenses l ON l.id = k.license_id
+       WHERE k.kind = 'connection'`,
+    ))[0];
+    assert.equal(row.status, "retired");
+    assert.ok(Number(row.revoke_epoch) >= 1);
+    await env.LICENSES.put("allow:" + row.key_hash, JSON.stringify({ status: "active", epoch: 0 }));
+    assert.equal(kvAllowAgrees(
+      { status: "active", epoch: 0 },
+      { key_status: row.status, license_status: "active", revoke_epoch: row.revoke_epoch },
+    ), false);
+    assert.equal(kvAllowAgrees(
+      { status: "active", epoch: 0 },
+      { key_status: "active", license_status: "active", revoke_epoch: row.revoke_epoch },
+    ), false);
+    assert.equal((await mcp(env, connectionKey, "tasks", { action: "list" })).status, 401);
+    const license = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ key: KEY, reason: "timing" }),
+    }), env);
+    assert.equal(license.status, 200);
+    assert.match(license.headers.get("x-fleetly-timing") || "", /d1=/);
+    assert.match(license.headers.get("x-fleetly-timing"), /kv=/);
+    await Promise.all(pending);
+    assert.equal(denyFinished, true);
+  });
 });

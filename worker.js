@@ -1673,13 +1673,20 @@ async function handleRevoke(request, env) {
     return done(json({ ok: false, error: "reason_required" }, 400));
   }
   const today = new Date().toISOString().split("T")[0];
+  const steps = {};
+  const started = performance.now();
   if (found.record.status !== "revoked") {
     found.record.status = "revoked";
     found.record.revoked_at = today;
     found.record.revoke_reason = reason;
+    const d1Started = performance.now();
     await markLicenseInactive(env, key, "revoked");
+    steps.d1 = Math.round(performance.now() - d1Started);
+    const kvStarted = performance.now();
     await env.LICENSES.put(found.storageKey, JSON.stringify(found.record));
+    steps.kv = Math.round(performance.now() - kvStarted);
   }
+  steps.total = Math.round(performance.now() - started);
   const payload = {
     ok: true,
     license_ending: licenseEnding(key),
@@ -1691,7 +1698,9 @@ async function handleRevoke(request, env) {
   if (key.length > 4 && JSON.stringify(payload).includes(key)) {
     return done(json({ ok: false, error: "redaction_failed" }, 500));
   }
-  return done(json(payload));
+  return done(json(payload, 200, {
+    "X-Fleetly-Timing": Object.keys(steps).map(name => name + "=" + steps[name] + "ms").join(", "),
+  }));
 }
 
 async function handleRotate(request, env) {
@@ -2214,14 +2223,14 @@ async function handleSendUpdates(request, env) {
   return done(json(payload, status));
 }
 
-function json(data, status) {
+function json(data, status, extraHeaders) {
   return new Response(JSON.stringify(data), {
     status: status || 200,
-    headers: {
+    headers: Object.assign({
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, OPTIONS",
-    },
+    }, extraHeaders || {}),
   });
 }
 

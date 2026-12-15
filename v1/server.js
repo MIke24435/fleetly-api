@@ -70,14 +70,15 @@ export async function resolveCredential(shared, token, loadLicense, env) {
   if (!token) return null;
   if (!shared) throw unavailable("d1_unavailable");
   const hash = await sha256Hex(token);
-  const denied = readKeyDeny(env, hash);
   let row;
   try {
     row = await shared.getAuth(hash);
   } catch (e) {
     throw unavailable("d1_unavailable");
   }
-  if (await denied) return null;
+  // One D1 read. Connection keys and OAuth tokens are granted only from
+  // this row. revoke_epoch is on the same SELECT. A KV allow entry is not
+  // consulted, so a stale cache cannot outlive a revocation.
   if (!row || row.key_status !== "active" || row.license_status !== "active") return null;
   const nowIso = new Date().toISOString();
   if (row.expires_at && row.expires_at <= nowIso) {
@@ -658,21 +659,15 @@ async function revokeOauth(request, env, execCtx, shared, auth) {
   const steps = {};
   const hash = await sha256Hex(token);
   const d1Started = performance.now();
-  const kvStarted = performance.now();
-  const [changes] = await Promise.all([
-    shared.revokeKey(auth.license_id, hash).then(value => {
-      steps.d1 = Math.round(performance.now() - d1Started);
-      return value;
-    }),
-    writeKeyDeny(env, [hash]).then(() => {
-      steps.kv_deny = Math.round(performance.now() - kvStarted);
-      return null;
-    }),
-  ]);
+  const changes = await shared.revokeKey(auth.license_id, hash);
+  steps.d1 = Math.round(performance.now() - d1Started);
+  const raced = await raceKeyDeny(env, changes > 0 ? [hash] : []);
+  steps.kv_deny = raced.ms;
   steps.total = Math.round(performance.now() - started);
   logRevokeTiming("oauth", steps, true);
   const timing = await adminTimingHeader(request, shared, steps);
   const pending = scheduleAfter(execCtx, async () => {
+    if (raced.pending) await raced.pending;
     const auditStarted = performance.now();
     await writeAudit(request, env, shared, { name: "owner" }, "oauth.revoke", auth.license_id, changes > 0 ? "ok" : "miss");
     console.log(JSON.stringify({ event: "revoke_timing", kind: "oauth", phase: "deferred", steps: { audit: Math.round(performance.now() - auditStarted) } }));
@@ -997,15 +992,51 @@ function rpc(id, result, error, status, options) {
 }
 
 const DENY_PREFIX = "deny:";
+const KV_DENY_BOUND_MS = 150;
 
-function readKeyDeny(env, hash) {
-  if (!env || !env.LICENSES || typeof env.LICENSES.get !== "function" || !hash) return Promise.resolve(false);
-  return env.LICENSES.get(DENY_PREFIX + hash).then(value => value != null && value !== "").catch(() => false);
+// A KV allow record grants a connection or oauth key only together with the
+// D1 row from the same auth read, and only when the epochs match. KV alone
+// never grants. Auth does not call this on the hot path; the D1 row is enough.
+export function kvAllowAgrees(allow, row) {
+  if (!row || row.key_status !== "active" || row.license_status !== "active") return false;
+  if (!allow || allow.status !== "active") return false;
+  return Number(allow.epoch) === Number(row.revoke_epoch || 0);
 }
 
 function writeKeyDeny(env, hashes) {
   if (!env || !env.LICENSES || typeof env.LICENSES.put !== "function") return Promise.resolve();
   return Promise.all(hashes.filter(Boolean).map(hash => env.LICENSES.put(DENY_PREFIX + hash, "1")));
+}
+
+async function writeKeyDenyRetry(env, hashes) {
+  let last;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await writeKeyDeny(env, hashes);
+      return;
+    } catch (err) {
+      last = err;
+      await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+  throw last;
+}
+
+// Wait for the deny write only up to KV_DENY_BOUND_MS. The returned promise
+// finishes the write, including when the bound wins.
+async function raceKeyDeny(env, hashes) {
+  const started = performance.now();
+  if (!hashes || !hashes.length) return { ms: 0, pending: null };
+  let timer;
+  const write = writeKeyDenyRetry(env, hashes);
+  const winner = await Promise.race([
+    write.then(() => "done", () => "failed"),
+    new Promise(resolve => { timer = setTimeout(() => resolve("bound"), KV_DENY_BOUND_MS); }),
+  ]);
+  clearTimeout(timer);
+  const ms = Math.round(performance.now() - started);
+  if (winner === "done") return { ms, pending: null };
+  return { ms, pending: write };
 }
 
 function logRevokeTiming(kind, steps, committed) {
@@ -1061,15 +1092,19 @@ async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
       isError: true,
     });
   }
-  const kvStarted = performance.now();
-  await writeKeyDeny(env, revoked.hashes);
-  steps.kv_deny = Math.round(performance.now() - kvStarted);
+  const raced = await raceKeyDeny(env, revoked.hashes);
+  steps.kv_deny = raced.ms;
   steps.total = Math.round(performance.now() - started);
   logRevokeTiming("connection", steps, true);
   const timing = await adminTimingHeader(request, shared, steps);
   const link = String((env && env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com").replace(/\/$/, "") + "/app/tasks";
   const pending = scheduleAfter(execCtx, async () => {
     const deferred = {};
+    if (raced.pending) {
+      const kvStarted = performance.now();
+      await raced.pending;
+      deferred.kv_deny = Math.round(performance.now() - kvStarted);
+    }
     const auditStarted = performance.now();
     await writeAudit(request, env, shared, { name: "owner" }, "fleet.deactivate", auth.license_id, "ok");
     deferred.audit = Math.round(performance.now() - auditStarted);
