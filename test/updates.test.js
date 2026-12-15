@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { before, describe, it } from "node:test";
 import worker from "../worker.js";
-import { ensureUpdateSendSchema } from "../update-sends.js";
+import { ensureUpdateSendSchema, purgeUpdateSendsForLicense } from "../update-sends.js";
 import { seedOperator } from "../legacy-admin.js";
 import {
   MEMBERSHIP_REQUIRED_NOTE,
@@ -23,6 +23,7 @@ import {
   isMembershipGated,
   kbFromContentPage,
   hashUpdateBatch,
+  sha256Hex,
   licenseEnding,
   licenseLast5,
   nextFleetlyVersion,
@@ -118,10 +119,29 @@ function rich(text) {
 
 const NAMED_ADMIN_KEY = "named-operator-key";
 
+async function emailUsedByOtherActive(env, email, exceptKey) {
+  const want = String(email || "").trim().toLowerCase();
+  const page = await env.LICENSES.list({ prefix: "license:" });
+  for (const entry of page.keys || []) {
+    const key = entry.name.slice("license:".length);
+    if (!key || key === exceptKey) continue;
+    const rec = await env.LICENSES.get(entry.name, "json");
+    if (!rec || rec.status !== "active") continue;
+    const owned = [rec.email, rec.coordinator_email]
+      .filter(Boolean)
+      .map(value => String(value).trim().toLowerCase());
+    if (owned.includes(want)) return true;
+  }
+  return false;
+}
+
+function namedAdmin(extra) {
+  return Object.assign({ "x-admin-key": NAMED_ADMIN_KEY }, extra || {});
+}
+
 async function post(env, path, body, headers) {
   const hdrs = Object.assign({ "Content-Type": "application/json" }, headers || {});
-  if (path === "/api/admin/send-updates" && env && env.DB && hdrs["x-admin-secret"] && hdrs["x-admin-secret"] === env.ADMIN_SECRET) {
-    if (!hdrs["x-admin-key"]) hdrs["x-admin-key"] = NAMED_ADMIN_KEY;
+  if (path === "/api/admin/send-updates" && env && env.DB && hdrs["x-admin-key"]) {
     await seedOperator(env.DB, hdrs["x-admin-key"]);
     if (env.LICENSES && !(await env.LICENSES.get("updates-release-version"))) {
       await env.LICENSES.put("updates-release-version", "1.3.0");
@@ -998,9 +1018,7 @@ describe("endpoints", () => {
     const denied = await post(env, "/api/admin/send-updates", {});
     assert.equal(denied.status, 401);
 
-    const preview = await post(env, "/api/admin/send-updates", { date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const preview = await post(env, "/api/admin/send-updates", { date: "2026-10-15" }, namedAdmin());
     assert.equal(preview.status, 200);
     const body = await preview.json();
     assert.equal(body.dry_run, true);
@@ -1027,9 +1045,7 @@ describe("endpoints", () => {
     assert.equal(parsed.changes.find(item => item.item === "clean:").membership_required, true);
     assert.match(body.emails[0].text, new RegExp(MEMBERSHIP_REQUIRED_NOTE));
 
-    const asString = await post(env, "/api/admin/send-updates", { dry_run: "false", date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const asString = await post(env, "/api/admin/send-updates", { dry_run: "false", date: "2026-10-15" }, namedAdmin());
     assert.equal((await asString.json()).dry_run, true);
     assert.equal(fetches, 0);
   });
@@ -1056,7 +1072,7 @@ describe("endpoints", () => {
       dry_run: false,
       date: "2026-10-15",
       key: KEY,
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     const body = await sent.json();
     assert.equal(body.ok, true);
     assert.equal(body.dry_run, false);
@@ -1086,7 +1102,7 @@ describe("endpoints", () => {
       dry_run: false,
       date: "2026-10-15",
       key: KEY,
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     const second = await again.json();
     assert.equal(second.sent, 0);
     assert.equal(calls.length, 0);
@@ -1126,7 +1142,7 @@ describe("endpoints", () => {
       dry_run: false,
       date: "2026-12-15",
       key: KEY,
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     const body = await sent.json();
     assert.equal(body.ok, true);
     assert.equal(body.sent, calls.length);
@@ -1178,7 +1194,7 @@ describe("endpoints", () => {
       dry_run: false,
       date: "2026-12-15",
       key: KEY,
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     const body = await res.json();
     assert.equal(res.status, 400);
     assert.equal(body.ok, false);
@@ -1228,9 +1244,14 @@ describe("endpoints", () => {
     ).all();
     assert.equal(audits.results.some(row => row.result === "unauthorized"), true);
 
+    const secretAlone = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-10-15",
+    }, { "x-admin-secret": "s3cret" });
+    assert.equal(secretAlone.status, 401);
+    assert.equal((await secretAlone.json()).error, "unauthorized");
     const allowed = await post(env, "/api/admin/send-updates", {
       dry_run: true, date: "2026-10-15",
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     assert.equal(allowed.status, 200);
     const written = await env.DB.prepare(
       "SELECT action, result, operator_name FROM admin_audit WHERE action = 'legacy.send-updates'"
@@ -1280,7 +1301,7 @@ describe("endpoints", () => {
         return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
       },
     });
-    const headers = { "x-admin-secret": "s3cret" };
+    const headers = namedAdmin();
     const [first, second] = await Promise.all([
       post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-12-15", key: KEY }, headers),
       post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-12-15", key: KEY }, headers),
@@ -1335,7 +1356,7 @@ describe("endpoints", () => {
     });
     const res = await post(env, "/api/admin/send-updates", {
       dry_run: false, date: "2026-10-15",
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     const body = await res.json();
     assert.equal(res.status, 400);
     assert.equal(body.error, "bad_sender");
@@ -1366,7 +1387,7 @@ describe("endpoints", () => {
         return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
       },
     });
-    const headers = { "x-admin-secret": "s3cret" };
+    const headers = namedAdmin();
     const first = await post(env, "/api/admin/send-updates", {
       dry_run: false, date: "2026-12-15", key: KEY,
     }, headers);
@@ -1419,7 +1440,7 @@ describe("endpoints", () => {
     });
     const sent = await post(env, "/api/admin/send-updates", {
       dry_run: false, date: "2026-10-15", key: KEY,
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     assert.equal((await sent.json()).sent, 1);
     const before = await env.DB.prepare("SELECT recipient FROM update_send_parts").all();
     assert.equal(before.results[0].recipient, "coord@example.com");
@@ -1429,6 +1450,186 @@ describe("endpoints", () => {
     assert.equal(revoked.status, 200);
     const after = await env.DB.prepare("SELECT recipient FROM update_send_parts").all();
     assert.equal(after.results.length, 0);
+  });
+
+  it("keeps send-log rows for another active license that shares the coordinator email", async () => {
+    const kv = memoryKv();
+    const shared = "coord@example.com";
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: shared, status: "revoked",
+    })));
+    await kv.put("license:" + OTHER, JSON.stringify(license({
+      coordinator_email: shared, status: "active",
+    })));
+    const env = testEnv(kv);
+    await ensureUpdateSendSchema(env.DB);
+    const hashA = await sha256Hex(KEY);
+    const hashB = await sha256Hex(OTHER);
+    const now = new Date().toISOString();
+    for (const [batch, hash] of [["batch-a", hashA], ["batch-b", hashB], ["batch-old", null]]) {
+      await env.DB.prepare(
+        `INSERT INTO update_send_parts (
+           batch_id, batch_hash, part, parts_total, update_id, recipient, license_key_hash,
+           status, attempts, queued_at, updated_at
+         ) VALUES (?, 'h', 1, 1, 'FU-1', ?, ?, 'sent', 1, ?, ?)`
+      ).bind(batch, shared, hash, now, now).run();
+    }
+    await purgeUpdateSendsForLicense(env.DB, {
+      license_key_hash: hashA,
+      emails: [shared],
+      emailUsedByActiveLicense: (email) => emailUsedByOtherActive(env, email, KEY),
+    });
+    const left = await env.DB.prepare(
+      "SELECT batch_id, license_key_hash FROM update_send_parts ORDER BY batch_id"
+    ).all();
+    assert.deepEqual(left.results.map(row => row.batch_id), ["batch-b", "batch-old"]);
+    await kv.put("license:" + OTHER, JSON.stringify(license({
+      coordinator_email: shared, status: "revoked",
+    })));
+    await purgeUpdateSendsForLicense(env.DB, {
+      license_key_hash: hashB,
+      emails: [shared],
+      emailUsedByActiveLicense: (email) => emailUsedByOtherActive(env, email, OTHER),
+    });
+    const gone = await env.DB.prepare("SELECT batch_id FROM update_send_parts").all();
+    assert.equal(gone.results.length, 0);
+  });
+
+  it("does not send later parts until an in-flight part is confirmed sent", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    await kv.put("skill-index", JSON.stringify(["alpha", "beta"]));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.0", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.0", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push(JSON.parse(init.body).subject);
+        return new Response(JSON.stringify({ id: "msg_" + calls.length }), { status: 200 });
+      },
+    });
+    const realPrepare = env.DB.prepare.bind(env.DB);
+    let failWrites = 1;
+    env.DB.prepare = (sql) => {
+      const stmt = realPrepare(sql);
+      if (failWrites > 0 && sql.includes("status = 'sent'")) {
+        return {
+          bind() {
+            return {
+              async run() {
+                failWrites -= 1;
+                throw new Error("sent write failed");
+              },
+            };
+          },
+        };
+      }
+      return stmt;
+    };
+    const headers = namedAdmin();
+    const first = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const firstBody = await first.json();
+    assert.equal(first.status, 503);
+    assert.equal(firstBody.error, "part_in_flight");
+    assert.equal(firstBody.retry, true);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], /FU-20261215-01$/);
+
+    const second = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    const secondBody = await second.json();
+    assert.equal(second.status, 503);
+    assert.equal(secondBody.error, "part_in_flight");
+    assert.equal(calls.length, 1);
+
+    await realPrepare(
+      "UPDATE update_send_parts SET status = 'sent', claimed_by = NULL WHERE part = 1"
+    ).run();
+    const third = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    assert.equal(third.status, 200);
+    assert.equal(calls.length, 2);
+    assert.match(calls[1], /FU-20261215-02$/);
+  });
+
+  it("flags a sending lease older than 24 hours and does not resend it", async () => {
+    const kv = memoryKv();
+    const filler = "Step. ".repeat(4000);
+    await kv.put("skill-index", JSON.stringify(["alpha", "beta"]));
+    await kv.put("skill-record:alpha", JSON.stringify({
+      slug: "alpha", match: "alpha:", version: "1.0", added: "2026-10-08",
+      text: filler + " alpha", deprecated: false,
+    }));
+    await kv.put("skill-record:beta", JSON.stringify({
+      slug: "beta", match: "beta:", version: "1.0", added: "2026-10-08",
+      text: filler + " beta", deprecated: false,
+    }));
+    await kv.put("license:" + KEY, JSON.stringify(license({
+      coordinator_email: "coord@example.com",
+      updates_unsub_token: "tok-1",
+    })));
+    const calls = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        calls.push(JSON.parse(init.body).subject);
+        return new Response(JSON.stringify({ id: "msg_stuck" }), { status: 200 });
+      },
+    });
+    const realPrepare = env.DB.prepare.bind(env.DB);
+    let failWrites = 1;
+    env.DB.prepare = (sql) => {
+      const stmt = realPrepare(sql);
+      if (failWrites > 0 && sql.includes("status = 'sent'")) {
+        return { bind() { return { async run() { failWrites -= 1; throw new Error("sent write failed"); } }; } };
+      }
+      return stmt;
+    };
+    const headers = namedAdmin();
+    const first = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    assert.equal((await first.json()).error, "part_in_flight");
+    assert.equal(calls.length, 1);
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    await realPrepare("UPDATE update_send_parts SET claimed_at = ? WHERE part = 1").bind(old).run();
+    const warnings = [];
+    const orig = console.warn;
+    console.warn = (...args) => warnings.push(args.map(String).join(" "));
+    let stuckBody;
+    try {
+      const stuck = await post(env, "/api/admin/send-updates", {
+        dry_run: false, date: "2026-12-15", key: KEY,
+      }, headers);
+      stuckBody = await stuck.json();
+      assert.equal(stuck.status, 409);
+    } finally {
+      console.warn = orig;
+    }
+    assert.equal(stuckBody.error, "part_stuck");
+    assert.equal(stuckBody.retry, false);
+    assert.equal(calls.length, 1);
+    const row = await realPrepare("SELECT status FROM update_send_parts WHERE part = 1").all();
+    assert.equal(row.results[0].status, "stuck");
+    assert.equal(warnings.some(line => line.includes("update_part_stuck")), true);
+    const again = await post(env, "/api/admin/send-updates", {
+      dry_run: false, date: "2026-12-15", key: KEY,
+    }, headers);
+    assert.equal((await again.json()).error, "part_stuck");
+    assert.equal(calls.length, 1);
   });
 
   it("skips opt-out and turns the flag on from the unsubscribe link", async () => {
@@ -1441,9 +1642,7 @@ describe("endpoints", () => {
     })));
     let fetches = 0;
     const env = testEnv(kv, { fetch: async () => { fetches += 1; return new Response("{}", { status: 200 }); } });
-    const skipped = await post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const skipped = await post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-10-15" }, namedAdmin());
     const body = await skipped.json();
     assert.equal(body.sent, 0);
     assert.equal(body.skipped[0].reason, "opt_out");
@@ -1478,9 +1677,7 @@ describe("endpoints", () => {
       coordinator_email: "coord@example.com",
     })));
     const env = testEnv(kv, { fetch: async () => { throw new Error("should not send"); } });
-    const res = await post(env, "/api/admin/send-updates", { date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const res = await post(env, "/api/admin/send-updates", { date: "2026-10-15" }, namedAdmin());
     const body = await res.json();
     assert.equal(body.emails.length, 0);
     assert.equal(body.skipped[0].reason, "render_blocked");
@@ -1789,9 +1986,7 @@ describe("endpoints", () => {
     assert.equal(await kv.get("test:updates-unsub:" + stored.updates_unsub_token), testKey);
     assert.equal(await kv.get("updates-unsub:" + stored.updates_unsub_token), null);
 
-    const broadcast = await post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-10-15" }, {
-      "x-admin-secret": "s3cret",
-    });
+    const broadcast = await post(env, "/api/admin/send-updates", { dry_run: false, date: "2026-10-15" }, namedAdmin());
     const broadcastBody = await broadcast.json();
     assert.equal(broadcastBody.sent, 0);
     assert.equal(broadcastBody.skipped.some(row => row.license_ending === "ED99" && row.reason === "inactive"), true);
@@ -1801,7 +1996,7 @@ describe("endpoints", () => {
       dry_run: false,
       date: "2026-10-15",
       key: testKey,
-    }, { "x-admin-secret": "s3cret" });
+    }, namedAdmin());
     const targetedBody = await targeted.json();
     assert.equal(targetedBody.sent, 1);
     assert.equal(targetedBody.emails[0].to, "t@example.com");

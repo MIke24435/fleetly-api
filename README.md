@@ -18,8 +18,11 @@ registry). License keys live in KV as `license:<KEY>` →
 data. It does not store the license key. `license_key_hash` is the SHA-256
 of that key. Revoking a license, refunding the template, or shredding a
 license must delete these rows. This worker does that from revoke and
-refund through `purgeUpdateSendsForLicense`. A shred path has to call the
-same function with the key hash and the license and coordinator emails.
+refund through `purgeUpdateSendsForLicense`. Rows for this license are
+always removed by `license_key_hash`. The coordinator email is removed
+only when no other active license still uses it. A shred path has to call
+the same function. A part left `sending` for more than 24 hours is marked
+`stuck`, logged as `update_part_stuck`, and is not sent again.
 
 `POST /api/admin/send-updates` accepts only a named operator key in
 `x-admin-key`. `x-admin-secret` does not authorize it. When `RL_ADMIN` is

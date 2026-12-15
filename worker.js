@@ -49,14 +49,17 @@ import {
 import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
 import {
   CLAIM_LEASE_MS,
+  STUCK_SENDING_MS,
   claimBatch,
   claimPart,
   ensureUpdateSendSchema,
   findRecipientBatch,
+  getSendPart,
   insertQueuedPart,
   listIncompleteBatches,
   markPartFailed,
   markPartSent,
+  markPartStuck,
   purgeUpdateSendsForLicense,
   releaseBatchClaim,
 } from "./update-sends.js";
@@ -1814,6 +1817,31 @@ async function ensureUnsubToken(env, key, lic, testMode) {
   return token;
 }
 
+async function emailUsedByOtherActiveLicense(env, email, exceptKey) {
+  const want = String(email || "").trim().toLowerCase();
+  if (!want || !env || !env.LICENSES || !env.LICENSES.list) return false;
+  for (const prefix of ["license:", "test:license:"]) {
+    let cursor;
+    do {
+      const page = await env.LICENSES.list({ prefix: prefix, cursor: cursor, limit: 1000 });
+      for (const entry of page.keys || []) {
+        const name = entry.name || "";
+        if (!name.startsWith(prefix)) continue;
+        const key = name.slice(prefix.length);
+        if (!key || key === exceptKey) continue;
+        const rec = await env.LICENSES.get(name, "json");
+        if (!rec || rec.status !== "active") continue;
+        const owned = [rec.email, rec.coordinator_email]
+          .filter(Boolean)
+          .map(value => String(value).trim().toLowerCase());
+        if (owned.includes(want)) return true;
+      }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+  }
+  return false;
+}
+
 async function purgeLicenseSends(env, licenseKey, record) {
   if (!env || !env.DB) return;
   const emails = [];
@@ -1822,7 +1850,41 @@ async function purgeLicenseSends(env, licenseKey, record) {
   await purgeUpdateSendsForLicense(env.DB, {
     license_key_hash: await sha256Hex(licenseKey),
     emails: emails,
+    emailUsedByActiveLicense: (email) => emailUsedByOtherActiveLicense(env, email, licenseKey),
   });
+}
+
+function partStopped(dryRun, error, retry, batchId, part, updateId) {
+  return {
+    ok: false,
+    error: error,
+    retry: retry,
+    dry_run: dryRun,
+    status: retry ? 503 : 409,
+    batch_id: batchId,
+    part: part,
+    update_id: updateId,
+    message: error === "part_in_flight"
+      ? "A part is in flight and is not confirmed sent. Later parts were not sent."
+      : "A part has been sending for more than 24 hours and will not be retried automatically.",
+  };
+}
+
+async function flagStuckSending(db, row, stuckBefore, now) {
+  if (!row || row.status !== "sending" || !row.claimed_at || row.claimed_at >= stuckBefore) return false;
+  await markPartStuck(db, {
+    now: now,
+    batch_id: row.batch_id,
+    recipient: row.recipient,
+    part: row.part,
+  });
+  console.warn(JSON.stringify({
+    event: "update_part_stuck",
+    batch_id: row.batch_id,
+    part: row.part,
+    update_id: row.update_id,
+  }));
+  return true;
 }
 
 async function sendUpdateEmail(env, to, rendered, unsubscribeUrl, idempotencyKey) {
@@ -2189,8 +2251,16 @@ async function runUpdates(env, options) {
     for (const id of partIds) updateIds.push(id);
     const runner = crypto.randomUUID();
     const stale = new Date(Date.now() - CLAIM_LEASE_MS).toISOString();
+    const stuckBefore = new Date(Date.now() - STUCK_SENDING_MS).toISOString();
     let held = !!dryRun;
     if (!dryRun) {
+      const now = new Date().toISOString();
+      for (let i = 0; i < stored.length; i++) {
+        const row = stored[i];
+        if (row.status === "stuck" || await flagStuckSending(env.DB, row, stuckBefore, now)) {
+          return partStopped(dryRun, "part_stuck", false, batchId, row.part, row.update_id);
+        }
+      }
       const claimed = await claimBatch(env.DB, {
         runner: runner,
         now: new Date().toISOString(),
@@ -2270,6 +2340,15 @@ async function runUpdates(env, options) {
       }
 
       const now = new Date().toISOString();
+      const current = await getSendPart(env.DB, batchId, row.to, i + 1);
+      if (current && current.status === "sent") continue;
+      if (current && current.status === "stuck") {
+        return partStopped(dryRun, "part_stuck", false, batchId, i + 1, partIds[i]);
+      }
+      const stuck = await flagStuckSending(env.DB, current, stuckBefore, now);
+      if (stuck) {
+        return partStopped(dryRun, "part_stuck", false, batchId, i + 1, partIds[i]);
+      }
       const won = await claimPart(env.DB, {
         runner: runner,
         now: now,
@@ -2278,7 +2357,18 @@ async function runUpdates(env, options) {
         recipient: row.to,
         part: i + 1,
       });
-      if (won !== 1) continue;
+      if (won !== 1) {
+        const afterClaim = await getSendPart(env.DB, batchId, row.to, i + 1);
+        if (afterClaim && afterClaim.status === "sent") continue;
+        if (afterClaim && afterClaim.status === "stuck") {
+          return partStopped(dryRun, "part_stuck", false, batchId, i + 1, partIds[i]);
+        }
+        const stuckAfter = await flagStuckSending(env.DB, afterClaim, stuckBefore, now);
+        if (stuckAfter) {
+          return partStopped(dryRun, "part_stuck", false, batchId, i + 1, partIds[i]);
+        }
+        return partStopped(dryRun, "part_in_flight", true, batchId, i + 1, partIds[i]);
+      }
       let result;
       try {
         result = await sendUpdateEmail(env, row.to, rendered, unsubscribeUrl, batchId + ":" + (i + 1));
@@ -2303,13 +2393,23 @@ async function runUpdates(env, options) {
         blocked = true;
         continue;
       }
-      await markPartSent(env.DB, {
-        now: now,
-        provider_message_id: result.provider_message_id,
-        batch_id: batchId,
-        recipient: row.to,
-        part: i + 1,
-      });
+      try {
+        await markPartSent(env.DB, {
+          now: now,
+          provider_message_id: result.provider_message_id,
+          batch_id: batchId,
+          recipient: row.to,
+          part: i + 1,
+        });
+      } catch (e) {
+        console.warn(JSON.stringify({
+          event: "update_part_sent_write_failed",
+          batch_id: batchId,
+          part: i + 1,
+          update_id: partIds[i],
+        }));
+        return partStopped(dryRun, "part_in_flight", true, batchId, i + 1, partIds[i]);
+      }
       emails.push({
         to: row.to,
         subject: rendered.subject,

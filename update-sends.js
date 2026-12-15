@@ -5,6 +5,9 @@
 // A second runner may take a claim whose lease is older than this.
 export const CLAIM_LEASE_MS = 120000;
 
+// A sending row older than this is stuck. It is not sent again.
+export const STUCK_SENDING_MS = 24 * 60 * 60 * 1000;
+
 // recipient is the coordinator inbox (personal data). license_key_hash is
 // SHA-256 of the license key so revocation can delete the rows without
 // storing the key. Shred and revoke must call purgeUpdateSendsForLicense.
@@ -18,7 +21,7 @@ CREATE TABLE IF NOT EXISTS update_send_parts (
   recipient TEXT NOT NULL,
   license_key_hash TEXT,
   provider_message_id TEXT,
-  status TEXT NOT NULL CHECK (status IN ('queued', 'sending', 'sent', 'failed')),
+  status TEXT NOT NULL CHECK (status IN ('queued', 'sending', 'sent', 'failed', 'stuck')),
   attempts INTEGER NOT NULL DEFAULT 0,
   claimed_by TEXT,
   claimed_at TEXT,
@@ -40,7 +43,7 @@ export const UPDATE_SEND_PARTS_MIGRATION = UPDATE_SEND_PARTS_TABLE
   + "\n";
 
 const PART_COLUMNS = `batch_id, batch_hash, part, parts_total, update_id, recipient,
-  provider_message_id, status, attempts, queued_at, sent_at, failed_at, updated_at`;
+  provider_message_id, status, attempts, claimed_by, claimed_at, queued_at, sent_at, failed_at, updated_at`;
 
 export async function ensureUpdateSendSchema(db) {
   const found = await db.prepare(
@@ -49,7 +52,7 @@ export async function ensureUpdateSendSchema(db) {
   const current = found.results && found.results[0] && found.results[0].sql;
   if (!current) {
     await db.prepare(UPDATE_SEND_PARTS_TABLE).run();
-  } else if (!current.includes("'sending'") || !current.includes("claimed_by") || !current.includes("license_key_hash")) {
+  } else if (!current.includes("'sending'") || !current.includes("'stuck'") || !current.includes("claimed_by") || !current.includes("license_key_hash")) {
     await db.prepare(`ALTER TABLE update_send_parts RENAME TO update_send_parts_old`).run();
     await db.prepare(UPDATE_SEND_PARTS_TABLE).run();
     await db.prepare(
@@ -119,6 +122,7 @@ export async function claimPart(db, row) {
          updated_at = ?
      WHERE batch_id = ? AND recipient = ? AND part = ?
        AND status != 'sent'
+       AND status != 'stuck'
        AND (
          status != 'sending'
          OR claimed_by = ?
@@ -171,8 +175,27 @@ export async function markPartFailed(db, row) {
   ).bind(row.now, row.now, row.batch_id, row.recipient, row.part).run();
 }
 
-// Deletes every send-log row for a license. Call this from revoke, refund,
-// and shred. The table stores recipient emails.
+export async function getSendPart(db, batchId, recipient, part) {
+  const res = await db.prepare(
+    `SELECT ${PART_COLUMNS}, license_key_hash
+     FROM update_send_parts
+     WHERE batch_id = ? AND recipient = ? AND part = ?`
+  ).bind(batchId, recipient, part).all();
+  return (res.results && res.results[0]) || null;
+}
+
+export async function markPartStuck(db, row) {
+  await db.prepare(
+    `UPDATE update_send_parts
+     SET status = 'stuck', updated_at = ?
+     WHERE batch_id = ? AND recipient = ? AND part = ? AND status = 'sending'`
+  ).bind(row.now, row.batch_id, row.recipient, row.part).run();
+}
+
+// Deletes this license's send-log rows. Rows are always removed by
+// license_key_hash. recipient is the coordinator inbox, so an email is
+// removed only when emailUsedByActiveLicense says no other active license
+// still uses it. Shred must call this too.
 export async function purgeUpdateSendsForLicense(db, row) {
   if (!db || !row) return;
   await ensureUpdateSendSchema(db);
@@ -180,7 +203,9 @@ export async function purgeUpdateSendsForLicense(db, row) {
     await db.prepare(`DELETE FROM update_send_parts WHERE license_key_hash = ?`).bind(row.license_key_hash).run();
   }
   for (const email of row.emails || []) {
-    if (email) await db.prepare(`DELETE FROM update_send_parts WHERE recipient = ?`).bind(email).run();
+    if (!email) continue;
+    if (row.emailUsedByActiveLicense && await row.emailUsedByActiveLicense(email)) continue;
+    await db.prepare(`DELETE FROM update_send_parts WHERE recipient = ?`).bind(email).run();
   }
 }
 
