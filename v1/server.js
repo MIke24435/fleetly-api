@@ -1237,9 +1237,10 @@ async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
   }, null, 200, { timing });
 }
 
-// One body and one header set for every POST /mcp and POST /api/v1/mcp
-// rejection: missing, malformed, unknown, revoked, inactive, test-mode,
-// connection-key, and expired OAuth. Callers must not build a second 401.
+// One JSON body for every POST /mcp and POST /api/v1/mcp rejection:
+// missing, malformed, unknown, revoked, inactive, test-mode, connection-key,
+// and expired OAuth. WWW-Authenticate is added by the OAuth challenge and
+// differs only by whether a credential was presented.
 export function mcpUnauthorized() {
   return v1Json({
     ok: false,

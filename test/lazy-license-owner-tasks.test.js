@@ -278,7 +278,7 @@ describe("lazy license registration", { concurrency: false }, () => {
 });
 
 describe("mcp unauthorized responses", { concurrency: false }, () => {
-  it("uses one body and one header set for every rejected credential", async () => {
+  it("uses one body, and headers differ only by whether a credential was presented", async () => {
     const { env, shared } = await makeEnv();
     await env.LICENSES.put("license:" + LIVE_B, JSON.stringify(licenseRecord({ status: "revoked" })));
     await env.LICENSES.put("license:FL-INACT-IVE1", JSON.stringify(licenseRecord({ status: "inactive" })));
@@ -301,35 +301,48 @@ describe("mcp unauthorized responses", { concurrency: false }, () => {
       }), env);
       const text = await res.text();
       const listed = [...res.headers.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-      return JSON.stringify({ status: res.status, text, headers: listed });
+      return { status: res.status, text, headers: listed };
     }
 
     const base = "https://mcp.fleetlybots.com/mcp";
-    const calls = [
-      post(base, {}),
-      post(base, { "x-fleetly-key": "FL-XX-not-a-key" }),
-      post(base, { authorization: "Bearer FL-XX-not-a-key" }),
-      post(base, { authorization: "Bearer not-a-token" }),
-      post(base, { authorization: "Bearer" }),
-      post(base, { "x-fleetly-key": "FL-NOSUCH-KEY1" }),
-      post(base, { authorization: "Bearer " + LIVE_B }),
-      post(base, { authorization: "Bearer FL-INACT-IVE1" }),
-      post(base, { "x-fleetly-key": LIVE }),
-      post(base, { authorization: "Bearer FC-AAAAA-BBBBB" }),
-      post(base, { "x-fleetly-key": "FC-ZZZZZ-YYYYY" }),
-      post(base, { authorization: "Bearer " + minted.access_token }),
-      post("https://mcp.fleetlybots.com/api/v1/mcp", { "x-fleetly-key": "FL-XX-not-a-key" }),
+    // No token was sent. "Authorization: Bearer" with nothing after it is not a token.
+    const absent = [
+      await post(base, {}),
+      await post(base, { authorization: "Bearer" }),
     ];
-    const bodies = await Promise.all(calls);
+    // Malformed, unknown, revoked, inactive, test-mode, connection key, expired OAuth.
+    const presented = [
+      await post(base, { "x-fleetly-key": "FL-XX-not-a-key" }),
+      await post(base, { authorization: "Bearer FL-XX-not-a-key" }),
+      await post(base, { authorization: "Bearer not-a-token" }),
+      await post(base, { "x-fleetly-key": "FL-NOSUCH-KEY1" }),
+      await post(base, { authorization: "Bearer " + LIVE_B }),
+      await post(base, { authorization: "Bearer FL-INACT-IVE1" }),
+      await post(base, { "x-fleetly-key": LIVE }),
+      await post(base, { authorization: "Bearer FC-AAAAA-BBBBB" }),
+      await post(base, { "x-fleetly-key": "FC-ZZZZZ-YYYYY" }),
+      await post(base, { authorization: "Bearer " + minted.access_token }),
+      await post("https://mcp.fleetlybots.com/api/v1/mcp", { "x-fleetly-key": "FL-XX-not-a-key" }),
+    ];
     const expected = '{"ok":false,"error":"unauthorized","message":"Send a Fleetly key in the Authorization: Bearer header or the X-Fleetly-Key header, or sign in with OAuth. A revoked or inactive key will not work."}';
-    for (const body of bodies) {
-      assert.equal(body, bodies[0]);
-      const parsed = JSON.parse(body);
-      assert.equal(parsed.status, 401);
-      assert.equal(parsed.text, expected);
-      assert.equal(parsed.text.includes("FL-"), false);
-      assert.equal(parsed.text.includes(minted.access_token), false);
+    for (const row of absent.concat(presented)) {
+      assert.equal(row.status, 401);
+      assert.equal(row.text, expected);
+      assert.equal(row.text.includes("FL-"), false);
+      assert.equal(row.text.includes(minted.access_token), false);
     }
+    for (const row of absent) assert.deepEqual(row.headers, absent[0].headers);
+    for (const row of presented) assert.deepEqual(row.headers, presented[0].headers);
+    const authOf = (row) => row.headers.find(([name]) => name === "www-authenticate")[1];
+    const absentAuth = authOf(absent[0]);
+    const presentedAuth = authOf(presented[0]);
+    assert.equal(absentAuth.includes("invalid_token"), false);
+    assert.equal(
+      presentedAuth,
+      absentAuth + ', error="invalid_token", error_description="Invalid or expired access token"',
+    );
+    const rest = (row) => row.headers.filter(([name]) => name !== "www-authenticate");
+    assert.deepEqual(rest(absent[0]), rest(presented[0]));
   });
 
   it("skips the first-use audit when METRICS_PEPPER is unset", async () => {
