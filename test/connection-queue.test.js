@@ -169,25 +169,15 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     await onboard(env, "Muse");
     const ids = rowsByVendor(silos, owner.body.license_id);
     const museId = ids.get("Muse")[0].id;
-    const fuzzy = await mcp(env, claudeKey, "tasks", {
-      action: "queue",
-      request: "By name",
-      assigned_ai: "Muse",
-    });
-    assert.equal(fuzzy.isError, true);
-    assert.match(fuzzy.text, /active connection id on this license/);
-    const folded = await mcp(env, claudeKey, "tasks", {
-      action: "queue",
-      request: "By folded name",
-      assigned_ai: "muse",
-    });
-    assert.match(folded.text, /active connection id on this license/);
     const prefix = await mcp(env, claudeKey, "tasks", {
       action: "queue",
       request: "By prefix",
       assigned_ai: museId.slice(0, 8),
     });
-    assert.match(prefix.text, /active connection id on this license/);
+    assert.equal(prefix.isError, true);
+    assert.match(prefix.text, /No active connection named/);
+    assert.match(prefix.text, /Claude/);
+    assert.match(prefix.text, new RegExp(museId));
 
     const otherOnboard = await mcp(env, KEY_B, "fleet", { action: "onboard", vendor: "Grok" });
     assert.equal(otherOnboard.isError, false, otherOnboard.text);
@@ -214,6 +204,84 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     });
     assert.equal(inactive.isError, true);
     assert.match(inactive.text, /active connection id on this license/);
+  });
+
+  it("assigns by display name, rejects ambiguous and unknown names, and lists ids on the roster", async () => {
+    const { env, silos } = await makeEnv();
+    const owner = await register(env, KEY);
+    const other = await register(env, KEY_B);
+    const claudeKey = await onboard(env, "Claude");
+    const museKey = await onboard(env, "Muse");
+    await onboard(env, "Muse");
+    const ids = rowsByVendor(silos, owner.body.license_id);
+    const claudeId = ids.get("Claude")[0].id;
+    const museIds = ids.get("Muse").map(row => row.id);
+    assert.equal(museIds.length, 2);
+    const sql = sqlOf(silos, owner.body.license_id);
+
+    const roster = await mcp(env, KEY, "fleet", { action: "roster" });
+    assert.equal(roster.isError, false, roster.text);
+    assert.match(roster.text, new RegExp("Claude \\| .* \\| " + claudeId));
+    for (const id of museIds) assert.match(roster.text, new RegExp("Muse \\| .* \\| " + id));
+    const hidden = await mcp(env, claudeKey, "fleet", { action: "roster" });
+    assert.equal(hidden.isError, true);
+
+    const named = await mcp(env, museKey, "tasks", {
+      action: "queue",
+      request: "Assign by name",
+      assigned_ai: "claude",
+    });
+    assert.equal(named.isError, false, named.text);
+    assert.match(named.text, /Queued task 1 for Claude/);
+    const row = sql.all(`SELECT assigned_connection, assigned_ai FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(row.assigned_connection, claudeId);
+    assert.equal(row.assigned_ai, "Claude");
+
+    const ambiguous = await mcp(env, claudeKey, "tasks", {
+      action: "queue",
+      request: "Two muses",
+      assigned_ai: "Muse",
+    });
+    assert.equal(ambiguous.isError, true);
+    assert.match(ambiguous.text, /more than one active connection/);
+    assert.match(ambiguous.text, new RegExp(museIds[0]));
+    assert.match(ambiguous.text, new RegExp(museIds[1]));
+    assert.equal(Number(sql.all(`SELECT COUNT(*) AS n FROM tasks`)[0].n), 1);
+
+    const unknown = await mcp(env, claudeKey, "tasks", {
+      action: "queue",
+      request: "Nobody home",
+      assigned_ai: "Pixie",
+    });
+    assert.equal(unknown.isError, true);
+    assert.match(unknown.text, /No active connection named "Pixie"/);
+    assert.match(unknown.text, /Claude \(/);
+    assert.match(unknown.text, new RegExp(claudeId));
+    assert.equal(Number(sql.all(`SELECT COUNT(*) AS n FROM tasks`)[0].n), 1);
+
+    const otherOnboard = await mcp(env, KEY_B, "fleet", { action: "onboard", vendor: "Pixie" });
+    assert.equal(otherOnboard.isError, false, otherOnboard.text);
+    const foreign = await mcp(env, claudeKey, "tasks", {
+      action: "queue",
+      request: "Other owner's Pixie",
+      assigned_ai: "Pixie",
+    });
+    assert.equal(foreign.isError, true);
+    assert.match(foreign.text, /No active connection named "Pixie"/);
+    assert.equal(Number(sql.all(`SELECT COUNT(*) AS n FROM tasks`)[0].n), 1);
+    const otherId = rowsByVendor(silos, other.body.license_id).get("Pixie")[0].id;
+    sql.run(
+      `INSERT INTO connections (id, vendor, status, created_at) VALUES (?, 'Pixie', 'active', ?)`,
+      [otherId, new Date().toISOString()],
+    );
+    const copied = await mcp(env, claudeKey, "tasks", {
+      action: "queue",
+      request: "Copied foreign name",
+      assigned_ai: "Pixie",
+    });
+    assert.equal(copied.isError, true);
+    assert.match(copied.text, /No active connection named "Pixie"/);
+    assert.equal(Number(sql.all(`SELECT COUNT(*) AS n FROM tasks`)[0].n), 1);
   });
 
   it("blocks self-assignment", async () => {

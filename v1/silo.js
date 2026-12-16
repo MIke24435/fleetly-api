@@ -434,19 +434,57 @@ function rejectConnectionQueueFields(args) {
   }
 }
 
-// assigned_ai is a connection id. Vendor names, prefixes, and other licenses do not match.
-async function activeAssignee(ctx, connectionId) {
-  const id = String(connectionId || "").trim();
-  if (!id) return null;
-  const local = ctx.sql.all(
+async function connectionOnThisLicense(ctx, row) {
+  if (!row || row.status !== "active") return false;
+  if (!ctx.shared || typeof ctx.shared.connectionForLicense !== "function") return false;
+  const remote = await ctx.shared.connectionForLicense(ctx.license.id, row.id);
+  return !!(remote && remote.status === "active" && remote.license_id === ctx.license.id);
+}
+
+// An id is exact. A display name is the vendor, case-insensitive, and only
+// when one active connection on this license has that name.
+async function resolveAssignee(ctx, raw) {
+  const text = String(raw || "").trim();
+  if (!text) {
+    return { error: "assigned_ai must name an active connection on this license." };
+  }
+  const byId = ctx.sql.all(
     `SELECT id, vendor, status FROM connections WHERE id = ?`,
-    [id],
+    [text],
   )[0];
-  if (!local || local.status !== "active") return null;
-  if (!ctx.shared || typeof ctx.shared.connectionForLicense !== "function") return null;
-  const remote = await ctx.shared.connectionForLicense(ctx.license.id, id);
-  if (!remote || remote.status !== "active" || remote.license_id !== ctx.license.id) return null;
-  return local;
+  if (byId) {
+    if (await connectionOnThisLicense(ctx, byId)) return { assignee: byId };
+    return { error: "assigned_ai must be an active connection id on this license." };
+  }
+  const named = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE lower(vendor) = lower(?) ORDER BY id`,
+    [text],
+  );
+  const matches = [];
+  for (const row of named) {
+    if (await connectionOnThisLicense(ctx, row)) matches.push(row);
+  }
+  const choices = await activeConnectionChoices(ctx);
+  if (matches.length === 1) return { assignee: matches[0] };
+  if (matches.length > 1) {
+    return {
+      error: '"' + text + '" matches more than one active connection. Active connections: ' + choices + ".",
+    };
+  }
+  return {
+    error: 'No active connection named "' + text + '". Active connections: ' + choices + ".",
+  };
+}
+
+async function activeConnectionChoices(ctx) {
+  const rows = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE status = 'active' ORDER BY vendor, id`,
+  );
+  const names = [];
+  for (const row of rows) {
+    if (await connectionOnThisLicense(ctx, row)) names.push((row.vendor || "AI") + " (" + row.id + ")");
+  }
+  return names.length ? names.join(", ") : "none";
 }
 
 // Depth follows tasks assigned to this connection. assigned_connection is set
@@ -496,10 +534,11 @@ async function queueTaskFromConnection(ctx, args) {
   if (!ctx.shared || typeof ctx.shared.audit !== "function") {
     throw new SiloError("audit_unavailable", "The audit chain is not available.");
   }
-  const assignee = await activeAssignee(ctx, args.assigned_ai);
-  if (!assignee) {
-    throw new SiloError("assignee_rejected", "assigned_ai must be an active connection id on this license.");
+  const resolved = await resolveAssignee(ctx, args.assigned_ai);
+  if (!resolved.assignee) {
+    throw new SiloError("assignee_rejected", resolved.error);
   }
+  const assignee = resolved.assignee;
   if (assignee.id === ctx.actor.connection_id) {
     throw new SiloError("self_assignment", "A connection cannot assign a task to itself.");
   }
@@ -811,7 +850,8 @@ async function performFleet(ctx, action, args) {
     const summary = rows.length
       ? rows.map(row => (row.vendor || "AI") + " | " + (row.plan || "—") + " | " + row.status
         + " | " + (row.wakeable ? "wakeable" : "poll")
-        + (row.account_label ? " | " + row.account_label : "")).join("\n")
+        + (row.account_label ? " | " + row.account_label : "")
+        + " | " + row.id).join("\n")
       : "No AIs onboarded.";
     return { summary, link: queueLink(ctx), data: { connections: rows } };
   }
