@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS oauth_sessions (
   resource TEXT NOT NULL,
   issuer TEXT NOT NULL,
   expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  license_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_sessions_expiry ON oauth_sessions(expires_at);
@@ -43,7 +44,8 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
   used_at TEXT,
   access_key_hash TEXT,
   refresh_family TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  key_epoch INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_codes_expiry ON oauth_codes(expires_at);

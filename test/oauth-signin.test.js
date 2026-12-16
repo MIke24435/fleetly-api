@@ -631,6 +631,53 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.match(html, /127\.0\.0\.1/);
   });
 
+  it("rejects a sign-in code after the license key rotates or is restored", async () => {
+    const { env, shared } = await makeEnv();
+    await registerLicense(env);
+    const client = await dcr(env, CHATGPT);
+    const spec = { clientId: client.body.client_id, redirect: CHATGPT };
+    const signed = await signIn(env, spec);
+    assert.equal(signed.posted.status, 303);
+    assert.equal(await rotateStoredLicense(env, KEY, "FL-OAUT8-RRRRR"), true);
+    assert.equal((await shared.db.all(`SELECT code_hash FROM oauth_codes`)).length, 0);
+    const rotated = await exchange(env, Object.assign({ posted: signed.posted }, spec));
+    assert.equal(rotated.status, 400);
+    assert.equal(rotated.body.error, "invalid_grant");
+
+    const restoredKey = "FL-OAUT3-DDDDD";
+    await registerLicense(env, restoredKey);
+    const other = await dcr(env, "https://claude.ai/api/mcp/auth_callback", { client_name: "Claude" });
+    const claude = {
+      clientId: other.body.client_id,
+      redirect: "https://claude.ai/api/mcp/auth_callback",
+      key: restoredKey,
+    };
+    const pending = await signIn(env, claude);
+    assert.equal(pending.posted.status, 303);
+    assert.equal(await markLicenseInactive(env, restoredKey, "revoked"), true);
+    assert.equal(await markLicenseActive(env, restoredKey), true);
+    const restored = await exchange(env, Object.assign({ posted: pending.posted }, claude));
+    assert.equal(restored.status, 400);
+    assert.equal(restored.body.error, "invalid_grant");
+    assert.equal((await mcp(env, restoredKey)).status, 200);
+
+    const missedKey = "FL-OAUT5-FFFFF";
+    const missedLicense = await registerLicense(env, missedKey);
+    const missedClient = await dcr(env, "https://claude.com/api/mcp/auth_callback", { client_name: "Claude" });
+    const missedSpec = {
+      clientId: missedClient.body.client_id,
+      redirect: "https://claude.com/api/mcp/auth_callback",
+      key: missedKey,
+    };
+    const missed = await signIn(env, missedSpec);
+    assert.equal(missed.posted.status, 303);
+    await shared.db.run(`UPDATE licenses SET revoke_epoch = revoke_epoch + 1 WHERE id = ?`, [missedLicense.license_id]);
+    assert.equal((await shared.db.all(`SELECT code_hash FROM oauth_codes WHERE license_id = ?`, [missedLicense.license_id])).length, 1);
+    const stale = await exchange(env, Object.assign({ posted: missed.posted }, missedSpec));
+    assert.equal(stale.status, 400);
+    assert.equal(stale.body.error, "invalid_grant");
+  });
+
   it("drops refresh tokens when the key rotates or is revoked and restored", async () => {
     const { env } = await makeEnv();
     await registerLicense(env);
@@ -667,6 +714,12 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.equal(rateLimitAddress("2001:db8:1:2::1"), rateLimitAddress("2001:db8:1:2::2"));
     assert.notEqual(rateLimitAddress("2001:db8:1:2::1"), rateLimitAddress("2001:db8:9:9::1"));
     assert.equal(rateLimitAddress("203.0.113.8"), "203.0.113.8");
+    assert.equal(rateLimitAddress("::ffff:192.0.2.1"), "192.0.2.1");
+    assert.equal(rateLimitAddress("::ffff:c000:201"), "192.0.2.1");
+    assert.equal(rateLimitAddress("64:ff9b::192.0.2.1"), "192.0.2.1");
+    assert.equal(rateLimitAddress("64:ff9b::c000:201"), "192.0.2.1");
+    assert.equal(rateLimitAddress("::ffff:192.0.2.2"), "192.0.2.2");
+    assert.notEqual(rateLimitAddress("::ffff:192.0.2.1"), rateLimitAddress("2001:db8:1:2::1"));
 
     const { env, shared } = await makeEnv();
     env.__oauthCaps = { global: 1, ipDaily: 50, dcrIpHour: 50 };

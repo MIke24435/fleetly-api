@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS oauth_sessions (
   resource TEXT NOT NULL,
   issuer TEXT NOT NULL,
   expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  license_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_sessions_expiry ON oauth_sessions(expires_at);
@@ -77,7 +78,8 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
   used_at TEXT,
   access_key_hash TEXT,
   refresh_family TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  key_epoch INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_codes_expiry ON oauth_codes(expires_at);
@@ -127,6 +129,8 @@ export function migrationStatements(sql = OAUTH_MIGRATION_SQL) {
 const OAUTH_ALTERS = [
   `ALTER TABLE oauth_clients ADD COLUMN last_code_at TEXT`,
   `ALTER TABLE oauth_refresh ADD COLUMN key_epoch INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE oauth_codes ADD COLUMN key_epoch INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE oauth_sessions ADD COLUMN license_id TEXT`,
 ];
 
 export async function migrateOauth(db) {
@@ -147,21 +151,24 @@ function missingTable(err) {
 // sign-in tables are not created yet.
 export async function revokeLicenseOauth(db, licenseId) {
   if (!db || !licenseId) return;
-  const now = new Date().toISOString();
   try {
-    await db.run(
-      `UPDATE oauth_refresh SET rotated_at = COALESCE(rotated_at, ?) WHERE license_id = ?`,
-      [now, licenseId],
-    );
-    await db.run(
-      `UPDATE api_keys SET status = 'retired'
-        WHERE license_id = ? AND kind = 'oauth' AND status = 'active'`,
-      [licenseId],
-    );
+    await migrateOauth(db);
   } catch (err) {
     if (missingTable(err)) return;
     throw err;
   }
+  const now = new Date().toISOString();
+  await db.run(`DELETE FROM oauth_codes WHERE license_id = ?`, [licenseId]);
+  await db.run(`DELETE FROM oauth_sessions WHERE license_id = ?`, [licenseId]);
+  await db.run(
+    `UPDATE oauth_refresh SET rotated_at = COALESCE(rotated_at, ?) WHERE license_id = ?`,
+    [now, licenseId],
+  );
+  await db.run(
+    `UPDATE api_keys SET status = 'retired'
+      WHERE license_id = ? AND kind = 'oauth' AND status = 'active'`,
+    [licenseId],
+  );
 }
 
 export async function purgeOauthResidue(db, nowIso) {
@@ -331,6 +338,7 @@ export function redirectAllowed(value) {
     return /^\/(?:r|a)\/[^/]/.test(path) && path.length <= 400;
   }
   if (url.protocol === "https:" && url.hostname === "chatgpt.com") {
+    // Stable connector redirect and the per-connection callback id.
     if (path === "/connector_platform_oauth_redirect") return true;
     return /^\/connector\/oauth\/[A-Za-z0-9_-]{1,128}$/.test(path);
   }
@@ -507,9 +515,16 @@ async function authorizePost(request, env, deps, url, mount) {
       <h1>This license already has 10 connections</h1>
       <p>Rotating your license key disconnects every connected app. Rotate the key, or wait for a connection to expire, then start again from the app.</p>`);
   }
+  const csrfHash = await sha256Hex(cookie);
+  const license = await licenseRow(shared.db, auth.license_id);
+  const epoch = license ? Number(license.revoke_epoch || 0) : 0;
+  await shared.db.run(
+    `UPDATE oauth_sessions SET license_id = ? WHERE csrf_hash = ?`,
+    [auth.license_id, csrfHash],
+  );
   const consumed = await shared.db.run(
     `DELETE FROM oauth_sessions WHERE csrf_hash = ? AND expires_at > ?`,
-    [await sha256Hex(cookie), now],
+    [csrfHash, now],
   );
   if (Number(consumed.changes || 0) !== 1) return htmlExpired();
   const code = newSecret();
@@ -517,11 +532,12 @@ async function authorizePost(request, env, deps, url, mount) {
   await shared.db.run(
     `INSERT INTO oauth_codes (
       code_hash, client_id, redirect_uri, license_id, scope, code_challenge,
-      resource, issuer, expires_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      resource, issuer, expires_at, created_at, key_epoch
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       await sha256Hex(code), session.client_id, session.redirect_uri, auth.license_id,
       session.scope, session.code_challenge, session.resource, session.issuer, expires, now,
+      epoch,
     ],
   );
   await shared.db.run(
@@ -584,8 +600,8 @@ async function codeGrant(shared, env, params, origin, now) {
     if (row.used_at) await revokeIssued(shared, row);
     return oauthError("invalid_grant", "The authorization code is not valid.");
   }
-  if (!(await licenseActive(shared, row.license_id))) {
-    return oauthError("invalid_grant", "The license is not active.");
+  if (!(await epochCurrent(shared, row.license_id, row.key_epoch))) {
+    return oauthError("invalid_grant", "The authorization code is not valid.");
   }
   if (await shared.countOauth(row.license_id, now) >= OAUTH_ACTIVE_CAP) {
     return oauthError("access_denied", "This license already has the maximum number of connected apps.", 403);
@@ -630,7 +646,7 @@ async function refreshGrant(shared, env, params, origin, now) {
     return oauthError("invalid_grant", "The refresh token is no longer valid.");
   }
   if (row.expires_at <= now) return oauthError("invalid_grant", "The refresh token has expired.");
-  if (!(await licenseActive(shared, row.license_id))) {
+  if (!(await epochCurrent(shared, row.license_id, row.key_epoch))) {
     await revokeFamily(shared, row.family_id);
     return oauthError("invalid_grant", "The refresh token is not valid.");
   }
@@ -771,12 +787,18 @@ async function retireOauthKey(shared, keyHash) {
   if (!keyHash) return;
   const row = await shared.getAuth(keyHash);
   if (!row || row.kind !== "oauth" || row.key_status !== "active") return;
-  await shared.retireKey(keyHash);
+  // Do not bump revoke_epoch. That counter is the license-key generation.
+  // Refresh rotation retires only this access token.
+  await shared.db.run(
+    `UPDATE api_keys SET status = 'retired'
+      WHERE key_hash = ? AND kind = 'oauth' AND status = 'active'`,
+    [keyHash],
+  );
 }
 
-async function licenseActive(shared, licenseId) {
+async function epochCurrent(shared, licenseId, storedEpoch) {
   const row = await licenseRow(shared.db, licenseId);
-  return !!(row && row.status === "active");
+  return !!(row && row.status === "active" && Number(row.revoke_epoch || 0) === Number(storedEpoch || 0));
 }
 
 async function licenseRow(db, licenseId) {
@@ -996,14 +1018,42 @@ export function rateLimitAddress(ip) {
   const value = String(ip || "").trim().toLowerCase();
   if (!value || value === "unknown") return "unknown";
   const bare = value.replace(/^\[|\]$/g, "");
-  if (bare.includes(".")) {
-    const v4 = bare.includes(":") ? bare.slice(bare.lastIndexOf(":") + 1) : bare;
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v4)) return v4;
-  }
   if (!bare.includes(":")) return bare;
-  const parts = expandIPv6(bare);
+  const normalized = embedDottedIPv4(bare);
+  const parts = expandIPv6(normalized);
   if (!parts) return bare;
+  const embedded = embeddedIPv4(parts);
+  if (embedded) return embedded;
   return parts.slice(0, 4).join(":") + "::/64";
+}
+
+// ::ffff:0:0/96 and 64:ff9b::/96 carry an IPv4 address in the last 32 bits.
+// Group those as that IPv4 address, including the hex form with no dots.
+function embedDottedIPv4(address) {
+  const match = address.match(/^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (!match) return address;
+  const hextets = ipv4Hextets(match[2]);
+  if (!hextets) return address;
+  return match[1] + hextets;
+}
+
+function ipv4Hextets(v4) {
+  const oct = v4.split(".").map(part => Number(part));
+  if (oct.length !== 4 || oct.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  const hi = ((oct[0] << 8) | oct[1]).toString(16);
+  const lo = ((oct[2] << 8) | oct[3]).toString(16);
+  return hi + ":" + lo;
+}
+
+function embeddedIPv4(parts) {
+  const group = parts.map(part => parseInt(part, 10));
+  const asV4 = (hi, lo) => ((hi >> 8) & 255) + "." + (hi & 255) + "." + ((lo >> 8) & 255) + "." + (lo & 255);
+  const mapped = group[0] === 0 && group[1] === 0 && group[2] === 0 && group[3] === 0
+    && group[4] === 0 && group[5] === 0xffff;
+  const nat64 = group[0] === 0x64 && group[1] === 0xff9b && group[2] === 0 && group[3] === 0
+    && group[4] === 0 && group[5] === 0;
+  if (!mapped && !nat64) return "";
+  return asV4(group[6], group[7]);
 }
 
 function expandIPv6(address) {
