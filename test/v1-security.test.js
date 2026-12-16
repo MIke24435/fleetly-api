@@ -1063,7 +1063,12 @@ describe("v1 security review", { concurrency: false }, () => {
   it("keeps a rotated key dead after a subscription update", async () => {
     const { env, shared } = await makeEnv();
     const created = await register(env);
-    const record = Object.assign(licenseRecord(), { stripe_customer: "cus_rotate", plan: "template", status: "active" });
+    const record = Object.assign(licenseRecord(), {
+      stripe_customer: "cus_rotate",
+      stripe_subscription: "sub_rotate",
+      plan: "template",
+      status: "active",
+    });
     await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
     await env.LICENSES.put("license-customer:cus_rotate", KEY);
     const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
@@ -1080,7 +1085,7 @@ describe("v1 security review", { concurrency: false }, () => {
       id: "evt_sub_after_rotate",
       livemode: true,
       type: "customer.subscription.updated",
-      data: { object: { customer: "cus_rotate", status: "active" } },
+      data: { object: { id: "sub_rotate", customer: "cus_rotate", status: "active" } },
     });
     const t = Math.floor(Date.now() / 1000);
     const macKey = await crypto.subtle.importKey(
