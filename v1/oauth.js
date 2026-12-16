@@ -272,7 +272,7 @@ function resourceMetadata(origin) {
     resource: origin + "/mcp",
     authorization_servers: [origin],
     bearer_methods_supported: ["header"],
-    scopes_supported: ["mcp"],
+    scopes_supported: ["mcp", "offline_access"],
     resource_name: "Fleetly",
   };
 }
@@ -291,7 +291,7 @@ function asMetadata(origin, mount) {
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: ["mcp"],
+    scopes_supported: ["mcp", "offline_access"],
     authorization_response_iss_parameter_supported: true,
   };
 }
@@ -377,7 +377,8 @@ async function registerClient(request, env, deps) {
       return oauthError("invalid_client_metadata", "The only response type is code.");
     }
   }
-  if (!scopeOk(params.scope)) return oauthError("invalid_client_metadata", "The only scope is mcp.");
+  const registeredScope = grantedScope(params.scope);
+  if (!registeredScope) return oauthError("invalid_client_metadata", "Scopes are mcp and offline_access.");
   const uris = redirectList(params.redirect_uris);
   if (!uris) return oauthError("invalid_redirect_uri", "One or more redirect URLs are not allowed.");
   const hash = await ipHash(request);
@@ -405,7 +406,7 @@ async function registerClient(request, env, deps) {
     `INSERT INTO oauth_clients (
       client_id, client_name, redirect_uris, grants, scope, ip_hash, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [clientId, name, JSON.stringify(uris), JSON.stringify(grants), "mcp", hash, now],
+    [clientId, name, JSON.stringify(uris), JSON.stringify(grants), registeredScope, hash, now],
   );
   return json({
     client_id: clientId,
@@ -415,7 +416,7 @@ async function registerClient(request, env, deps) {
     grant_types: grants,
     response_types: ["code"],
     token_endpoint_auth_method: "none",
-    scope: "mcp",
+    scope: registeredScope,
   }, 201);
 }
 
@@ -445,7 +446,7 @@ async function authorizeGet(request, env, deps, url, mount) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       await sha256Hex(csrf), client.client_id, query.redirect_uri, query.state,
-      query.code_challenge, "mcp", resource, issuer, expires, now,
+      query.code_challenge, grantedScope(query.scope), resource, issuer, expires, now,
     ],
   );
   return signInPage({
@@ -607,7 +608,7 @@ async function codeGrant(shared, env, params, origin, now) {
     return oauthError("access_denied", "This license already has the maximum number of connected apps.", 403);
   }
   const familyId = ulid();
-  const pending = await prepareTokens(row.license_id, client, familyId, now);
+  const pending = await prepareTokens(row.license_id, client, familyId, now, row.scope);
   const claimed = await shared.db.run(
     `UPDATE oauth_codes
         SET used_at = ?, access_key_hash = ?, refresh_family = ?
@@ -656,7 +657,7 @@ async function refreshGrant(shared, env, params, origin, now) {
   if (await shared.countOauth(row.license_id, now) >= OAUTH_ACTIVE_CAP && !replacing) {
     return oauthError("access_denied", "This license already has the maximum number of connected apps.", 403);
   }
-  const pending = await prepareTokens(row.license_id, client, row.family_id, now);
+  const pending = await prepareTokens(row.license_id, client, row.family_id, now, row.scope);
   const claimed = await shared.db.run(
     `UPDATE oauth_refresh SET rotated_at = ? WHERE token_hash = ? AND rotated_at IS NULL AND expires_at > ?`,
     [now, hash, now],
@@ -702,13 +703,13 @@ async function revokeToken(request, env, deps) {
   return empty(200);
 }
 
-async function prepareTokens(licenseId, client, familyId, now) {
+async function prepareTokens(licenseId, client, familyId, now, scope) {
   const access = newSecret();
   const refresh = client.grants.includes("refresh_token") ? newSecret() : "";
   return {
     licenseId,
     clientId: client.client_id,
-    scope: "mcp",
+    scope: grantedScope(scope) || "mcp",
     familyId,
     now,
     access,
@@ -731,7 +732,7 @@ async function storeTokens(shared, pending) {
     status: "active",
     created_at: pending.now,
     expires_at: pending.accessExpires,
-    scope: "mcp",
+    scope: pending.scope,
   });
   if (!pending.issueRefresh) return;
   const license = await licenseRow(shared.db, pending.licenseId);
@@ -753,7 +754,7 @@ function tokenResponse(pending) {
     access_token: pending.access,
     token_type: "Bearer",
     expires_in: Math.round(ACCESS_TTL_MS / 1000),
-    scope: "mcp",
+    scope: pending.scope,
   };
   if (pending.issueRefresh) body.refresh_token = pending.refresh;
   return json(body, 200);
@@ -863,7 +864,7 @@ function authorizeDecision(query, client, origin) {
     return { error: "invalid_request", description: "A state value is required.", safe: true };
   }
   if (!scopeOk(query.scope)) {
-    return { error: "invalid_scope", description: "The only scope is mcp.", safe: true };
+    return { error: "invalid_scope", description: "Scopes are mcp and offline_access.", safe: true };
   }
   if (!canonicalResource(origin, query.resource)) {
     return { error: "invalid_target", description: "The resource is not this Fleetly server.", safe: true };
@@ -872,7 +873,7 @@ function authorizeDecision(query, client, origin) {
 }
 
 function sessionMatches(query, session, origin) {
-  const scope = query.scope ? String(query.scope).trim() : "mcp";
+  const scope = grantedScope(query.scope);
   const resource = canonicalResource(origin, query.resource || session.resource);
   return query.client_id === session.client_id
     && query.redirect_uri === session.redirect_uri
@@ -946,9 +947,21 @@ function redirectList(value) {
   return uris.length ? uris : null;
 }
 
+function grantedScope(scope) {
+  if (scope == null || String(scope).trim() === "") return "mcp";
+  const requested = String(scope).trim().split(/\s+/);
+  const seen = new Set();
+  for (const part of requested) {
+    if (part !== "mcp" && part !== "offline_access") return "";
+    seen.add(part);
+  }
+  const ordered = ["mcp"];
+  if (seen.has("offline_access")) ordered.push("offline_access");
+  return ordered.join(" ");
+}
+
 function scopeOk(scope) {
-  if (scope == null || String(scope).trim() === "") return true;
-  return String(scope).trim() === "mcp";
+  return grantedScope(scope) !== "";
 }
 
 function cleanState(state) {

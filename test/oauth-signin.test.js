@@ -181,7 +181,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
       assert.equal(body.resource, ORIGIN + "/mcp");
       assert.deepEqual(body.authorization_servers, [ORIGIN]);
       assert.deepEqual(body.bearer_methods_supported, ["header"]);
-      assert.deepEqual(body.scopes_supported, ["mcp"]);
+      assert.deepEqual(body.scopes_supported, ["mcp", "offline_access"]);
       assert.equal(res.headers.get("access-control-allow-origin"), "*");
     }
     const originPaths = [
@@ -201,6 +201,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
       assert.ok(body.grant_types_supported.includes("refresh_token"));
       assert.deepEqual(body.code_challenge_methods_supported, ["S256"]);
       assert.deepEqual(body.token_endpoint_auth_methods_supported, ["none"]);
+      assert.deepEqual(body.scopes_supported, ["mcp", "offline_access"]);
       assert.equal(body.authorization_response_iss_parameter_supported, true);
     }
     const pathPaths = [
@@ -331,6 +332,39 @@ describe("oauth sign-in", { concurrency: false }, () => {
     limited.__oauthCaps = { dcrIpHour: 1, ipDaily: 50, global: 50 };
     assert.equal((await dcr(limited, CHATGPT)).status, 201);
     assert.equal((await dcr(limited, "https://claude.ai/api/mcp/auth_callback")).status, 429);
+  });
+
+  it("accepts offline_access and still honors an mcp-only token", async () => {
+    const { env } = await makeEnv();
+    await registerLicense(env);
+    const created = await dcr(env, CHATGPT, { scope: "offline_access mcp" });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.scope, "mcp offline_access");
+    const spec = { clientId: created.body.client_id, redirect: CHATGPT, key: KEY, scope: "offline_access" };
+    const signed = await signIn(env, spec);
+    assert.equal(signed.posted.status, 303, signed.html.slice(0, 200));
+    const token = await exchange(env, Object.assign({ posted: signed.posted }, spec));
+    assert.equal(token.status, 200);
+    assert.equal(token.body.scope, "mcp offline_access");
+    assert.equal((await mcp(env, token.body.access_token)).status, 200);
+    const plain = await signIn(env, { clientId: spec.clientId, redirect: CHATGPT, key: KEY, scope: "mcp" });
+    const plainToken = await exchange(env, Object.assign({ posted: plain.posted }, spec, { redirect: CHATGPT }));
+    assert.equal(plainToken.body.scope, "mcp");
+    assert.equal((await mcp(env, plainToken.body.access_token)).status, 200);
+    const refused = await worker.fetch(new Request(authorizeUrl({
+      clientId: spec.clientId,
+      redirect: CHATGPT,
+      scope: "openid",
+    })), env);
+    assert.equal(refused.status, 303);
+    assert.equal(new URL(refused.headers.get("location")).searchParams.get("error"), "invalid_scope");
+    const challenge = await worker.fetch(new Request(ORIGIN + "/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    }), env);
+    assert.match(challenge.headers.get("www-authenticate") || "", /scope="mcp"/);
+    assert.equal((challenge.headers.get("www-authenticate") || "").includes("offline_access"), false);
   });
 
   it("signs in with a license key and rejects a bad, revoked, or oauth key", async () => {
