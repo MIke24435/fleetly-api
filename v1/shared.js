@@ -3,6 +3,7 @@
 
 import { METRIC_FIELDS } from "./metrics.js";
 import { sha256Hex, hmacHex } from "./crypto.js";
+import { revokeLicenseOauth } from "./oauth.js";
 
 export const SHARED_VERSION = 3;
 
@@ -555,11 +556,13 @@ export function createShared(db, options) {
          WHERE license_id = ? AND kind = 'license_key' AND status = 'active'`,
         [licenseId],
       );
+      await revokeLicenseOauth(db, licenseId);
     },
 
     // Only the license's current key. Retired, rotated, and revoked keys
     // stay retired, and connection keys and OAuth tokens are not restored.
     async reactivateLicense(licenseId) {
+      await revokeLicenseOauth(db, licenseId);
       await db.run(`UPDATE licenses SET status = 'active', ended_at = NULL WHERE id = ?`, [licenseId]);
       const rows = await db.all(`SELECT current_key_hash FROM licenses WHERE id = ?`, [licenseId]);
       const hash = rows[0] && rows[0].current_key_hash;
@@ -588,6 +591,7 @@ export function createShared(db, options) {
         `UPDATE licenses SET current_key_hash = ?, revoke_epoch = revoke_epoch + 1 WHERE id = ?`,
         [row.newHash, row.licenseId],
       );
+      await revokeLicenseOauth(db, row.licenseId);
     },
 
     async listEndedLicenses(cutoffIso) {

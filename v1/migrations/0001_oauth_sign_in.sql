@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   grants TEXT NOT NULL,
   scope TEXT NOT NULL,
   ip_hash TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  last_code_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_clients_ip ON oauth_clients(ip_hash, created_at);
@@ -56,7 +57,14 @@ CREATE TABLE IF NOT EXISTS oauth_refresh (
   family_id TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   rotated_at TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  key_epoch INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS oauth_budget (
+  bucket TEXT PRIMARY KEY,
+  hits INTEGER NOT NULL,
+  window_start TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_refresh_family ON oauth_refresh(family_id);

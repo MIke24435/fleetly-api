@@ -29,6 +29,7 @@ import {
   KEY_ENDED_RETENTION_DAYS,
 } from "./silo.js";
 import { buildMetric } from "./metrics.js";
+import { purgeOauthResidue } from "./oauth.js";
 
 const OAUTH_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const OAUTH_CAP = 10;
@@ -813,8 +814,13 @@ async function writeAudit(request, env, shared, operator, action, licenseId, res
 
 export async function runSweeps(env, options) {
   const shared = await ensureShared(env || {});
-  if (!shared || !env || !env.LICENSE_SILO) return { skipped: true };
   const opts = options || {};
+  if (shared && opts.retention) {
+    try { await purgeOauthResidue(shared.db); } catch (e) {
+      console.log(JSON.stringify({ event: "oauth_purge_failed" }));
+    }
+  }
+  if (!shared || !env || !env.LICENSE_SILO) return { skipped: true };
   const pageSize = 50;
   let after = "";
   let licenses = 0;

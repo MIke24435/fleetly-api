@@ -4,8 +4,9 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import worker from "../worker.js";
 import { ADMIN_KEY, makeEnv } from "../v1/harness.js";
-import { OAUTH_MIGRATION_SQL } from "../v1/oauth.js";
+import { OAUTH_MIGRATION_SQL, rateLimitAddress } from "../v1/oauth.js";
 import { sha256Hex } from "../v1/crypto.js";
+import { markLicenseActive, markLicenseInactive, rotateStoredLicense, runSweeps } from "../v1/server.js";
 
 const ORIGIN = "https://mcp.fleetlybots.com";
 const KEY = "FL-OAUT1-AAAAA";
@@ -35,10 +36,10 @@ async function registerLicense(env, key = KEY, record) {
   return res.json();
 }
 
-async function dcr(env, redirect, extra, path = "/oauth/register") {
+async function dcr(env, redirect, extra, path = "/oauth/register", headers) {
   const res = await worker.fetch(new Request(ORIGIN + path, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: Object.assign({ "content-type": "application/json" }, headers || {}),
     body: JSON.stringify(Object.assign({
       client_name: "ChatGPT",
       redirect_uris: Array.isArray(redirect) ? redirect : [redirect],
@@ -144,7 +145,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
     const names = db.prepare(
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'oauth_%' ORDER BY name`,
     ).all().map(row => row.name);
-    assert.deepEqual(names, ["oauth_clients", "oauth_codes", "oauth_refresh", "oauth_sessions"]);
+    assert.deepEqual(names, ["oauth_budget", "oauth_clients", "oauth_codes", "oauth_refresh", "oauth_sessions"]);
   });
 
   it("answers every well-known path a client probes, with the issuer that URL implies", async () => {
@@ -262,6 +263,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
       "https://claude.com/api/mcp/auth_callback",
       "http://127.0.0.1:3118/callback",
       "http://localhost:8787/callback",
+      "http://[::1]:3118/callback",
     ];
     for (const redirect of allowed) {
       const created = await dcr(env, redirect);
@@ -279,6 +281,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
       "http://chatgpt.com/connector_platform_oauth_redirect",
       "https://claude.ai/api/mcp/auth_callback/extra",
       "http://127.0.0.1:3118/steal",
+      "http://[::1]:3118/steal",
       "https://127.0.0.1/callback",
       "javascript:alert(1)",
       "https://chatgpt.com/connector_platform_oauth_redirect#fragment",
@@ -306,7 +309,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.equal(second.body.error, "temporarily_unavailable");
 
     const limited = (await makeEnv()).env;
-    limited.RL_OAUTH = tight(1);
+    limited.__oauthCaps = { dcrIpHour: 1, ipDaily: 50, global: 50 };
     assert.equal((await dcr(limited, CHATGPT)).status, 201);
     assert.equal((await dcr(limited, "https://claude.ai/api/mcp/auth_callback")).status, 429);
   });
@@ -627,4 +630,247 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.match(html, /program on your computer/);
     assert.match(html, /127\.0\.0\.1/);
   });
+
+  it("drops refresh tokens when the key rotates or is revoked and restored", async () => {
+    const { env } = await makeEnv();
+    await registerLicense(env);
+    const client = await dcr(env, CHATGPT);
+    const spec = { clientId: client.body.client_id, redirect: CHATGPT };
+    const signed = await signIn(env, spec);
+    const token = await exchange(env, Object.assign({ posted: signed.posted }, spec));
+    assert.equal(await rotateStoredLicense(env, KEY, "FL-OAUT9-CCCCC"), true);
+    const rotated = await refresh(env, token.body.refresh_token, spec.clientId);
+    assert.equal(rotated.status, 400);
+    assert.equal(rotated.body.error, "invalid_grant");
+    assert.equal((await mcp(env, token.body.access_token)).status, 401);
+    assert.equal((await mcp(env, "FL-OAUT9-CCCCC")).status, 200);
+
+    await registerLicense(env, "FL-OAUT3-DDDDD");
+    const other = await dcr(env, "https://claude.ai/api/mcp/auth_callback", { client_name: "Claude" });
+    const claude = {
+      clientId: other.body.client_id,
+      redirect: "https://claude.ai/api/mcp/auth_callback",
+      key: "FL-OAUT3-DDDDD",
+    };
+    const signedClaude = await signIn(env, claude);
+    const issued = await exchange(env, Object.assign({ posted: signedClaude.posted }, claude));
+    assert.equal(await markLicenseInactive(env, "FL-OAUT3-DDDDD", "revoked"), true);
+    assert.equal(await markLicenseActive(env, "FL-OAUT3-DDDDD"), true);
+    const restored = await refresh(env, issued.body.refresh_token, claude.clientId);
+    assert.equal(restored.status, 400);
+    assert.equal(restored.body.error, "invalid_grant");
+    assert.equal((await mcp(env, issued.body.access_token)).status, 401);
+    assert.equal((await mcp(env, "FL-OAUT3-DDDDD")).status, 200);
+  });
+
+  it("purges abandoned registrations, groups IPv6 by /64, and warns near the cap", async () => {
+    assert.equal(rateLimitAddress("2001:db8:1:2::1"), rateLimitAddress("2001:db8:1:2::2"));
+    assert.notEqual(rateLimitAddress("2001:db8:1:2::1"), rateLimitAddress("2001:db8:9:9::1"));
+    assert.equal(rateLimitAddress("203.0.113.8"), "203.0.113.8");
+
+    const { env, shared } = await makeEnv();
+    env.__oauthCaps = { global: 1, ipDaily: 50, dcrIpHour: 50 };
+    const first = await dcr(env, CHATGPT);
+    assert.equal(first.status, 201);
+    const stale = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+    await shared.db.run(`UPDATE oauth_clients SET created_at = ?, last_code_at = NULL WHERE client_id = ?`, [
+      stale, first.body.client_id,
+    ]);
+    const second = await dcr(env, "https://claude.ai/api/mcp/auth_callback");
+    assert.equal(second.status, 201);
+    const left = await shared.db.all(`SELECT client_id FROM oauth_clients`);
+    assert.deepEqual(left.map(row => row.client_id), [second.body.client_id]);
+
+    const live = await makeEnv();
+    live.env.__oauthCaps = { global: 1, ipDaily: 50, dcrIpHour: 50 };
+    await registerLicense(live.env, "FL-OAUT4-EEEEE");
+    const holder = await dcr(live.env, CHATGPT);
+    const signed = await signIn(live.env, {
+      clientId: holder.body.client_id,
+      redirect: CHATGPT,
+      key: "FL-OAUT4-EEEEE",
+    });
+    const token = await exchange(live.env, {
+      posted: signed.posted,
+      clientId: holder.body.client_id,
+      redirect: CHATGPT,
+    });
+    assert.equal(token.status, 200);
+    await live.shared.db.run(
+      `UPDATE oauth_clients SET created_at = ?, last_code_at = ? WHERE client_id = ?`,
+      [stale, stale, holder.body.client_id],
+    );
+    const blocked = await dcr(live.env, "https://claude.ai/api/mcp/auth_callback");
+    assert.equal(blocked.status, 429);
+    assert.equal((await refresh(live.env, token.body.refresh_token, holder.body.client_id)).status, 200);
+
+    const v6 = await makeEnv();
+    v6.env.__oauthCaps = { global: 10, ipDaily: 1, dcrIpHour: 50 };
+    const headers = { "cf-connecting-ip": "2001:db8:1:2::1" };
+    assert.equal((await dcr(v6.env, CHATGPT, {}, "/oauth/register", headers)).status, 201);
+    const sameNet = await dcr(v6.env, "https://claude.ai/api/mcp/auth_callback", {}, "/oauth/register", {
+      "cf-connecting-ip": "2001:db8:1:2::abcd",
+    });
+    assert.equal(sameNet.status, 429);
+    const otherNet = await dcr(v6.env, "https://claude.com/api/mcp/auth_callback", {}, "/oauth/register", {
+      "cf-connecting-ip": "2001:db8:9:9::1",
+    });
+    assert.equal(otherNet.status, 201);
+
+    const warned = await makeEnv();
+    warned.env.__oauthCaps = { global: 5, ipDaily: 50, dcrIpHour: 50 };
+    const lines = [];
+    const original = console.log;
+    console.log = (...args) => {
+      lines.push(args.map(String).join(" "));
+      original.apply(console, args);
+    };
+    try {
+      for (let i = 0; i < 5; i++) {
+        const created = await dcr(warned.env, "https://chatgpt.com/connector/oauth/warn" + i);
+        assert.equal(created.status, 201, String(i));
+      }
+    } finally {
+      console.log = original;
+    }
+    assert.equal(lines.some(line => line.includes("oauth_dcr_cap_warning")), true);
+  });
+
+  it("shows an unverified app name, the full return path, and allows the redirect in CSP", async () => {
+    const { env } = await makeEnv();
+    const google = "https://oauth-redirect.googleusercontent.com/r/gemini-fleetly";
+    const callback = "https://chatgpt.com/connector/oauth/cb_test_1";
+    const googleClient = await dcr(env, google, { client_name: "Gemini" });
+    const googlePage = await worker.fetch(new Request(authorizeUrl({
+      clientId: googleClient.body.client_id,
+      redirect: google,
+    })), env);
+    const googleHtml = await googlePage.text();
+    assert.match(googleHtml, /has not verified that name/);
+    assert.match(googleHtml, /oauth-redirect\.googleusercontent\.com\/r\/gemini-fleetly/);
+    assert.match(googlePage.headers.get("content-security-policy") || "", /form-action 'self' https:\/\/oauth-redirect\.googleusercontent\.com/);
+    const chat = await dcr(env, callback, { client_name: "ChatGPT" });
+    const chatPage = await worker.fetch(new Request(authorizeUrl({
+      clientId: chat.body.client_id,
+      redirect: callback,
+    })), env);
+    const chatHtml = await chatPage.text();
+    assert.match(chatHtml, /chatgpt\.com\/connector\/oauth\/cb_test_1/);
+    assert.match(chatPage.headers.get("content-security-policy") || "", /form-action 'self' https:\/\/chatgpt\.com/);
+    const stable = await dcr(env, CHATGPT);
+    const stablePage = await worker.fetch(new Request(authorizeUrl({
+      clientId: stable.body.client_id,
+      redirect: CHATGPT,
+    })), env);
+    const stableHtml = await stablePage.text();
+    const note = stableHtml.match(/id="return-host">([\s\S]*?)<\/p>/);
+    assert.ok(note);
+    assert.match(note[1], /chatgpt\.com/);
+    assert.equal(note[1].includes("connector_platform_oauth_redirect"), false);
+  });
+
+  it("limits each refresh family on its own and keeps sign-in guesses strict", async () => {
+    const { env } = await makeEnv();
+    await registerLicense(env);
+    const client = await dcr(env, CHATGPT);
+    const spec = { clientId: client.body.client_id, redirect: CHATGPT };
+    const first = await exchange(env, Object.assign({ posted: (await signIn(env, spec)).posted }, spec));
+    const secondSign = await signIn(env, spec);
+    const second = await exchange(env, Object.assign({ posted: secondSign.posted }, spec));
+    env.RL_OAUTH = tight(1);
+    const rotated = await refresh(env, first.body.refresh_token, spec.clientId);
+    assert.equal(rotated.status, 200);
+    assert.equal((await refresh(env, second.body.refresh_token, spec.clientId)).status, 200);
+    const again = await refresh(env, rotated.body.refresh_token, spec.clientId);
+    assert.equal(again.status, 429);
+
+    const guesses = (await makeEnv()).env;
+    guesses.RL_OAUTH = tight(1);
+    const page = await worker.fetch(new Request(ORIGIN + "/oauth/authorize?client_id=missing"), guesses);
+    assert.equal(page.status, 400);
+    const againPage = await worker.fetch(new Request(ORIGIN + "/oauth/authorize?client_id=missing"), guesses);
+    assert.equal(againPage.status, 429);
+  });
+
+  it("fails closed when the OAuth limiter is missing outside tests", async () => {
+    const { env } = await makeEnv();
+    delete env.RL_OAUTH;
+    delete env.__testShared;
+    const closed = await worker.fetch(new Request(ORIGIN + "/oauth/authorize?client_id=x"), env);
+    assert.equal(closed.status, 429);
+    env.__testShared = (await makeEnv()).env.__testShared;
+    const open = await worker.fetch(new Request(ORIGIN + "/oauth/authorize?client_id=x"), env);
+    assert.equal(open.status, 400);
+  });
+
+  it("purges expired codes and expired or revoked refresh rows during retention", async () => {
+    const { env, shared } = await makeEnv();
+    await registerLicense(env);
+    const client = await dcr(env, CHATGPT);
+    const spec = { clientId: client.body.client_id, redirect: CHATGPT };
+    const signed = await signIn(env, spec);
+    const token = await exchange(env, Object.assign({ posted: signed.posted }, spec));
+    assert.equal(token.status, 200);
+    const past = "2000-01-01T00:00:00.000Z";
+    await shared.db.run(`UPDATE oauth_codes SET expires_at = ?`, [past]);
+    await shared.db.run(
+      `INSERT INTO oauth_refresh (
+        token_hash, client_id, license_id, access_key_hash, scope, family_id,
+        expires_at, created_at, key_epoch, rotated_at
+      ) VALUES ('expired-hash', ?, 'lic', 'access', 'mcp', 'old-family', ?, ?, 0, NULL)`,
+      [spec.clientId, past, past],
+    );
+    await shared.db.run(
+      `INSERT INTO oauth_refresh (
+        token_hash, client_id, license_id, access_key_hash, scope, family_id,
+        expires_at, created_at, key_epoch, rotated_at
+      ) VALUES ('revoked-hash', ?, 'lic', 'access', 'mcp', 'revoked-family', ?, ?, 0, ?)`,
+      [spec.clientId, "2099-01-01T00:00:00.000Z", past, past],
+    );
+    await runSweeps(env, { stuck: false, retention: true });
+    const codes = await shared.db.all(`SELECT code_hash FROM oauth_codes`);
+    const refreshes = await shared.db.all(`SELECT token_hash FROM oauth_refresh`);
+    assert.equal(codes.length, 0);
+    assert.deepEqual(refreshes.map(row => row.token_hash), [await sha256Hex(token.body.refresh_token)]);
+  });
+
+  it("tells a full license to rotate the key instead of promising a revoke screen", async () => {
+    const { env, shared } = await makeEnv();
+    const created = await registerLicense(env);
+    const now = new Date().toISOString();
+    const later = new Date(Date.now() + 3600 * 1000).toISOString();
+    for (let i = 0; i < 10; i++) {
+      await shared.insertKey({
+        key_hash: await sha256Hex("cap-page-" + i),
+        license_id: created.license_id,
+        connection_id: null,
+        kind: "oauth",
+        channel: null,
+        status: "active",
+        created_at: now,
+        expires_at: later,
+        scope: "mcp",
+      });
+    }
+    const client = await dcr(env, CHATGPT);
+    const signed = await signIn(env, { clientId: client.body.client_id, redirect: CHATGPT });
+    const text = await signed.posted.text();
+    assert.match(text, /Rotating your license key disconnects every connected app/);
+    assert.equal(/revoke a connected app/i.test(text), false);
+  });
 });
+
+async function refresh(env, refreshToken, clientId) {
+  const res = await worker.fetch(new Request(ORIGIN + "/oauth/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: clientId,
+    }),
+  }), env);
+  let body = {};
+  try { body = await res.json(); } catch (e) { body = {}; }
+  return { status: res.status, body };
+}
