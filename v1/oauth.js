@@ -517,7 +517,7 @@ async function authorizePost(request, env, deps, url, mount) {
   }
   const csrfHash = await sha256Hex(cookie);
   const license = await licenseRow(shared.db, auth.license_id);
-  const epoch = license ? Number(license.revoke_epoch || 0) : 0;
+  const epoch = license ? Number(license.oauth_epoch || 0) : 0;
   await shared.db.run(
     `UPDATE oauth_sessions SET license_id = ? WHERE csrf_hash = ?`,
     [auth.license_id, csrfHash],
@@ -743,7 +743,7 @@ async function storeTokens(shared, pending) {
     [
       pending.refreshHash, pending.clientId, pending.licenseId, pending.accessHash,
       pending.scope, pending.familyId, pending.refreshExpires, pending.now,
-      license ? Number(license.revoke_epoch || 0) : 0,
+      license ? Number(license.oauth_epoch || 0) : 0,
     ],
   );
 }
@@ -787,8 +787,9 @@ async function retireOauthKey(shared, keyHash) {
   if (!keyHash) return;
   const row = await shared.getAuth(keyHash);
   if (!row || row.kind !== "oauth" || row.key_status !== "active") return;
-  // Do not bump revoke_epoch. That counter is the license-key generation.
-  // Refresh rotation retires only this access token.
+  // Refresh rotation retires only this access token. It does not move
+  // oauth_epoch, which changes only when the license key rotates, is
+  // revoked, or is restored.
   await shared.db.run(
     `UPDATE api_keys SET status = 'retired'
       WHERE key_hash = ? AND kind = 'oauth' AND status = 'active'`,
@@ -798,15 +799,39 @@ async function retireOauthKey(shared, keyHash) {
 
 async function epochCurrent(shared, licenseId, storedEpoch) {
   const row = await licenseRow(shared.db, licenseId);
-  return !!(row && row.status === "active" && Number(row.revoke_epoch || 0) === Number(storedEpoch || 0));
+  return !!(row && row.status === "active" && Number(row.oauth_epoch || 0) === Number(storedEpoch || 0));
 }
 
 async function licenseRow(db, licenseId) {
   const rows = await db.all(
-    `SELECT status, revoke_epoch, current_key_hash FROM licenses WHERE id = ?`,
+    `SELECT status, oauth_epoch, current_key_hash FROM licenses WHERE id = ?`,
     [licenseId],
   );
   return rows[0] || null;
+}
+
+// A fleet deactivate retires that connection's keys. If one of them is an
+// OAuth token, kill only that token's refresh family. Other apps stay signed in.
+export async function revokeConnectionOauth(db, licenseId, connectionId) {
+  if (!db || !licenseId || !connectionId) return;
+  const now = new Date().toISOString();
+  try {
+    const rows = await db.all(
+      `SELECT key_hash FROM api_keys
+       WHERE license_id = ? AND connection_id = ? AND kind = 'oauth'`,
+      [licenseId, connectionId],
+    );
+    for (const row of rows) {
+      await db.run(
+        `UPDATE oauth_refresh SET rotated_at = COALESCE(rotated_at, ?)
+         WHERE license_id = ? AND access_key_hash = ?`,
+        [now, licenseId, row.key_hash],
+      );
+    }
+  } catch (err) {
+    if (missingTable(err)) return;
+    throw err;
+  }
 }
 
 async function needShared(env, deps) {

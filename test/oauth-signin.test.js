@@ -114,6 +114,25 @@ async function exchange(env, spec) {
   return { status: res.status, body, location };
 }
 
+async function tool(env, key, name, args) {
+  const res = await worker.fetch(new Request(ORIGIN + "/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: "Bearer " + key,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args || {} },
+    }),
+  }), env);
+  const body = await res.json();
+  const text = body.result && body.result.content ? body.result.content[0].text : "";
+  return { status: res.status, body, text };
+}
+
 async function mcp(env, key, headers) {
   return worker.fetch(new Request(ORIGIN + "/mcp", {
     method: "POST",
@@ -638,8 +657,20 @@ describe("oauth sign-in", { concurrency: false }, () => {
     const spec = { clientId: client.body.client_id, redirect: CHATGPT };
     const signed = await signIn(env, spec);
     assert.equal(signed.posted.status, 303);
+    const licenseId = (await shared.db.all(`SELECT license_id FROM oauth_codes`))[0].license_id;
+    await shared.db.run(
+      `INSERT INTO oauth_sessions (
+        csrf_hash, client_id, redirect_uri, state, code_challenge, scope,
+        resource, issuer, expires_at, created_at, license_id
+      ) VALUES ('sess-before-rotate', ?, ?, 'st', ?, 'mcp', ?, ?, ?, ?, ?)`,
+      [
+        spec.clientId, CHATGPT, CHALLENGE, ORIGIN + "/mcp", ORIGIN,
+        "2099-01-01T00:00:00.000Z", "2026-12-16T00:00:00.000Z", licenseId,
+      ],
+    );
     assert.equal(await rotateStoredLicense(env, KEY, "FL-OAUT8-RRRRR"), true);
     assert.equal((await shared.db.all(`SELECT code_hash FROM oauth_codes`)).length, 0);
+    assert.equal((await shared.db.all(`SELECT csrf_hash FROM oauth_sessions WHERE license_id = ?`, [licenseId])).length, 0);
     const rotated = await exchange(env, Object.assign({ posted: signed.posted }, spec));
     assert.equal(rotated.status, 400);
     assert.equal(rotated.body.error, "invalid_grant");
@@ -671,11 +702,49 @@ describe("oauth sign-in", { concurrency: false }, () => {
     };
     const missed = await signIn(env, missedSpec);
     assert.equal(missed.posted.status, 303);
-    await shared.db.run(`UPDATE licenses SET revoke_epoch = revoke_epoch + 1 WHERE id = ?`, [missedLicense.license_id]);
+    await shared.db.run(`UPDATE licenses SET oauth_epoch = oauth_epoch + 1 WHERE id = ?`, [missedLicense.license_id]);
     assert.equal((await shared.db.all(`SELECT code_hash FROM oauth_codes WHERE license_id = ?`, [missedLicense.license_id])).length, 1);
     const stale = await exchange(env, Object.assign({ posted: missed.posted }, missedSpec));
     assert.equal(stale.status, 400);
     assert.equal(stale.body.error, "invalid_grant");
+  });
+
+  it("keeps other OAuth apps signed in when one AI connection is deactivated", async () => {
+    const { env, shared } = await makeEnv();
+    await registerLicense(env);
+    const client = await dcr(env, CHATGPT);
+    const spec = { clientId: client.body.client_id, redirect: CHATGPT };
+    const signed = await signIn(env, spec);
+    const licenseToken = await exchange(env, Object.assign({ posted: signed.posted }, spec));
+    assert.equal(licenseToken.status, 200);
+    const onboard = await tool(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const connectionKey = (onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/) || [])[0] || "";
+    assert.match(connectionKey, /^FC-/);
+    const minted = await (await worker.fetch(new Request(ORIGIN + "/api/v1/oauth/token", {
+      method: "POST",
+      headers: { authorization: "Bearer " + connectionKey },
+    }), env)).json();
+    assert.ok(minted.access_token);
+    const connectionRefresh = "connection-refresh-token-for-claude-only";
+    const accessHash = await sha256Hex(minted.access_token);
+    const now = new Date().toISOString();
+    const later = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    await shared.db.run(
+      `INSERT INTO oauth_refresh (
+        token_hash, client_id, license_id, access_key_hash, scope, family_id,
+        expires_at, created_at, key_epoch
+      ) VALUES (?, ?, (SELECT license_id FROM api_keys WHERE key_hash = ?), ?, 'mcp', 'conn-family', ?, ?, 0)`,
+      [await sha256Hex(connectionRefresh), spec.clientId, accessHash, accessHash, later, now],
+    );
+    const epochBefore = Number((await shared.db.all(`SELECT oauth_epoch FROM licenses`))[0].oauth_epoch);
+    const deactivated = await tool(env, KEY, "fleet", { action: "deactivate", vendor: "Claude" });
+    assert.match(deactivated.text, /Deactivated Claude/);
+    const epochAfter = Number((await shared.db.all(`SELECT oauth_epoch FROM licenses`))[0].oauth_epoch);
+    assert.equal(epochAfter, epochBefore);
+    assert.equal((await mcp(env, licenseToken.body.access_token)).status, 200);
+    assert.equal((await mcp(env, minted.access_token)).status, 401);
+    assert.equal((await refresh(env, connectionRefresh, spec.clientId)).status, 400);
+    assert.equal((await refresh(env, licenseToken.body.refresh_token, spec.clientId)).status, 200);
   });
 
   it("drops refresh tokens when the key rotates or is revoked and restored", async () => {
