@@ -185,7 +185,7 @@ async function perform(ctx, tool, action, args) {
   }
   if (tool === "help" && action === "show") {
     return {
-      summary: "Tools: tasks (list, results, queue, claim, complete, archive, unarchive, rebalance, note), fleet (roster, onboard, deactivate, update, rotate), usage (board, mine, log), reports (save, load, style), setup, maintenance, help, kb. A connection key from onboard is shown once; rotate issues a new one. Old trigger phrases such as \"my tasks\", \"Agent\", \"quota board\", and \"health check\" are aliases.",
+      summary: "Tools: tasks (list, results, queue, claim, complete, archive, unarchive, rebalance, note), fleet (roster, onboard, deactivate, update, rotate), usage (board, mine, log), reports (save, load, style), setup, maintenance, help, kb. A connection key from onboard is shown once; rotate issues a new one. Old trigger phrases such as \"my tasks\", \"Agent\", \"quota board\", and \"health check\" are aliases. An owner key claims, completes, and lists one AI's tasks when connection_id or that AI's name is passed. One active AI is the default. Pass task_no as a number or #N.",
       link: queueLink(ctx),
     };
   }
@@ -199,6 +199,12 @@ async function perform(ctx, tool, action, args) {
 }
 
 async function performTasks(ctx, action, args) {
+  if (action === "list" || action === "claim" || action === "complete") {
+    await adoptOwnerConnection(ctx, args, {
+      required: action !== "list",
+      softName: action === "list",
+    });
+  }
   if (action === "list") return listTasks(ctx, args);
   if (action === "results") return resultTasks(ctx, args);
   if (action === "queue") return queueTask(ctx, args);
@@ -446,7 +452,7 @@ async function connectionOnThisLicense(ctx, row) {
 async function resolveAssignee(ctx, raw) {
   const text = String(raw || "").trim();
   if (!text) {
-    return { error: "assigned_ai must name an active connection on this license." };
+    return { error: "assigned_ai must name an active connection on this license.", reason: "missing" };
   }
   const byId = ctx.sql.all(
     `SELECT id, vendor, status FROM connections WHERE id = ?`,
@@ -454,7 +460,7 @@ async function resolveAssignee(ctx, raw) {
   )[0];
   if (byId) {
     if (await connectionOnThisLicense(ctx, byId)) return { assignee: byId };
-    return { error: "assigned_ai must be an active connection id on this license." };
+    return { error: "assigned_ai must be an active connection id on this license.", reason: "other_license" };
   }
   const named = ctx.sql.all(
     `SELECT id, vendor, status FROM connections WHERE lower(vendor) = lower(?) ORDER BY id`,
@@ -469,10 +475,80 @@ async function resolveAssignee(ctx, raw) {
   if (matches.length > 1) {
     return {
       error: '"' + text + '" matches more than one active connection. Active connections: ' + choices + ".",
+      reason: "ambiguous",
     };
   }
   return {
     error: 'No active connection named "' + text + '". Active connections: ' + choices + ".",
+    reason: "missing",
+  };
+}
+
+function connectionSelector(args) {
+  const source = args || {};
+  if (source.connection_id != null && String(source.connection_id).trim()) {
+    return { value: String(source.connection_id).trim(), strict: true };
+  }
+  if (source.name != null && String(source.name).trim()) {
+    return { value: String(source.name).trim(), strict: true };
+  }
+  const vendor = source.vendor != null && String(source.vendor).trim()
+    ? String(source.vendor).trim()
+    : (source.ai != null && String(source.ai).trim() ? String(source.ai).trim() : "");
+  if (vendor) return { value: vendor, strict: false };
+  return null;
+}
+
+function behalfMessage(resolved, selector) {
+  const lead = "Pass connection_id, or use the AI's connection key.";
+  if (selector && selector.strict && resolved && resolved.reason === "other_license") {
+    return lead + " That connection is not on this license.";
+  }
+  if (resolved && resolved.error) return lead + " " + resolved.error;
+  return lead;
+}
+
+async function soleActiveConnection(ctx) {
+  const rows = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE status = 'active' ORDER BY id`,
+  );
+  const active = [];
+  for (const row of rows) {
+    if (await connectionOnThisLicense(ctx, row)) active.push(row);
+  }
+  return active.length === 1 ? active[0] : null;
+}
+
+// Owner keys have no connection id. Claim, complete, and list-mine can act
+// as one connection on this license. A connection key keeps its own id.
+async function adoptOwnerConnection(ctx, args, options) {
+  if (!ctx.actor || ctx.actor.kind !== "owner") return;
+  const opts = options || {};
+  const picked = connectionSelector(args);
+  let assignee = null;
+  if (picked) {
+    const resolved = await resolveAssignee(ctx, picked.value);
+    if (!resolved.assignee) {
+      if (opts.softName && !picked.strict && resolved.reason === "missing") return;
+      throw new SiloError("assignee_rejected", behalfMessage(resolved, picked));
+    }
+    assignee = resolved.assignee;
+  } else {
+    assignee = await soleActiveConnection(ctx);
+    if (!assignee && opts.required) {
+      const choices = await activeConnectionChoices(ctx);
+      throw new SiloError(
+        "connection_required",
+        "Pass connection_id, or use the AI's connection key. Active connections: " + choices + ".",
+      );
+    }
+  }
+  if (!assignee) return;
+  ctx.actor = {
+    kind: "connection",
+    connection_id: assignee.id,
+    vendor: assignee.vendor,
+    on_behalf: true,
   };
 }
 
@@ -628,7 +704,9 @@ async function queueTaskFromConnection(ctx, args) {
 }
 
 function claimTask(ctx, args) {
-  if (ctx.actor.kind !== "connection") throw new SiloError("connection_only", "A fleet connection claims tasks.");
+  if (ctx.actor.kind !== "connection") {
+    throw new SiloError("connection_only", "Pass connection_id, or use the AI's connection key.");
+  }
   const task = requireTask(ctx, args);
   if (task.status !== "inbox") throw new SiloError("not_claimable", "That task is not waiting to be claimed.");
   if (task.needs_approval && !task.approved_at) throw new SiloError("needs_approval", "That task is waiting for approval.");
@@ -1004,7 +1082,7 @@ async function updateConnection(ctx, args) {
   };
 }
 
-function performUsage(ctx, action, args) {
+async function performUsage(ctx, action, args) {
   if (action === "board") return usageBoard(ctx);
   if (action === "mine") return usageMine(ctx, args);
   if (action === "log") return usageLog(ctx, args);
@@ -1027,11 +1105,14 @@ function usageBoard(ctx) {
   };
 }
 
-function usageMine(ctx, args) {
-  const row = ctx.actor.kind === "connection"
+async function usageMine(ctx, args) {
+  if (!ctx.actor || ctx.actor.kind !== "connection") {
+    await adoptOwnerConnection(ctx, args, { required: true, softName: false });
+  }
+  const row = ctx.actor && ctx.actor.kind === "connection"
     ? ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [ctx.actor.connection_id])[0]
-    : requireConnection(ctx, args);
-  if (!row) throw new SiloError("not_found", "No connection.");
+    : null;
+  if (!row) throw new SiloError("not_found", "Pass connection_id, or use the AI's connection key.");
   const view = usageView(ctx, row);
   return {
     summary: row.vendor + " " + view.pctLabel + " as of " + view.asOfLabel + (view.resets_at ? ", resets " + view.resets_at : "") + " " + view.dot,
@@ -1705,13 +1786,26 @@ function requireActor(ctx) {
   }
 }
 
-function requireTask(ctx, args) {
-  let rows = [];
-  if (args.task_id) rows = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [String(args.task_id)]);
-  else if (args.task_no != null && args.task_no !== "") {
-    rows = ctx.sql.all(`SELECT * FROM tasks WHERE task_no = ?`, [Number(args.task_no)]);
+function taskLookup(args) {
+  const source = args || {};
+  for (const field of ["task_no", "task", "id", "task_id"]) {
+    if (source[field] == null || source[field] === "") continue;
+    const text = String(source[field]).trim();
+    if (!text) continue;
+    const hashed = text.match(/^#(\d+)$/);
+    if (hashed) return { task_no: Number(hashed[1]) };
+    if (/^\d+$/.test(text)) return { task_no: Number(text) };
+    return { task_id: text };
   }
-  if (!rows[0]) throw new SiloError("not_found", "No task with that id.");
+  return null;
+}
+
+function requireTask(ctx, args) {
+  const ref = taskLookup(args);
+  let rows = [];
+  if (ref && ref.task_id) rows = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [ref.task_id]);
+  else if (ref && ref.task_no != null) rows = ctx.sql.all(`SELECT * FROM tasks WHERE task_no = ?`, [ref.task_no]);
+  if (!rows[0]) throw new SiloError("not_found", "No task with that task_no.");
   return rows[0];
 }
 

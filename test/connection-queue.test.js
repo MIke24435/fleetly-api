@@ -875,7 +875,7 @@ describe("connection tasks.queue", { concurrency: false }, () => {
       assert.match(denied.text, /Only the license owner can do that/, action);
     }
     const noted = await mcp(env, KEY, "tasks", { action: "note", task_no: 1, body: "a note" });
-    assert.match(noted.text, /No task with that id/);
+    assert.match(noted.text, /No task with that task_no/);
     const rebalanced = await mcp(env, KEY, "tasks", { action: "rebalance" });
     assert.match(rebalanced.text, /Nothing to move/);
   });
