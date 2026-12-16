@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 9;
 
 export const TABLES = new Set([
   "tasks",
@@ -14,6 +14,7 @@ export const TABLES = new Set([
   "saved_queries",
   "attachments",
   "settings",
+  "connection_queue_attempts",
 ]);
 
 const V1 = [
@@ -187,6 +188,38 @@ const V6 = [
    WHERE claimed_at IS NULL AND started_at IS NOT NULL AND status = 'working'`,
 ];
 
+// Connection-queued tasks record who created them, how deep the AI-to-AI
+// chain is, and the exact assignee connection. Owner-queued rows leave these null.
+const V7 = [
+  `ALTER TABLE tasks ADD COLUMN created_by_connection TEXT`,
+  `ALTER TABLE tasks ADD COLUMN chain_depth INTEGER`,
+  `ALTER TABLE tasks ADD COLUMN assigned_connection TEXT`,
+];
+
+// One row per connection queue attempt, including dedupe hits and rejections.
+// Created tasks are not the counter: a rejected attempt has no task row.
+const V8 = [
+  `CREATE TABLE connection_queue_attempts (
+    id TEXT PRIMARY KEY,
+    connection_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX idx_queue_attempts_conn_at ON connection_queue_attempts(connection_id, created_at DESC)`,
+];
+
+// Chain links are their own columns. parent_task_id stays the panel-child link.
+// Sweep, note, rebalance, and claim never write these.
+const V9 = [
+  `ALTER TABLE tasks ADD COLUMN chain_parent_id TEXT`,
+  `UPDATE tasks SET chain_parent_id = parent_task_id
+   WHERE chain_parent_id IS NULL
+     AND created_by_connection IS NOT NULL
+     AND parent_task_id IS NOT NULL`,
+  `UPDATE tasks SET parent_task_id = NULL
+   WHERE created_by_connection IS NOT NULL
+     AND parent_task_id IS NOT NULL`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
@@ -194,6 +227,9 @@ export const MIGRATIONS = [
   { version: 4, statements: V4 },
   { version: 5, statements: V5 },
   { version: 6, statements: V6 },
+  { version: 7, statements: V7 },
+  { version: 8, statements: V8 },
+  { version: 9, statements: V9 },
 ];
 
 export function ensureMeta(sql) {

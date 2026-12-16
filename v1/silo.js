@@ -24,6 +24,11 @@ export const STUCK_GRACE_MS = 15 * 60 * 1000;
 export const KEY_ENDED_RETENTION_DAYS = 90;
 export const RETENTION_FALLBACK_DAYS = 90;
 export const RETENTION_WARNING_DAYS = 7;
+const CONNECTION_QUEUE_LIMIT = 20;
+const CONNECTION_QUEUE_WINDOW_MS = 60 * 60 * 1000;
+const CONNECTION_OPEN_CAP = 50;
+const CONNECTION_CHAIN_MAX = 3;
+const CONNECTION_QUEUE_FIELDS = new Set(["action", "request", "prompt", "assigned_ai", "category", "type"]);
 const VENDOR_ENUM = new Set(["claude", "chatgpt", "muse", "grok", "grok-bot"]);
 const PLAN_ENUM = new Set(["template", "membership", "free", "pro", "plus"]);
 
@@ -138,8 +143,14 @@ export function featuresFor(tool, action, args) {
 export async function runTool(ctx, tool, action, args) {
   assertWritable(ctx);
   const started = performance.now();
+  if (tool === "tasks" && action === "queue" && ctx.actor && ctx.actor.kind === "connection") {
+    noteConnectionQueueAttempt(ctx);
+  }
   if (tool === "tasks" && action === "queue" && normalizeMode(args && args.mode) === "relay") {
     throw new SiloError("not_available", "Relay mode is not available in this version.");
+  }
+  if (tool === "tasks" && action === "queue" && ctx.actor && ctx.actor.kind === "connection" && normalizeMode(args && args.mode) === "panel") {
+    throw new SiloError("forbidden_field", "A connection cannot set panel mode.");
   }
   await assertEntitled(ctx, featuresFor(tool, action, args));
   const result = await perform(ctx, tool, action, args || {});
@@ -202,7 +213,8 @@ async function performTasks(ctx, action, args) {
 
 async function listTasks(ctx, args) {
   requireActor(ctx);
-  const vendor = ctx.actor.kind === "connection" ? ctx.actor.vendor : (args.vendor || args.ai || null);
+  if (ctx.actor.kind === "connection") return listConnectionTasks(ctx);
+  const vendor = args.vendor || args.ai || null;
   const rows = ctx.sql.all(
     `SELECT id, task_no, request, status, assigned_ai, mode, round, category, created_at
      FROM tasks
@@ -213,7 +225,6 @@ async function listTasks(ctx, args) {
     [vendor, vendor],
   );
   for (const row of rows) row.request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
-  if (ctx.actor.kind === "connection") bumpChecks(ctx, rows.length === 0);
   const who = vendor || "the fleet";
   const summary = rows.length
     ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who + ".\n"
@@ -259,6 +270,7 @@ async function resultTasks(ctx) {
 }
 
 async function queueTask(ctx, args) {
+  if (ctx.actor && ctx.actor.kind === "connection") return queueTaskFromConnection(ctx, args);
   requireOwner(ctx);
   const mode = normalizeMode(args.mode);
   if (mode === "relay") {
@@ -355,17 +367,281 @@ async function queueTask(ctx, args) {
   };
 }
 
+async function listConnectionTasks(ctx) {
+  const vendor = ctx.actor.vendor;
+  const rows = ctx.sql.all(
+    `SELECT t.id, t.task_no, t.request, t.status, t.assigned_ai, t.mode, t.round, t.category, t.created_at,
+            t.created_by_connection, c.vendor AS created_by_vendor
+     FROM tasks t
+     LEFT JOIN connections c ON c.id = t.created_by_connection
+     WHERE t.status IN ('inbox', 'working', 'needs_approval')
+       AND (
+         t.assigned_connection = ?
+         OR (t.assigned_connection IS NULL AND lower(t.assigned_ai) = lower(?))
+       )
+     ORDER BY t.created_at
+     LIMIT 20`,
+    [ctx.actor.connection_id, vendor],
+  );
+  for (const row of rows) row.request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
+  bumpChecks(ctx, rows.length === 0);
+  const who = vendor || "the fleet";
+  const summary = rows.length
+    ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who + ".\n"
+      + rows.map(connectionTaskLine).join("\n")
+    : "0 tasks for " + who + ".";
+  return {
+    summary,
+    link: rows.length === 1 ? taskLink(ctx, rows[0].task_no) : queueLink(ctx),
+    data: {
+      tasks: rows.map(row => {
+        const task = publicTask(row);
+        const from = taskSourceName(row);
+        if (from) task.from_ai = from;
+        return task;
+      }),
+    },
+    write: {
+      stage: "list",
+      status: "open",
+      task_category: "ops",
+      vendor: ctx.actor.vendor,
+    },
+  };
+}
+
+function connectionTaskLine(row) {
+  const from = taskSourceName(row);
+  return "#" + row.task_no + " " + row.status + " " + (row.assigned_ai || "unassigned")
+    + (from ? " from " + from : "") + " — " + clip(row.request, 80);
+}
+
+function taskSourceName(row) {
+  if (!row || !row.created_by_connection) return "";
+  return row.created_by_vendor || "another AI";
+}
+
+function rejectConnectionQueueFields(args) {
+  for (const key of Object.keys(args || {})) {
+    const value = args[key];
+    if (value == null || value === "" || value === false) continue;
+    if (CONNECTION_QUEUE_FIELDS.has(key)) continue;
+    if (key === "mode") {
+      if (normalizeMode(value) === "single") continue;
+      throw new SiloError("forbidden_field", "A connection cannot set panel mode.");
+    }
+    throw new SiloError("forbidden_field", "A connection cannot set " + key + ".");
+  }
+}
+
+async function connectionOnThisLicense(ctx, row) {
+  if (!row || row.status !== "active") return false;
+  if (!ctx.shared || typeof ctx.shared.connectionForLicense !== "function") return false;
+  const remote = await ctx.shared.connectionForLicense(ctx.license.id, row.id);
+  return !!(remote && remote.status === "active" && remote.license_id === ctx.license.id);
+}
+
+// An id is exact. A display name is the vendor, case-insensitive, and only
+// when one active connection on this license has that name.
+async function resolveAssignee(ctx, raw) {
+  const text = String(raw || "").trim();
+  if (!text) {
+    return { error: "assigned_ai must name an active connection on this license." };
+  }
+  const byId = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE id = ?`,
+    [text],
+  )[0];
+  if (byId) {
+    if (await connectionOnThisLicense(ctx, byId)) return { assignee: byId };
+    return { error: "assigned_ai must be an active connection id on this license." };
+  }
+  const named = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE lower(vendor) = lower(?) ORDER BY id`,
+    [text],
+  );
+  const matches = [];
+  for (const row of named) {
+    if (await connectionOnThisLicense(ctx, row)) matches.push(row);
+  }
+  const choices = await activeConnectionChoices(ctx);
+  if (matches.length === 1) return { assignee: matches[0] };
+  if (matches.length > 1) {
+    return {
+      error: '"' + text + '" matches more than one active connection. Active connections: ' + choices + ".",
+    };
+  }
+  return {
+    error: 'No active connection named "' + text + '". Active connections: ' + choices + ".",
+  };
+}
+
+async function activeConnectionChoices(ctx) {
+  const rows = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE status = 'active' ORDER BY vendor, id`,
+  );
+  const names = [];
+  for (const row of rows) {
+    if (await connectionOnThisLicense(ctx, row)) names.push((row.vendor || "AI") + " (" + row.id + ")");
+  }
+  return names.length ? names.join(", ") : "none";
+}
+
+// Depth follows tasks assigned to this connection. assigned_connection is set
+// once at queue time. Claim, the stuck sweep, and another-round notes clear
+// claimed_by_connection and must not be the chain source.
+function connectionChainParent(ctx) {
+  const rows = ctx.sql.all(
+    `SELECT id, chain_depth FROM tasks
+     WHERE assigned_connection = ?
+       AND chain_depth IS NOT NULL
+     ORDER BY chain_depth DESC, created_at DESC
+     LIMIT 1`,
+    [ctx.actor.connection_id],
+  );
+  return rows[0] || null;
+}
+
+function connectionOpenTasks(ctx) {
+  const rows = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM tasks
+     WHERE created_by_connection = ?
+       AND status NOT IN ('done', 'archived', 'expired')`,
+    [ctx.actor.connection_id],
+  );
+  return Number(rows[0] && rows[0].n || 0);
+}
+
+function noteConnectionQueueAttempt(ctx) {
+  const since = new Date(Date.parse(ctx.now()) - CONNECTION_QUEUE_WINDOW_MS).toISOString();
+  const rows = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM connection_queue_attempts
+     WHERE connection_id = ? AND created_at >= ?`,
+    [ctx.actor.connection_id, since],
+  );
+  if (Number(rows[0] && rows[0].n || 0) >= CONNECTION_QUEUE_LIMIT) {
+    throw new SiloError("rate_limited", "A connection can queue " + CONNECTION_QUEUE_LIMIT + " tasks per hour.");
+  }
+  ctx.sql.run(
+    `INSERT INTO connection_queue_attempts (id, connection_id, created_at) VALUES (?, ?, ?)`,
+    [ulid(), ctx.actor.connection_id, ctx.now()],
+  );
+}
+
+async function queueTaskFromConnection(ctx, args) {
+  requireActor(ctx);
+  rejectConnectionQueueFields(args);
+  if (!ctx.shared || typeof ctx.shared.audit !== "function") {
+    throw new SiloError("audit_unavailable", "The audit chain is not available.");
+  }
+  const resolved = await resolveAssignee(ctx, args.assigned_ai);
+  if (!resolved.assignee) {
+    throw new SiloError("assignee_rejected", resolved.error);
+  }
+  const assignee = resolved.assignee;
+  if (assignee.id === ctx.actor.connection_id) {
+    throw new SiloError("self_assignment", "A connection cannot assign a task to itself.");
+  }
+  const request = clip(requiredText(args.request || args.prompt, "request_required", "A request is required."), 8000);
+  const prompt = args.prompt ? clip(String(args.prompt), 16000) : request;
+  const hash = await lookupHash(ctx, request);
+  const existing = ctx.sql.all(
+    `SELECT * FROM tasks
+     WHERE request_hash = ?
+       AND created_by_connection = ?
+       AND status IN ('inbox', 'working', 'needs_approval', 'scheduled')
+     LIMIT 1`,
+    [hash, ctx.actor.connection_id],
+  );
+  if (existing[0]) {
+    return {
+      summary: "Task " + existing[0].task_no + " is already open.",
+      link: taskLink(ctx, existing[0].task_no),
+      data: { task_no: existing[0].task_no, id: existing[0].id, deduped: true },
+    };
+  }
+  if (connectionOpenTasks(ctx) >= CONNECTION_OPEN_CAP) {
+    throw new SiloError("open_cap", "A connection can have " + CONNECTION_OPEN_CAP + " open tasks.");
+  }
+  const parent = connectionChainParent(ctx);
+  const chainDepth = parent ? Number(parent.chain_depth) + 1 : 1;
+  if (chainDepth > CONNECTION_CHAIN_MAX) {
+    throw new SiloError("chain_depth", "AI-to-AI task chains stop at depth " + CONNECTION_CHAIN_MAX + ".");
+  }
+  const now = ctx.now();
+  const category = normalizeCategory(args.category || args.type);
+  const callerVendor = String(ctx.actor.vendor || "");
+  const prepared = await prepareTask(ctx, {
+    request,
+    prompt,
+    expanded_by: prompt !== request ? clip(callerVendor, 40) : "verbatim",
+    mode: "single",
+    round: 1,
+    required_tags: null,
+    routing_reason: clip("ai:" + callerVendor, 200),
+    category,
+    task_type: args.type ? clip(args.type, 80) : null,
+    status: "inbox",
+    created_at: now,
+    requested_at: now,
+    request_hash: hash,
+    needs_approval: 0,
+    approved_at: now,
+    recurrence_rule: null,
+    next_run_at: null,
+    est_grok_units_saved: null,
+    external_ref: null,
+    channel: ctx.license.channel,
+    prompt_len: prompt.length,
+    retain_until: addDaysIso(now, Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS)),
+    assigned_ai: clip(assignee.vendor, 80),
+    assigned_connection: assignee.id,
+    created_by_connection: ctx.actor.connection_id,
+    chain_parent_id: parent ? parent.id : null,
+    chain_depth: chainDepth,
+  });
+  const task = commitTask(ctx, prepared);
+  await addEntry(ctx, task, "request", request);
+  try {
+    await ctx.shared.audit({
+      id: ulid(),
+      operator_name: "connection",
+      action: "tasks.queue",
+      target_ref: ctx.actor.connection_id,
+      result: "ok",
+      ip_hash: "",
+      created_at: now,
+    });
+  } catch (err) {
+    ctx.sql.run(`DELETE FROM entries WHERE task_id = ?`, [task.id]);
+    ctx.sql.run(`DELETE FROM tasks WHERE id = ?`, [task.id]);
+    throw err;
+  }
+  const stored = reload(ctx, task.id);
+  return {
+    summary: "Queued task " + stored.task_no + (stored.assigned_ai ? " for " + stored.assigned_ai : "") + ".",
+    link: taskLink(ctx, stored.task_no),
+    data: { task_no: stored.task_no, id: stored.id, status: stored.status },
+    task: stored,
+    write: { stage: "queue", status: stored.status, task_category: category, vendor: stored.assigned_ai || "" },
+  };
+}
+
 function claimTask(ctx, args) {
   if (ctx.actor.kind !== "connection") throw new SiloError("connection_only", "A fleet connection claims tasks.");
   const task = requireTask(ctx, args);
   if (task.status !== "inbox") throw new SiloError("not_claimable", "That task is not waiting to be claimed.");
   if (task.needs_approval && !task.approved_at) throw new SiloError("needs_approval", "That task is waiting for approval.");
-  if (task.assigned_ai && task.assigned_ai.toLowerCase() !== String(ctx.actor.vendor || "").toLowerCase()) {
+  if (task.assigned_connection) {
+    if (task.assigned_connection !== ctx.actor.connection_id) {
+      throw new SiloError("not_assigned", "That task is assigned to another AI.");
+    }
+  } else if (task.assigned_ai && task.assigned_ai.toLowerCase() !== String(ctx.actor.vendor || "").toLowerCase()) {
     throw new SiloError("not_assigned", "That task is assigned to another AI.");
   }
   const now = ctx.now();
   const days = Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS);
-  updateRow(ctx.sql, "tasks", task.id, {
+  const patch = {
     status: "working",
     assigned_ai: task.assigned_ai || ctx.actor.vendor,
     claimed_by_connection: ctx.actor.connection_id,
@@ -373,12 +649,19 @@ function claimTask(ctx, args) {
     retrieved_at: now,
     started_at: now,
     retain_until: addDaysIso(now, days),
-  });
+  };
+  if (task.chain_depth != null && task.assigned_connection == null) {
+    patch.assigned_connection = ctx.actor.connection_id;
+  }
+  updateRow(ctx.sql, "tasks", task.id, patch);
   const updated = reload(ctx, task.id);
+  const from = sourceVendor(ctx, updated);
+  const data = { task_no: updated.task_no, status: "working" };
+  if (from) data.from_ai = from;
   return {
-    summary: "Claimed task " + updated.task_no + ".",
+    summary: "Claimed task " + updated.task_no + (from ? " from " + from : "") + ".",
     link: taskLink(ctx, updated.task_no),
-    data: { task_no: updated.task_no, status: "working" },
+    data,
     task: updated,
     write: { stage: "claim", status: "working", task_category: updated.category, vendor: ctx.actor.vendor },
   };
@@ -487,11 +770,13 @@ async function rebalance(ctx) {
     if (!target) continue;
     updateRow(ctx.sql, "tasks", task.id, {
       assigned_ai: target.vendor,
+      assigned_connection: activeConnectionIdForVendor(ctx, target.vendor),
       reassigned_from: from.vendor,
       reassignments: Number(task.reassignments || 0) + 1,
       routing_reason: exhaustedReason(ctx, from),
       status: "inbox",
       claimed_by_connection: null,
+      claimed_at: null,
     });
     moves.push({ task_no: task.task_no, from: from.vendor, to: target.vendor, why: exhaustedReason(ctx, from) });
   }
@@ -565,7 +850,8 @@ async function performFleet(ctx, action, args) {
     const summary = rows.length
       ? rows.map(row => (row.vendor || "AI") + " | " + (row.plan || "—") + " | " + row.status
         + " | " + (row.wakeable ? "wakeable" : "poll")
-        + (row.account_label ? " | " + row.account_label : "")).join("\n")
+        + (row.account_label ? " | " + row.account_label : "")
+        + " | " + row.id).join("\n")
       : "No AIs onboarded.";
     return { summary, link: queueLink(ctx), data: { connections: rows } };
   }
@@ -944,7 +1230,7 @@ export async function shredSilo(ctx) {
   if (ctx.license) ctx.license.wrapped_data_key = null;
   setSetting(ctx.sql, "shred_progress", "key_dropped");
   if (ctx.blobs && ctx.blobs.deletePrefix) await ctx.blobs.deletePrefix(ctx.license.id + "/");
-  for (const table of ["tasks", "entries", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments"]) {
+  for (const table of ["tasks", "entries", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments", "connection_queue_attempts"]) {
     ctx.sql.run(`DELETE FROM ${table}`);
   }
   ctx.sql.run(`DELETE FROM settings WHERE key != 'shredded' AND key != 'license_id' AND key != 'shred_progress'`);
@@ -965,6 +1251,7 @@ async function deleteBlobKey(ctx, key) {
 export async function sweepLicense(ctx, options) {
   const opts = options || {};
   const now = ctx.now();
+  pruneQueueAttempts(ctx);
   let stuck = 0;
   let warned = 0;
   let expired = 0;
@@ -1034,6 +1321,12 @@ export async function sweepLicense(ctx, options) {
     }
   }
   return { stuck, warned, expired, blobs };
+}
+
+function pruneQueueAttempts(ctx) {
+  if (!tableColumns(ctx.sql, "connection_queue_attempts").has("created_at")) return;
+  const cutoff = new Date(Date.parse(ctx.now()) - CONNECTION_QUEUE_WINDOW_MS).toISOString();
+  ctx.sql.run(`DELETE FROM connection_queue_attempts WHERE created_at < ?`, [cutoff]);
 }
 
 export async function describeTask(ctx, taskNo) {
@@ -1391,6 +1684,15 @@ function bumpChecks(ctx, empty) {
   });
 }
 
+function sourceVendor(ctx, task) {
+  if (!task || !task.created_by_connection) return "";
+  const row = ctx.sql.all(
+    `SELECT vendor FROM connections WHERE id = ?`,
+    [task.created_by_connection],
+  )[0];
+  return row && row.vendor ? row.vendor : "another AI";
+}
+
 function requireOwner(ctx) {
   if (!ctx.actor || ctx.actor.kind !== "owner") {
     throw new SiloError("owner_only", "Only the license owner can do that.");
@@ -1552,6 +1854,18 @@ function numberOrNull(value) {
 
 function namesMatch(left, right) {
   return String(left || "").trim().toLowerCase() === String(right || "").trim().toLowerCase();
+}
+
+// Case-insensitive vendor on this license. Two active connections that fold
+// to the same name, or a name that is not a connection, leave the task unpinned.
+function activeConnectionIdForVendor(ctx, vendor) {
+  const name = vendor == null ? "" : String(vendor);
+  if (!name) return null;
+  const rows = ctx.sql.all(
+    `SELECT id FROM connections WHERE lower(vendor) = lower(?) AND status = 'active'`,
+    [name],
+  );
+  return rows.length === 1 ? rows[0].id : null;
 }
 
 function millisBetween(start, end) {
