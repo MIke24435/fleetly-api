@@ -1,0 +1,1116 @@
+// OAuth 2.1 sign-in for MCP clients that cannot send a Fleetly header.
+// Buyers paste a license key on /oauth/authorize. Access tokens are api_keys
+// rows of kind "oauth", so /mcp keeps validating them the same way as a
+// bearer minted at POST /api/v1/oauth/token. That key-swap route is unchanged.
+//
+// Discovery answers every well-known path a client probes, including the
+// path-inserted and path-appended /mcp forms. Some clients stop at the first
+// URL that responds, so each of those URLs returns 200 with metadata whose
+// issuer matches that URL. Protected-resource metadata always names the MCP
+// resource and the origin authorization server. Gemini, ChatGPT, and Claude
+// redirect allowlists are the documented callback hosts only.
+
+import { bytesToB64, randomBytes, sha256Hex } from "./crypto.js";
+import { timedEqual } from "../licensing.js";
+import { ulid } from "./ulid.js";
+
+const ACCESS_TTL_MS = 60 * 60 * 1000;
+const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const CODE_TTL_MS = 5 * 60 * 1000;
+const SESSION_TTL_MS = 10 * 60 * 1000;
+const OAUTH_ACTIVE_CAP = 10;
+const DCR_GLOBAL_CAP = 20000;
+const DCR_IP_DAILY_CAP = 500;
+const COOKIE = "__Host-fleetly_oauth";
+
+const GOOGLE_REDIRECT_HOSTS = new Set([
+  "oauth-redirect.googleusercontent.com",
+  "oauth-redirect-sandbox.googleusercontent.com",
+  "oauth-redirect-test.googleusercontent.com",
+]);
+
+export const OAUTH_MIGRATION_SQL = `-- OAuth 2.1 sign-in for MCP clients. Apply to FLEETLY_DB only.
+-- This is not a migration for the update-send database (binding DB).
+-- The worker also creates these tables when the first sign-in request runs.
+
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id TEXT PRIMARY KEY,
+  client_name TEXT NOT NULL,
+  redirect_uris TEXT NOT NULL,
+  grants TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  ip_hash TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_clients_ip ON oauth_clients(ip_hash, created_at);
+
+CREATE TABLE IF NOT EXISTS oauth_sessions (
+  csrf_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  state TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  issuer TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_sessions_expiry ON oauth_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_codes (
+  code_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  license_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  issuer TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  access_key_hash TEXT,
+  refresh_family TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_codes_expiry ON oauth_codes(expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_refresh (
+  token_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  license_id TEXT NOT NULL,
+  access_key_hash TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  family_id TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  rotated_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_refresh_family ON oauth_refresh(family_id);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_refresh_access ON oauth_refresh(access_key_hash);
+`;
+
+const migrated = new WeakSet();
+
+export function migrationStatements(sql = OAUTH_MIGRATION_SQL) {
+  const out = [];
+  for (const part of String(sql).split(";")) {
+    const statement = part.trim();
+    if (!statement) continue;
+    const body = statement
+      .split("\n")
+      .filter(line => !line.trim().startsWith("--"))
+      .join("\n")
+      .trim();
+    if (!body) continue;
+    out.push(statement);
+  }
+  return out;
+}
+
+export async function migrateOauth(db) {
+  if (!db || migrated.has(db)) return;
+  for (const statement of migrationStatements()) await db.run(statement);
+  migrated.add(db);
+}
+
+export function mcpWwwAuthenticate(origin, options) {
+  const metadata = String(origin || "").replace(/\/$/, "") + "/.well-known/oauth-protected-resource/mcp";
+  let header = `Bearer realm="fleetly", resource_metadata="${metadata}", scope="mcp"`;
+  if (options && options.invalid) {
+    header += ', error="invalid_token", error_description="Invalid or expired access token"';
+  }
+  return header;
+}
+
+export function challengeMcpResponse(request, path, response) {
+  if (!response || response.status !== 401) return response;
+  if (path !== "/mcp" && path !== "/api/v1/mcp") return response;
+  const headers = new Headers(response.headers);
+  if (headers.has("WWW-Authenticate")) return response;
+  const authorization = request.headers.get("authorization") || "";
+  const alternate = (request.headers.get("x-fleetly-key") || "").trim();
+  const presented = /^Bearer\s+\S+/i.test(authorization) || !!alternate;
+  let origin = "";
+  try { origin = new URL(request.url).origin; } catch (e) { origin = ""; }
+  headers.set("WWW-Authenticate", mcpWwwAuthenticate(origin, { invalid: presented }));
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export async function handleOauthRequest(request, env, deps) {
+  let url;
+  try { url = new URL(request.url); } catch (e) { return null; }
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const kind = classify(path);
+  if (!kind) return null;
+  if (request.method === "OPTIONS") return empty(204);
+  if (kind.type === "resource") return metadataResponse(request, resourceMetadata(url.origin));
+  if (kind.type === "as") return metadataResponse(request, asMetadata(url.origin, kind.mount));
+  if (kind.type === "missing") return oauthError("not_found", "Unknown OAuth endpoint.", 404);
+  return routeOauth(request, env, deps || {}, url, kind);
+}
+
+function classify(path) {
+  if (path === "/.well-known/oauth-protected-resource"
+    || path === "/.well-known/oauth-protected-resource/mcp"
+    || path === "/mcp/.well-known/oauth-protected-resource") {
+    return { type: "resource" };
+  }
+  if (path === "/.well-known/oauth-authorization-server" || path === "/.well-known/openid-configuration") {
+    return { type: "as", mount: "" };
+  }
+  if (path === "/.well-known/oauth-authorization-server/mcp"
+    || path === "/.well-known/openid-configuration/mcp"
+    || path === "/mcp/.well-known/oauth-authorization-server"
+    || path === "/mcp/.well-known/openid-configuration") {
+    return { type: "as", mount: "/mcp" };
+  }
+  let mount = "";
+  let rest = path;
+  if (rest.startsWith("/mcp/oauth/")) {
+    mount = "/mcp";
+    rest = rest.slice("/mcp".length);
+  }
+  if (rest === "/oauth/authorize" || rest === "/oauth/token" || rest === "/oauth/register" || rest === "/oauth/revoke") {
+    return { type: "oauth", name: rest.slice("/oauth/".length), mount };
+  }
+  if (rest.startsWith("/oauth/") || (mount && path.startsWith("/mcp/oauth/"))) {
+    return { type: "missing" };
+  }
+  return null;
+}
+
+function resourceMetadata(origin) {
+  return {
+    resource: origin + "/mcp",
+    authorization_servers: [origin],
+    bearer_methods_supported: ["header"],
+    scopes_supported: ["mcp"],
+    resource_name: "Fleetly",
+  };
+}
+
+function asMetadata(origin, mount) {
+  const issuer = issuerFor(origin, mount);
+  const root = origin + (mount || "");
+  return {
+    issuer,
+    authorization_endpoint: root + "/oauth/authorize",
+    token_endpoint: root + "/oauth/token",
+    registration_endpoint: root + "/oauth/register",
+    revocation_endpoint: root + "/oauth/revoke",
+    response_types_supported: ["code"],
+    response_modes_supported: ["query"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
+    scopes_supported: ["mcp"],
+    authorization_response_iss_parameter_supported: true,
+  };
+}
+
+function issuerFor(origin, mount) {
+  return mount === "/mcp" ? origin + "/mcp" : origin;
+}
+
+function metadataResponse(request, doc) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return oauthError("method", "Method not allowed.", 405, { Allow: "GET, HEAD, OPTIONS" });
+  }
+  if (request.method === "HEAD") {
+    return new Response(null, {
+      status: 200,
+      headers: Object.assign({
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "public, max-age=300",
+      }, corsHeaders()),
+    });
+  }
+  return json(doc, 200, { "Cache-Control": "public, max-age=300" });
+}
+
+async function routeOauth(request, env, deps, url, kind) {
+  const method = request.method;
+  if (kind.name === "authorize" && method === "GET") return authorizeGet(request, env, deps, url, kind.mount);
+  if (kind.name === "authorize" && method === "POST") return authorizePost(request, env, deps, url, kind.mount);
+  if (kind.name === "token" && method === "POST") return token(request, env, deps, url);
+  if (kind.name === "register" && method === "POST") return registerClient(request, env, deps);
+  if (kind.name === "revoke" && method === "POST") return revokeToken(request, env, deps);
+  const allow = kind.name === "authorize" ? "GET, POST, OPTIONS" : "POST, OPTIONS";
+  return oauthError("method", "Method not allowed.", 405, { Allow: allow });
+}
+
+export function redirectAllowed(value) {
+  if (typeof value !== "string" || value.length < 8 || value.length > 1024) return false;
+  let url;
+  try { url = new URL(value); } catch (e) { return false; }
+  if (url.username || url.password || url.hash) return false;
+  const path = url.pathname;
+  if (path.includes("\\") || path.includes("//") || path.split("/").includes("..")) return false;
+  if (url.protocol === "https:" && GOOGLE_REDIRECT_HOSTS.has(url.hostname)) {
+    return /^\/(?:r|a)\/[^/]/.test(path) && path.length <= 400;
+  }
+  if (url.protocol === "https:" && url.hostname === "chatgpt.com") {
+    if (path === "/connector_platform_oauth_redirect") return true;
+    return /^\/connector\/oauth\/[A-Za-z0-9_-]{1,128}$/.test(path);
+  }
+  if (url.protocol === "https:" && (url.hostname === "claude.ai" || url.hostname === "claude.com")) {
+    return path === "/api/mcp/auth_callback";
+  }
+  if (url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1")) {
+    return path === "/callback";
+  }
+  return false;
+}
+
+async function registerClient(request, env, deps) {
+  const ip = clientIp(request);
+  if (!(await allow(env, "oauth-dcr:" + ip))) return rateLimited();
+  const shared = await needShared(env, deps);
+  if (!shared) return unavailable();
+  const parsed = await readParams(request);
+  if (parsed.error) return oauthError("invalid_client_metadata", "The registration body could not be read.");
+  const params = parsed.params;
+  const method = String(params.token_endpoint_auth_method || "none").trim();
+  if (method !== "none") {
+    return oauthError("invalid_client_metadata", "Fleetly registers public clients only.");
+  }
+  const grants = grantsOf(params.grant_types);
+  if (!grants) return oauthError("invalid_client_metadata", "Supported grants are authorization_code and refresh_token.");
+  if (params.response_types != null) {
+    const types = params.response_types;
+    if (!Array.isArray(types) || types.length !== 1 || types[0] !== "code") {
+      return oauthError("invalid_client_metadata", "The only response type is code.");
+    }
+  }
+  if (!scopeOk(params.scope)) return oauthError("invalid_client_metadata", "The only scope is mcp.");
+  const uris = redirectList(params.redirect_uris);
+  if (!uris) return oauthError("invalid_redirect_uri", "One or more redirect URLs are not allowed.");
+  const now = new Date().toISOString();
+  const hash = await ipHash(request);
+  const caps = capsOf(env);
+  const globalCount = countOf(await shared.db.all(`SELECT COUNT(*) AS n FROM oauth_clients`));
+  if (globalCount >= caps.global) return rateLimited();
+  const since = new Date(Date.parse(now) - 24 * 60 * 60 * 1000).toISOString();
+  const daily = countOf(await shared.db.all(
+    `SELECT COUNT(*) AS n FROM oauth_clients WHERE ip_hash = ? AND created_at > ?`,
+    [hash, since],
+  ));
+  if (daily >= caps.ipDaily) return rateLimited();
+  const clientId = "flc_" + b64url(randomBytes(16));
+  const name = cleanName(params.client_name);
+  await shared.db.run(
+    `INSERT INTO oauth_clients (
+      client_id, client_name, redirect_uris, grants, scope, ip_hash, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [clientId, name, JSON.stringify(uris), JSON.stringify(grants), "mcp", hash, now],
+  );
+  return json({
+    client_id: clientId,
+    client_id_issued_at: Math.floor(Date.now() / 1000),
+    client_name: name,
+    redirect_uris: uris,
+    grant_types: grants,
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+    scope: "mcp",
+  }, 201);
+}
+
+async function authorizeGet(request, env, deps, url, mount) {
+  if (!(await allow(env, "oauth-session:" + clientIp(request)))) return htmlRate();
+  const shared = await needShared(env, deps);
+  if (!shared) return htmlUnavailable();
+  const origin = url.origin;
+  const issuer = issuerFor(origin, mount);
+  const query = readAuthorizeQuery(url);
+  const client = query.client_id ? await getClient(shared.db, query.client_id) : null;
+  const problem = authorizeDecision(query, client, origin);
+  if (problem) {
+    deny("authorize", problem.error);
+    if (problem.safe) return redirectError(query.redirect_uri, issuer, query.state, problem.error, problem.description);
+    return htmlInvalid(problem.publicText || problem.description, query.redirect_uri);
+  }
+  const now = new Date().toISOString();
+  await shared.db.run(`DELETE FROM oauth_sessions WHERE expires_at <= ?`, [now]);
+  const csrf = newSecret();
+  const resource = canonicalResource(origin, query.resource);
+  const expires = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  await shared.db.run(
+    `INSERT INTO oauth_sessions (
+      csrf_hash, client_id, redirect_uri, state, code_challenge, scope,
+      resource, issuer, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      await sha256Hex(csrf), client.client_id, query.redirect_uri, query.state,
+      query.code_challenge, "mcp", resource, issuer, expires, now,
+    ],
+  );
+  return signInPage({
+    status: 200,
+    clientName: client.client_name,
+    redirectUri: query.redirect_uri,
+    action: url.pathname + url.search,
+    csrf,
+    error: "",
+  });
+}
+
+async function authorizePost(request, env, deps, url, mount) {
+  const ip = clientIp(request);
+  if (!(await allow(env, "oauth-login:" + ip))) return htmlRate();
+  const shared = await needShared(env, deps);
+  if (!shared) return htmlUnavailable();
+  const parsed = await readParams(request);
+  if (parsed.error === "too_large") return htmlInvalid("That sign-in request was too large.");
+  if (parsed.error) return htmlExpired();
+  const form = parsed.params;
+  const cookie = readCookie(request, COOKIE);
+  const csrf = String(form.csrf || "");
+  if (!cookie || !csrf || !timedEqual(cookie, csrf)) return htmlExpired();
+  const now = new Date().toISOString();
+  const session = await sessionByCsrf(shared.db, cookie);
+  if (!session || session.expires_at <= now) return htmlExpired();
+  const query = readAuthorizeQuery(url);
+  if (issuerFor(url.origin, mount) !== session.issuer || !sessionMatches(query, session, url.origin)) {
+    return htmlExpired();
+  }
+  const client = await getClient(shared.db, session.client_id);
+  if (!client || !registeredRedirect(client, session.redirect_uri)) return htmlExpired();
+  const licenseKey = String(form.license_key || "").trim();
+  if (!licenseKey || licenseKey.length > 200) {
+    return signInPage({
+      status: 400,
+      clientName: client.client_name,
+      redirectUri: session.redirect_uri,
+      action: url.pathname + url.search,
+      csrf,
+      error: "Enter the license key from your Fleetly purchase email.",
+    });
+  }
+  if (!(await allow(env, "oauth-login-key:" + await sha256Hex(licenseKey)))) return htmlRate();
+  let auth;
+  try {
+    auth = await deps.resolveCredential(shared, licenseKey, deps.loadLicense, env);
+  } catch (err) {
+    if (err && err.code === "unavailable") return htmlUnavailable();
+    throw err;
+  }
+  if (!auth || auth.kind !== "license_key") {
+    deny("authorize", "key");
+    return signInPage({
+      status: 400,
+      clientName: client.client_name,
+      redirectUri: session.redirect_uri,
+      action: url.pathname + url.search,
+      csrf,
+      error: "That license key isn't active. Check the key from your purchase email and try again.",
+    });
+  }
+  if (await shared.countOauth(auth.license_id, now) >= OAUTH_ACTIVE_CAP) {
+    deny("authorize", "cap");
+    return html(429, "Too many connections", `
+      <h1>This license already has 10 connections</h1>
+      <p>Revoke a connected app, or wait for one to expire, and start the connection again from the app.</p>`);
+  }
+  const consumed = await shared.db.run(
+    `DELETE FROM oauth_sessions WHERE csrf_hash = ? AND expires_at > ?`,
+    [await sha256Hex(cookie), now],
+  );
+  if (Number(consumed.changes || 0) !== 1) return htmlExpired();
+  const code = newSecret();
+  const expires = new Date(Date.now() + CODE_TTL_MS).toISOString();
+  await shared.db.run(
+    `INSERT INTO oauth_codes (
+      code_hash, client_id, redirect_uri, license_id, scope, code_challenge,
+      resource, issuer, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      await sha256Hex(code), session.client_id, session.redirect_uri, auth.license_id,
+      session.scope, session.code_challenge, session.resource, session.issuer, expires, now,
+    ],
+  );
+  const target = new URL(session.redirect_uri);
+  target.searchParams.set("code", code);
+  target.searchParams.set("state", session.state);
+  target.searchParams.set("iss", session.issuer);
+  return redirect(target, true);
+}
+
+async function token(request, env, deps, url) {
+  const ip = clientIp(request);
+  if (!(await allow(env, "oauth-token:" + ip))) return rateLimited();
+  const shared = await needShared(env, deps);
+  if (!shared) return unavailable();
+  const parsed = await readParams(request);
+  if (parsed.error) return oauthError("invalid_request", "The token request could not be read.");
+  const params = parsed.params;
+  if (String(params.client_secret || "").trim()) return invalidClient();
+  const clientId = String(params.client_id || "").trim();
+  if (!(await allow(env, "oauth-token-client:" + clientId.slice(0, 80)))) return rateLimited();
+  const grant = String(params.grant_type || "").trim();
+  const now = new Date().toISOString();
+  if (grant === "authorization_code") return codeGrant(shared, params, url.origin, now);
+  if (grant === "refresh_token") return refreshGrant(shared, params, url.origin, now);
+  return oauthError("unsupported_grant_type", "Supported grants are authorization_code and refresh_token.");
+}
+
+async function codeGrant(shared, params, origin, now) {
+  const clientId = String(params.client_id || "").trim();
+  const code = String(params.code || "").trim();
+  const redirectUri = String(params.redirect_uri || "");
+  const verifier = String(params.code_verifier || "");
+  if (!clientId || !code || !redirectUri || !verifier) {
+    return oauthError("invalid_request", "code, redirect_uri, client_id, and code_verifier are required.");
+  }
+  const client = await getClient(shared.db, clientId);
+  if (!client || !client.grants.includes("authorization_code")) return invalidClient();
+  if (!validVerifier(verifier)) return oauthError("invalid_grant", "PKCE verification failed.");
+  const hash = await sha256Hex(code);
+  const row = await codeRow(shared.db, hash);
+  if (!row || row.client_id !== clientId || row.redirect_uri !== redirectUri) {
+    return oauthError("invalid_grant", "The authorization code is not valid.");
+  }
+  if (!redirectAllowed(row.redirect_uri)) return oauthError("invalid_grant", "The authorization code is not valid.");
+  if (params.resource != null && String(params.resource).trim() !== "") {
+    const resource = canonicalResource(origin, params.resource);
+    if (!resource || resource !== row.resource) return oauthError("invalid_target", "The resource is not this Fleetly server.");
+  }
+  const challenge = await s256(verifier);
+  if (!timedEqual(challenge, row.code_challenge)) {
+    deny("token", "pkce");
+    return oauthError("invalid_grant", "PKCE verification failed.");
+  }
+  if (row.used_at || row.expires_at <= now) {
+    if (row.used_at) await revokeIssued(shared, row);
+    return oauthError("invalid_grant", "The authorization code is not valid.");
+  }
+  if (!(await licenseActive(shared, row.license_id))) {
+    return oauthError("invalid_grant", "The license is not active.");
+  }
+  if (await shared.countOauth(row.license_id, now) >= OAUTH_ACTIVE_CAP) {
+    return oauthError("access_denied", "This license already has the maximum number of connected apps.", 403);
+  }
+  const familyId = ulid();
+  const pending = await prepareTokens(row.license_id, client, familyId, now);
+  const claimed = await shared.db.run(
+    `UPDATE oauth_codes
+        SET used_at = ?, access_key_hash = ?, refresh_family = ?
+      WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?`,
+    [now, pending.accessHash, pending.issueRefresh ? familyId : null, hash, now],
+  );
+  if (Number(claimed.changes || 0) !== 1) {
+    const again = await codeRow(shared.db, hash);
+    if (again && again.used_at) await revokeIssued(shared, again);
+    deny("token", "reuse");
+    return oauthError("invalid_grant", "The authorization code is not valid.");
+  }
+  await storeTokens(shared, pending);
+  return tokenResponse(pending);
+}
+
+async function refreshGrant(shared, params, origin, now) {
+  const clientId = String(params.client_id || "").trim();
+  const refresh = String(params.refresh_token || "").trim();
+  if (!clientId || !refresh) return oauthError("invalid_request", "client_id and refresh_token are required.");
+  const client = await getClient(shared.db, clientId);
+  if (!client || !client.grants.includes("refresh_token")) return invalidClient();
+  if (params.resource != null && String(params.resource).trim() !== "") {
+    if (!canonicalResource(origin, params.resource)) {
+      return oauthError("invalid_target", "The resource is not this Fleetly server.");
+    }
+  }
+  const hash = await sha256Hex(refresh);
+  const row = await refreshRow(shared.db, hash);
+  if (!row || row.client_id !== clientId) return oauthError("invalid_grant", "The refresh token is not valid.");
+  if (row.rotated_at) {
+    await revokeFamily(shared, row.family_id);
+    deny("token", "refresh_reuse");
+    return oauthError("invalid_grant", "The refresh token is no longer valid.");
+  }
+  if (row.expires_at <= now) return oauthError("invalid_grant", "The refresh token has expired.");
+  if (!(await licenseActive(shared, row.license_id))) {
+    return oauthError("invalid_grant", "The license is not active.");
+  }
+  const existing = await shared.getAuth(row.access_key_hash);
+  const replacing = !!(existing && existing.kind === "oauth" && existing.key_status === "active"
+    && (!existing.expires_at || existing.expires_at > now));
+  if (await shared.countOauth(row.license_id, now) >= OAUTH_ACTIVE_CAP && !replacing) {
+    return oauthError("access_denied", "This license already has the maximum number of connected apps.", 403);
+  }
+  const pending = await prepareTokens(row.license_id, client, row.family_id, now);
+  const claimed = await shared.db.run(
+    `UPDATE oauth_refresh SET rotated_at = ? WHERE token_hash = ? AND rotated_at IS NULL AND expires_at > ?`,
+    [now, hash, now],
+  );
+  if (Number(claimed.changes || 0) !== 1) {
+    const again = await refreshRow(shared.db, hash);
+    if (again && again.rotated_at) await revokeFamily(shared, again.family_id);
+    deny("token", "refresh_reuse");
+    return oauthError("invalid_grant", "The refresh token is not valid.");
+  }
+  if (replacing) await retireOauthKey(shared, row.access_key_hash);
+  await storeTokens(shared, pending);
+  return tokenResponse(pending);
+}
+
+async function revokeToken(request, env, deps) {
+  if (!(await allow(env, "oauth-revoke:" + clientIp(request)))) return rateLimited();
+  const shared = await needShared(env, deps);
+  if (!shared) return unavailable();
+  const parsed = await readParams(request);
+  if (parsed.error) return oauthError("invalid_request", "The revocation request could not be read.");
+  const tokenValue = String(parsed.params.token || "").trim();
+  if (!tokenValue || tokenValue.length > 500) {
+    return oauthError("invalid_request", "A token is required.");
+  }
+  const clientId = String(parsed.params.client_id || "").trim();
+  const hash = await sha256Hex(tokenValue);
+  const refresh = await refreshRow(shared.db, hash);
+  if (refresh) {
+    if (!clientId || clientId === refresh.client_id) await revokeFamily(shared, refresh.family_id);
+    return empty(200);
+  }
+  const linked = (await shared.db.all(
+    `SELECT client_id, family_id FROM oauth_refresh WHERE access_key_hash = ?`,
+    [hash],
+  ))[0];
+  if (linked) {
+    if (!clientId || clientId === linked.client_id) await revokeFamily(shared, linked.family_id);
+    return empty(200);
+  }
+  const auth = await shared.getAuth(hash);
+  if (auth && auth.kind === "oauth" && auth.key_status === "active") await shared.retireKey(hash);
+  return empty(200);
+}
+
+async function prepareTokens(licenseId, client, familyId, now) {
+  const access = newSecret();
+  const refresh = client.grants.includes("refresh_token") ? newSecret() : "";
+  return {
+    licenseId,
+    clientId: client.client_id,
+    scope: "mcp",
+    familyId,
+    now,
+    access,
+    accessHash: await sha256Hex(access),
+    accessExpires: new Date(Date.parse(now) + ACCESS_TTL_MS).toISOString(),
+    refresh,
+    refreshHash: refresh ? await sha256Hex(refresh) : "",
+    refreshExpires: new Date(Date.parse(now) + REFRESH_TTL_MS).toISOString(),
+    issueRefresh: !!refresh,
+  };
+}
+
+async function storeTokens(shared, pending) {
+  await shared.insertKey({
+    key_hash: pending.accessHash,
+    license_id: pending.licenseId,
+    connection_id: null,
+    kind: "oauth",
+    channel: null,
+    status: "active",
+    created_at: pending.now,
+    expires_at: pending.accessExpires,
+    scope: "mcp",
+  });
+  if (!pending.issueRefresh) return;
+  await shared.db.run(
+    `INSERT INTO oauth_refresh (
+      token_hash, client_id, license_id, access_key_hash, scope, family_id,
+      expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      pending.refreshHash, pending.clientId, pending.licenseId, pending.accessHash,
+      pending.scope, pending.familyId, pending.refreshExpires, pending.now,
+    ],
+  );
+}
+
+function tokenResponse(pending) {
+  const body = {
+    access_token: pending.access,
+    token_type: "Bearer",
+    expires_in: Math.round(ACCESS_TTL_MS / 1000),
+    scope: "mcp",
+  };
+  if (pending.issueRefresh) body.refresh_token = pending.refresh;
+  return json(body, 200);
+}
+
+async function revokeIssued(shared, row) {
+  if (row.refresh_family) await revokeFamily(shared, row.refresh_family);
+  if (row.access_key_hash) await retireOauthKey(shared, row.access_key_hash);
+}
+
+async function revokeFamily(shared, familyId) {
+  if (!familyId) return;
+  const rows = await shared.db.all(
+    `SELECT access_key_hash FROM oauth_refresh WHERE family_id = ?`,
+    [familyId],
+  );
+  const now = new Date().toISOString();
+  await shared.db.run(
+    `UPDATE oauth_refresh SET rotated_at = COALESCE(rotated_at, ?) WHERE family_id = ?`,
+    [now, familyId],
+  );
+  const seen = new Set();
+  for (const row of rows) {
+    if (!row.access_key_hash || seen.has(row.access_key_hash)) continue;
+    seen.add(row.access_key_hash);
+    await retireOauthKey(shared, row.access_key_hash);
+  }
+}
+
+async function retireOauthKey(shared, keyHash) {
+  if (!keyHash) return;
+  const row = await shared.getAuth(keyHash);
+  if (!row || row.kind !== "oauth" || row.key_status !== "active") return;
+  await shared.retireKey(keyHash);
+}
+
+async function licenseActive(shared, licenseId) {
+  const rows = await shared.db.all(`SELECT status FROM licenses WHERE id = ?`, [licenseId]);
+  return !!(rows[0] && rows[0].status === "active");
+}
+
+async function needShared(env, deps) {
+  if (!deps || typeof deps.ensureShared !== "function") return null;
+  const shared = await deps.ensureShared(env);
+  if (!shared || !shared.db) return null;
+  await migrateOauth(shared.db);
+  return shared;
+}
+
+async function getClient(db, clientId) {
+  if (!clientId || String(clientId).length > 80) return null;
+  const rows = await db.all(`SELECT * FROM oauth_clients WHERE client_id = ?`, [String(clientId)]);
+  const row = rows[0];
+  if (!row) return null;
+  try {
+    row.redirect_uris = JSON.parse(row.redirect_uris);
+    row.grants = JSON.parse(row.grants);
+  } catch (e) {
+    return null;
+  }
+  if (!Array.isArray(row.redirect_uris) || !Array.isArray(row.grants)) return null;
+  return row;
+}
+
+function registeredRedirect(client, redirectUri) {
+  return !!(client && client.redirect_uris.includes(redirectUri) && redirectAllowed(redirectUri));
+}
+
+function authorizeDecision(query, client, origin) {
+  const safe = !!(client && registeredRedirect(client, query.redirect_uri));
+  if (!query.client_id || !client) {
+    return { error: "invalid_request", description: "Unknown client.", publicText: "This connection link isn't valid. Start again from the app.", safe: false };
+  }
+  if (!safe) {
+    return {
+      error: "invalid_request",
+      description: "The redirect URL doesn't match this app.",
+      publicText: "This app's return address isn't one Fleetly allows, so nothing was sent back.",
+      safe: false,
+    };
+  }
+  if (query.response_mode && query.response_mode !== "query") {
+    return { error: "invalid_request", description: "Only query response mode is supported.", safe: true };
+  }
+  if (query.response_type !== "code") {
+    return { error: "unsupported_response_type", description: "Only the authorization code response is supported.", safe: true };
+  }
+  if (!validChallenge(query.code_challenge, query.code_challenge_method)) {
+    return { error: "invalid_request", description: "PKCE S256 is required.", safe: true };
+  }
+  if (!cleanState(query.state)) {
+    return { error: "invalid_request", description: "A state value is required.", safe: true };
+  }
+  if (!scopeOk(query.scope)) {
+    return { error: "invalid_scope", description: "The only scope is mcp.", safe: true };
+  }
+  if (!canonicalResource(origin, query.resource)) {
+    return { error: "invalid_target", description: "The resource is not this Fleetly server.", safe: true };
+  }
+  return null;
+}
+
+function sessionMatches(query, session, origin) {
+  const scope = query.scope ? String(query.scope).trim() : "mcp";
+  const resource = canonicalResource(origin, query.resource || session.resource);
+  return query.client_id === session.client_id
+    && query.redirect_uri === session.redirect_uri
+    && query.state === session.state
+    && query.code_challenge === session.code_challenge
+    && query.code_challenge_method === "S256"
+    && query.response_type === "code"
+    && (!query.response_mode || query.response_mode === "query")
+    && scope === session.scope
+    && resource === session.resource;
+}
+
+async function sessionByCsrf(db, csrf) {
+  const rows = await db.all(`SELECT * FROM oauth_sessions WHERE csrf_hash = ?`, [await sha256Hex(csrf)]);
+  return rows[0] || null;
+}
+
+async function codeRow(db, hash) {
+  const rows = await db.all(`SELECT * FROM oauth_codes WHERE code_hash = ?`, [hash]);
+  return rows[0] || null;
+}
+
+async function refreshRow(db, hash) {
+  const rows = await db.all(`SELECT * FROM oauth_refresh WHERE token_hash = ?`, [hash]);
+  return rows[0] || null;
+}
+
+function readAuthorizeQuery(url) {
+  const q = url.searchParams;
+  return {
+    client_id: q.get("client_id") || "",
+    redirect_uri: q.get("redirect_uri") || "",
+    state: q.get("state") || "",
+    code_challenge: q.get("code_challenge") || "",
+    code_challenge_method: q.get("code_challenge_method") || "",
+    scope: q.get("scope") || "",
+    resource: q.get("resource") || "",
+    response_type: q.get("response_type") || "",
+    response_mode: q.get("response_mode") || "",
+  };
+}
+
+function canonicalResource(origin, resource) {
+  const canonical = origin + "/mcp";
+  if (resource == null || String(resource).trim() === "") return canonical;
+  const value = String(resource).trim();
+  if (value === canonical || value === canonical + "/") return canonical;
+  return "";
+}
+
+function grantsOf(value) {
+  if (value == null) return ["authorization_code", "refresh_token"];
+  if (!Array.isArray(value) || !value.length) return null;
+  const grants = [];
+  for (const item of value) {
+    const grant = String(item);
+    if (grant !== "authorization_code" && grant !== "refresh_token") return null;
+    if (!grants.includes(grant)) grants.push(grant);
+  }
+  if (!grants.includes("authorization_code")) return null;
+  return grants;
+}
+
+function redirectList(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 5) return null;
+  const uris = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !redirectAllowed(item)) return null;
+    if (!uris.includes(item)) uris.push(item);
+  }
+  return uris.length ? uris : null;
+}
+
+function scopeOk(scope) {
+  if (scope == null || String(scope).trim() === "") return true;
+  return String(scope).trim() === "mcp";
+}
+
+function cleanState(state) {
+  if (typeof state !== "string" || state.length < 1 || state.length > 512) return "";
+  if (/[\u0000-\u001f\u007f]/.test(state)) return "";
+  return state;
+}
+
+function validChallenge(challenge, method) {
+  return method === "S256" && /^[A-Za-z0-9\-._~]{43,128}$/.test(challenge || "");
+}
+
+function validVerifier(verifier) {
+  return /^[A-Za-z0-9\-._~]{43,128}$/.test(verifier || "");
+}
+
+function cleanName(value) {
+  const name = String(value == null ? "" : value).replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80);
+  return name || "MCP client";
+}
+
+function capsOf(env) {
+  const over = env && env.__oauthCaps && typeof env.__oauthCaps === "object" ? env.__oauthCaps : {};
+  return {
+    global: positive(over.global, DCR_GLOBAL_CAP),
+    ipDaily: positive(over.ipDaily, DCR_IP_DAILY_CAP),
+  };
+}
+
+function positive(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.floor(n);
+}
+
+function countOf(rows) {
+  return Number(rows && rows[0] && rows[0].n || 0);
+}
+
+function newSecret() {
+  return b64url(randomBytes(32));
+}
+
+function b64url(bytes) {
+  return bytesToB64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+async function s256(verifier) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  return b64url(new Uint8Array(digest));
+}
+
+function clientIp(request) {
+  return request.headers.get("cf-connecting-ip")
+    || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim()
+    || "unknown";
+}
+
+async function ipHash(request) {
+  return sha256Hex("oauth-ip:" + clientIp(request));
+}
+
+async function allow(env, key) {
+  try {
+    const test = env && env.__testLimits;
+    const limiter = (env && env.RL_OAUTH) || (test && test.RL_OAUTH);
+    if (!limiter || typeof limiter.limit !== "function") return true;
+    const result = await limiter.limit({ key: String(key).slice(0, 200) });
+    return !!(result && result.success);
+  } catch (e) {
+    return false;
+  }
+}
+
+async function readParams(request) {
+  const claimed = Number(request.headers.get("content-length") || "0");
+  if (Number.isFinite(claimed) && claimed > 16384) return { error: "too_large" };
+  let text = "";
+  try { text = await request.text(); } catch (e) { return { error: "invalid" }; }
+  if (text.length > 16384) return { error: "too_large" };
+  const type = (request.headers.get("content-type") || "").toLowerCase();
+  if (type.includes("application/json")) {
+    try {
+      const parsed = JSON.parse(text || "{}");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { error: "invalid" };
+      return { params: parsed };
+    } catch (e) {
+      return { error: "invalid" };
+    }
+  }
+  const params = {};
+  for (const [key, value] of new URLSearchParams(text)) params[key] = value;
+  return { params };
+}
+
+function readCookie(request, name) {
+  const header = request.headers.get("cookie") || "";
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return "";
+}
+
+function deny(step, reason) {
+  console.log(JSON.stringify({ event: "oauth_denied", step, reason }));
+}
+
+function json(data, status, extra) {
+  return new Response(JSON.stringify(data), {
+    status: status || 200,
+    headers: Object.assign({
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    }, corsHeaders(), extra || {}),
+  });
+}
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "authorization, content-type",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Max-Age": "600",
+  };
+}
+
+function oauthError(error, description, status, extra) {
+  return json({ error, error_description: description }, status || 400, extra);
+}
+
+function invalidClient() {
+  return json({ error: "invalid_client", error_description: "Unknown client." }, 401, {
+    "WWW-Authenticate": 'Bearer realm="fleetly"',
+  });
+}
+
+function rateLimited() {
+  return oauthError("temporarily_unavailable", "Too many attempts. Wait a minute and try again.", 429);
+}
+
+function unavailable() {
+  return oauthError("temporarily_unavailable", "Fleetly sign-in is not available right now.", 503);
+}
+
+function empty(status) {
+  return new Response(null, {
+    status,
+    headers: Object.assign({ "Cache-Control": "no-store" }, corsHeaders()),
+  });
+}
+
+function redirect(target, clearCookie) {
+  const headers = {
+    Location: target.toString(),
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (clearCookie) headers["Set-Cookie"] = cookieHeader("", 0);
+  return new Response(null, { status: 303, headers });
+}
+
+function redirectError(redirectUri, issuer, state, error, description) {
+  const target = new URL(redirectUri);
+  target.searchParams.set("error", error);
+  target.searchParams.set("error_description", description);
+  target.searchParams.set("iss", issuer);
+  if (state) target.searchParams.set("state", state);
+  return redirect(target, false);
+}
+
+function cookieHeader(value, maxAge) {
+  return `${COOKIE}=${value}; HttpOnly; Secure; Path=/; SameSite=Lax; Max-Age=${maxAge}`;
+}
+
+function hostOf(value) {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return "";
+    return url.hostname;
+  } catch (e) {
+    return "";
+  }
+}
+
+function signInPage(spec) {
+  const host = hostOf(spec.redirectUri);
+  const local = host === "localhost" || host === "127.0.0.1";
+  const error = spec.error
+    ? `<p id="key-error" class="error" role="alert">${escapeHtml(spec.error)}</p>`
+    : "";
+  const described = spec.error ? ' aria-describedby="key-hint key-error" aria-invalid="true"' : ' aria-describedby="key-hint"';
+  const warning = local
+    ? `<p class="note" id="return-host"><strong>This goes to a program on your computer</strong> (${escapeHtml(host)}). Continue only if you just started the connection in a local app.</p>`
+    : `<p class="note" id="return-host">After you connect, this browser returns to <strong>${escapeHtml(host)}</strong>. Continue only if you just asked that app to connect Fleetly.</p>`;
+  const main = `
+    <h1>Connect an app to Fleetly</h1>
+    <p>The app calls itself <strong>${escapeHtml(spec.clientName)}</strong>.</p>
+    ${warning}
+    ${error}
+    <form method="post" action="${escapeHtml(spec.action)}" autocomplete="off">
+      <input type="hidden" name="csrf" value="${escapeHtml(spec.csrf)}">
+      <label for="license-key">Fleetly license key</label>
+      <input id="license-key" name="license_key" type="text" required maxlength="200" autocomplete="off" spellcheck="false" autocapitalize="characters"${described}>
+      <p id="key-hint" class="fine">From your Fleetly purchase email. It looks like FL-XXXXX-XXXXX. The app does not receive the key.</p>
+      <button type="submit">Connect</button>
+    </form>
+    <p class="fine">No key yet? Get Fleetly at <a href="https://fleetlybots.com">fleetlybots.com</a>.</p>`;
+  return html(spec.status, "Connect to Fleetly", main, cookieHeader(spec.csrf, 600));
+}
+
+function htmlExpired() {
+  return html(400, "Sign-in expired", `
+    <h1>This sign-in page expired</h1>
+    <p>Go back to the app and start the connection again.</p>`);
+}
+
+function htmlInvalid(text, redirectUri) {
+  const host = hostOf(redirectUri || "");
+  const where = host ? `<p>Return host: <strong>${escapeHtml(host)}</strong>.</p>` : "";
+  return html(400, "Can't connect", `<h1>Can't connect</h1><p>${escapeHtml(text)}</p>${where}`);
+}
+
+function htmlRate() {
+  return html(429, "Too many attempts", `
+    <h1>Too many attempts</h1>
+    <p>Wait a minute and start the connection again from the app.</p>`);
+}
+
+function htmlUnavailable() {
+  return html(503, "Fleetly is unavailable", `
+    <h1>Fleetly can't check that key right now</h1>
+    <p>Try again in a minute.</p>`);
+}
+
+function html(status, title, main, cookie) {
+  const headers = {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "X-Robots-Tag": "noindex",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  };
+  if (cookie) headers["Set-Cookie"] = cookie;
+  const page = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>${escapeHtml(title)}</title>
+<style>
+body{margin:0;background:#f4f1ea;color:#11130f;font-family:Georgia,"Iowan Old Style",Palatino,serif}
+main{max-width:32rem;margin:0 auto;padding:2.5rem 1.25rem 3rem}
+.brand{font-family:Arial,Helvetica,sans-serif;font-weight:700;letter-spacing:.04em;margin:0 0 1.5rem}
+h1{font-size:1.75rem;line-height:1.2;margin:0 0 .75rem}
+p,label{line-height:1.45}
+label{display:block;font-family:Arial,Helvetica,sans-serif;font-weight:700;margin:1.25rem 0 .4rem}
+input{width:100%;box-sizing:border-box;font-size:1rem;line-height:1.4;padding:.75rem;border:2px solid #11130f;border-radius:8px;background:#fff;color:#11130f}
+input:focus,button:focus{outline:3px solid #11130f;outline-offset:2px}
+button{margin-top:1rem;width:100%;min-height:3rem;font-size:1rem;font-family:Arial,Helvetica,sans-serif;background:#11130f;color:#fff;border:0;border-radius:8px}
+.note{background:#fff;border-left:4px solid #ef654c;padding:.75rem 1rem}
+.error{background:#fff4f0;border:1px solid #9f2d1a;padding:.75rem 1rem}
+a{color:#11130f}
+.fine{font-size:.95rem}
+</style>
+</head>
+<body>
+<main>
+<p class="brand">Fleetly</p>
+${main}
+</main>
+</body>
+</html>`;
+  return new Response(page, { status: status || 200, headers });
+}
+
+function escapeHtml(value) {
+  return String(value == null ? "" : value).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[ch]));
+}

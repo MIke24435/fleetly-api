@@ -44,15 +44,23 @@ an `admin_audit` row on the v1 audit chain.
 ## Fleetly V1 server
 
 The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.
-`POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key or
-an OAuth bearer minted at `POST /api/v1/oauth/token`. Tool arguments do not
-select the license.
+`POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key,
+the `X-Fleetly-Key` header, or an OAuth access token. An OAuth-only app
+(Gemini, ChatGPT, Claude) sends the buyer to `/oauth/authorize`, where the
+same license key `/mcp` accepts is checked, and then calls `/mcp` with the
+access token. `POST /api/v1/oauth/token` still swaps a key for a 14-day
+token. Tool arguments do not select the license.
+
+OAuth clients, sign-in sessions, authorization codes, and refresh tokens
+are in `FLEETLY_DB` (`v1/migrations/0001_oauth_sign_in.sql`). The worker
+creates those tables if they are missing. That file is not a migration for
+the update-send database.
 
 Each license is one Durable Object (`LicenseSilo`) with its own SQLite
 database. The class is a wrangler export, reached as `ctx.exports.LicenseSilo`,
 so a pull-request version upload does not need a migration tag production
-does not have yet. Shared D1 (`FLEETLY_DB`) holds licenses, hashed keys, the AI
-catalog, `plan_features`, cron pointers, and content-free metrics. R2
+does not have yet. Shared D1 (`FLEETLY_DB`) holds licenses, hashed keys, OAuth sign-in
+rows, the AI catalog, `plan_features`, cron pointers, and content-free metrics. R2
 (`FLEETLY_BLOBS`) holds large results. KV (`OPEN_TASKS`) holds per-AI open
 counts for `GET /api/v1/open-tasks`.
 
