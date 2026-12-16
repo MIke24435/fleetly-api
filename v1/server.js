@@ -78,9 +78,23 @@ export async function resolveCredential(shared, token, loadLicense, env) {
     throw unavailable("d1_unavailable");
   }
   // One D1 read. Connection keys and OAuth tokens are granted only when
-  // this row is active. revoke_epoch is on the same SELECT. Auth does not
-  // read KV allow or deny keys.
-  if (!row || row.key_status !== "active" || row.license_status !== "active") return null;
+  // this row is active. revoke_epoch is on the same SELECT. A miss may be
+  // a live license that checkout wrote only to KV. That path inserts a
+  // license_key, the same row admin register writes. It does not insert a
+  // connection key or an OAuth token. The KV read runs only on a miss, and
+  // only after the bearer rate limit for this request.
+  if (!row) {
+    if (isConnectionKey(token)) return null;
+    const provisioned = await registerLiveLicense(shared, env, token, loadLicense);
+    row = provisioned && provisioned.row;
+    if (!row || row.kind !== "license_key" || row.connection_id) return null;
+    if (row.key_status !== "active" || row.license_status !== "active") return null;
+    row.channel = row.key_channel || row.channel || "stable";
+    row.dek_version = row.dek_version || 1;
+    if (provisioned.created) row.fresh_registration = true;
+    return row;
+  }
+  if (row.key_status !== "active" || row.license_status !== "active") return null;
   const nowIso = new Date().toISOString();
   if (row.expires_at && row.expires_at <= nowIso) {
     if (row.kind === "license_key") await shared.endLicense(row.license_id, "expired", nowIso);
@@ -388,7 +402,23 @@ export async function handleV1Request(request, env, deps) {
     }
     throw err;
   }
-  if (!auth) return v1Json({ ok: false, error: "unauthorized" }, 401);
+  if (!auth) {
+    if (request.method === "POST" && (path === "/mcp" || path === "/api/v1/mcp")) {
+      return mcpUnauthorized();
+    }
+    return v1Json({ ok: false, error: "unauthorized" }, 401);
+  }
+  if (auth.fresh_registration) {
+    auth.fresh_registration = false;
+    if (env && env.METRICS_PEPPER) {
+      await writeAudit(request, env, shared, { name: "first-use" }, "register", auth.license_id, "ok");
+    } else {
+      console.log(JSON.stringify({
+        event: "first_use_audit_skipped",
+        reason: "metrics_pepper_missing",
+      }));
+    }
+  }
 
   if (request.method === "GET" && path === "/api/v1/open-tasks") {
     const counts = await readOpenCounts(buildKv(env), auth.license_id);
@@ -516,57 +546,114 @@ async function registerLicense(request, env, shared, deps) {
     await writeAudit(request, env, shared, operator.operator, "register", "", "license");
     return v1Json({ ok: false, error: "license" }, 403, { admin: true });
   }
+  const channel = body.channel === "beta" ? "beta" : "stable";
+  const provisioned = await provisionLicenseKey(shared, env, key, found, {
+    channel,
+    addons: body.addons && typeof body.addons === "object" ? body.addons : {},
+    notify_prefs: body.notify_prefs && typeof body.notify_prefs === "object" ? body.notify_prefs : {},
+    internal: !!body.internal,
+  });
+  const row = provisioned.row;
+  await writeAudit(request, env, shared, operator.operator, "register", row.license_id, "ok");
+  const payload = {
+    ok: true,
+    created: provisioned.created,
+    license_id: row.license_id,
+    license_ending: licenseEnding(key),
+    plan_tier: provisioned.created ? (found.record.plan || "template") : row.plan_tier,
+  };
+  if (provisioned.created) payload.channel = channel;
+  return v1Json(payload, 200, { admin: true });
+}
+
+// FC- keys are connection keys minted by onboard or rotate. OAuth tokens are
+// random bearer strings stored only in D1. Neither is provisioned from KV.
+function isConnectionKey(token) {
+  return /^FC-[A-Z0-9]{5}-[A-Z0-9]{5}$/i.test(String(token || ""));
+}
+
+function isUniqueConflict(err) {
+  const message = String(err && (err.message || err.cause || err));
+  return /unique/i.test(message);
+}
+
+async function forgetEmptyLicense(shared, licenseId) {
+  if (!shared || !shared.db || !licenseId) return;
+  await shared.db.run(
+    `DELETE FROM licenses WHERE id = ?
+       AND NOT EXISTS (SELECT 1 FROM api_keys WHERE license_id = ?)`,
+    [licenseId, licenseId],
+  );
+}
+
+// Same license and license_key rows as admin register. A concurrent first
+// request loses on api_keys.key_hash, drops its empty license, and re-reads.
+async function provisionLicenseKey(shared, env, key, found, options) {
   const keyHash = await sha256Hex(key);
   const existing = await shared.getAuth(keyHash);
-  if (existing) {
-    await writeAudit(request, env, shared, operator.operator, "register", existing.license_id, "ok");
-    return v1Json({
-      ok: true,
-      created: false,
-      license_id: existing.license_id,
-      license_ending: licenseEnding(key),
-      plan_tier: existing.plan_tier,
-    }, 200, { admin: true });
-  }
+  if (existing) return { row: existing, created: false };
   const now = new Date().toISOString();
   let wrapped = null;
   if (env && env.DATA_KEY_MASTER) {
     wrapped = await wrapDataKey(await generateDataKey(), env.DATA_KEY_MASTER);
   }
   const id = ulid();
-  const channel = body.channel === "beta" ? "beta" : "stable";
-  await shared.insertLicense({
-    id,
-    plan_tier: found.record.plan || "template",
-    updates_until: found.record.updates_until || null,
-    channel,
-    addons_json: JSON.stringify(body.addons && typeof body.addons === "object" ? body.addons : {}),
-    notify_prefs_json: JSON.stringify(body.notify_prefs && typeof body.notify_prefs === "object" ? body.notify_prefs : {}),
-    status: "active",
-    internal: !!(found.record.test || body.internal),
-    wrapped_data_key: wrapped,
-    kek_version: 1,
-    dek_version: 1,
-    created_at: now,
-  });
-  await shared.insertKey({
-    key_hash: keyHash,
-    license_id: id,
-    connection_id: null,
-    kind: "license_key",
-    channel: null,
-    status: "active",
-    created_at: now,
-  });
-  await writeAudit(request, env, shared, operator.operator, "register", id, "ok");
-  return v1Json({
-    ok: true,
-    created: true,
-    license_id: id,
-    license_ending: licenseEnding(key),
-    plan_tier: found.record.plan || "template",
-    channel,
-  }, 200, { admin: true });
+  const channel = options && options.channel === "beta" ? "beta" : "stable";
+  const extras = options || {};
+  try {
+    await shared.insertLicense({
+      id,
+      plan_tier: found.record.plan || "template",
+      updates_until: found.record.updates_until || null,
+      channel,
+      addons_json: JSON.stringify(extras.addons && typeof extras.addons === "object" ? extras.addons : {}),
+      notify_prefs_json: JSON.stringify(extras.notify_prefs && typeof extras.notify_prefs === "object" ? extras.notify_prefs : {}),
+      status: "active",
+      internal: !!((found.record && found.record.test) || extras.internal),
+      wrapped_data_key: wrapped,
+      kek_version: 1,
+      dek_version: 1,
+      created_at: now,
+    });
+    await shared.insertKey({
+      key_hash: keyHash,
+      license_id: id,
+      connection_id: null,
+      kind: "license_key",
+      channel: null,
+      status: "active",
+      created_at: now,
+    });
+  } catch (err) {
+    let winner = null;
+    try { winner = await shared.getAuth(keyHash); } catch (e) { winner = null; }
+    try { await forgetEmptyLicense(shared, id); } catch (e) { /* keep err */ }
+    if (isUniqueConflict(err) && (!winner || winner.kind !== "license_key")) {
+      try { winner = await shared.getAuth(keyHash); } catch (e) { winner = null; }
+    }
+    if (winner && winner.kind === "license_key" && !winner.connection_id) {
+      return { row: winner, created: false };
+    }
+    throw err;
+  }
+  const row = await shared.getAuth(keyHash);
+  if (!row || row.kind !== "license_key" || row.connection_id) throw unavailable("d1_unavailable");
+  return { row, created: true };
+}
+
+async function registerLiveLicense(shared, env, token, loadLicense) {
+  if (typeof loadLicense !== "function") return null;
+  let found;
+  try {
+    found = await loadLicense(token);
+  } catch (e) {
+    return null;
+  }
+  if (found && found.unknown) throw unavailable("kv_unavailable");
+  // Stripe test-mode keys live at test:license:. Revoked and inactive
+  // records are not registered.
+  if (!found || found.test || !found.record || found.record.status !== "active") return null;
+  return provisionLicenseKey(shared, env, token, found, {});
 }
 
 async function shredLicense(request, env, shared) {
@@ -1142,6 +1229,17 @@ async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
     }) }],
     isError: false,
   }, null, 200, { timing });
+}
+
+// One body and one header set for every POST /mcp and POST /api/v1/mcp
+// rejection: missing, malformed, unknown, revoked, inactive, test-mode,
+// connection-key, and expired OAuth. Callers must not build a second 401.
+export function mcpUnauthorized() {
+  return v1Json({
+    ok: false,
+    error: "unauthorized",
+    message: "Send a Fleetly key in the Authorization: Bearer header or the X-Fleetly-Key header, or sign in with OAuth. A revoked or inactive key will not work.",
+  }, 401);
 }
 
 function v1Json(data, status, options) {

@@ -875,7 +875,7 @@ describe("connection tasks.queue", { concurrency: false }, () => {
       assert.match(denied.text, /Only the license owner can do that/, action);
     }
     const noted = await mcp(env, KEY, "tasks", { action: "note", task_no: 1, body: "a note" });
-    assert.match(noted.text, /No task with that id/);
+    assert.match(noted.text, /No task with that task_no/);
     const rebalanced = await mcp(env, KEY, "tasks", { action: "rebalance" });
     assert.match(rebalanced.text, /Nothing to move/);
   });
@@ -940,6 +940,7 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     assert.match(queued.text, /Queued task 1 for Claude/);
     const row = sqlOf(silos, owner.body.license_id).all(`SELECT * FROM tasks WHERE task_no = 1`)[0];
     assert.equal(row.created_by_connection, null);
+    assert.equal(row.assigned_ai, "Claude");
     assert.equal(row.assigned_connection, null);
     assert.equal(row.chain_depth, null);
     assert.equal(row.routing_reason, "owner picked");
