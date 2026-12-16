@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export const TABLES = new Set([
   "tasks",
@@ -187,6 +187,14 @@ const V6 = [
    WHERE claimed_at IS NULL AND started_at IS NOT NULL AND status = 'working'`,
 ];
 
+// Connection-queued tasks record who created them, how deep the AI-to-AI
+// chain is, and the exact assignee connection. Owner-queued rows leave these null.
+const V7 = [
+  `ALTER TABLE tasks ADD COLUMN created_by_connection TEXT`,
+  `ALTER TABLE tasks ADD COLUMN chain_depth INTEGER`,
+  `ALTER TABLE tasks ADD COLUMN assigned_connection TEXT`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
@@ -194,6 +202,7 @@ export const MIGRATIONS = [
   { version: 4, statements: V4 },
   { version: 5, statements: V5 },
   { version: 6, statements: V6 },
+  { version: 7, statements: V7 },
 ];
 
 export function ensureMeta(sql) {
