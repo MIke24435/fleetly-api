@@ -108,6 +108,12 @@ export function makeConnectionKey() {
   return "FC-" + text.slice(0, 5) + "-" + text.slice(5);
 }
 
+const TASK_ACTIONS = ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note"];
+
+function unknownTasksAction() {
+  return "Unknown action. Valid actions: " + TASK_ACTIONS.join(", ") + ".";
+}
+
 export function featuresFor(tool, action, args) {
   if (tool === "tasks" && action === "queue") {
     return ["tasks.queue", "tasks.mode." + normalizeMode(args && args.mode)];
@@ -151,6 +157,9 @@ export async function runTool(ctx, tool, action, args) {
   }
   if (tool === "tasks" && action === "queue" && ctx.actor && ctx.actor.kind === "connection" && normalizeMode(args && args.mode) === "panel") {
     throw new SiloError("forbidden_field", "A connection cannot set panel mode.");
+  }
+  if (tool === "tasks" && TASK_ACTIONS.indexOf(action) < 0) {
+    throw new SiloError("unknown_action", unknownTasksAction());
   }
   await assertEntitled(ctx, featuresFor(tool, action, args));
   const result = await perform(ctx, tool, action, args || {});
@@ -203,7 +212,7 @@ async function performTasks(ctx, action, args) {
     await adoptOwnerConnection(ctx, args, { required: true, allowDefault: true });
   }
   if (action === "list") {
-    await adoptOwnerConnection(ctx, args, { required: false, allowDefault: false, explicitOnly: true });
+    await adoptOwnerConnection(ctx, args, { required: false, allowDefault: false });
   }
   if (action === "list") return listTasks(ctx, args);
   if (action === "results") return resultTasks(ctx, args);
@@ -214,7 +223,7 @@ async function performTasks(ctx, action, args) {
   if (action === "unarchive") return setArchived(ctx, args, false);
   if (action === "rebalance") return rebalance(ctx);
   if (action === "note") return noteTask(ctx, args);
-  throw new SiloError("unknown_action", "Unknown tasks action.");
+  throw new SiloError("unknown_action", unknownTasksAction());
 }
 
 async function listTasks(ctx, args) {
@@ -550,7 +559,6 @@ async function adoptOwnerConnection(ctx, args, options) {
   if (picked) {
     const resolved = await resolveAssignee(ctx, picked.value);
     if (!resolved.assignee) {
-      if (!picked.strict && resolved.reason === "missing") return;
       throw new SiloError("assignee_rejected", behalfMessage(resolved, picked));
     }
     assignee = resolved.assignee;

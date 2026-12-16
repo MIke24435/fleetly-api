@@ -668,4 +668,33 @@ describe("owner key task work", { concurrency: false }, () => {
     assert.equal(early.isError, true);
     assert.match(early.text, /Claim the task before completing it/);
   });
+
+  it("lists the fleet for an unknown name and the valid tasks actions", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, OWNER, { plan: "membership" });
+    await mcp(env, OWNER, "fleet", { action: "onboard", vendor: "Claude" });
+    await mcp(env, OWNER, "fleet", { action: "onboard", vendor: "Muse" });
+    const sql = sqlOf(silos, created.body.license_id);
+    const claudeId = sql.all("SELECT id FROM connections WHERE vendor = 'Claude'")[0].id;
+    const museId = sql.all("SELECT id FROM connections WHERE vendor = 'Muse'")[0].id;
+    const calls = [
+      { action: "claim", vendor: "Nope", task_no: 1 },
+      { action: "complete", ai: "Nope", task_no: 1, result_md: "x" },
+      { action: "list", name: "Nope" },
+      { action: "list", vendor: "Nope" },
+    ];
+    for (const args of calls) {
+      const denied = await mcp(env, OWNER, "tasks", args);
+      assert.equal(denied.isError, true, denied.text);
+      assert.match(denied.text, /Pass connection_id/);
+      assert.match(denied.text, /No active connection named "Nope"/);
+      assert.match(denied.text, new RegExp("Claude \\(" + claudeId + "\\)"));
+      assert.match(denied.text, new RegExp("Muse \\(" + museId + "\\)"));
+    }
+    const unknown = await mcp(env, OWNER, "tasks", { action: "frobnicate" });
+    assert.equal(unknown.isError, true, unknown.text);
+    assert.match(unknown.text, /Unknown action/);
+    assert.match(unknown.text, /list, results, queue, claim, complete, archive, unarchive, rebalance, note/);
+    assert.doesNotMatch(unknown.text, /does not include tasks/);
+  });
 });
