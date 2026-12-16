@@ -3,9 +3,9 @@
 
 import { METRIC_FIELDS } from "./metrics.js";
 import { sha256Hex, hmacHex } from "./crypto.js";
-import { revokeConnectionOauth, revokeLicenseOauth } from "./oauth.js";
+import { revokeLicenseOauth } from "./oauth.js";
 
-export const SHARED_VERSION = 3;
+export const SHARED_VERSION = 4;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -456,7 +456,6 @@ export function createShared(db, options) {
         [licenseId, connectionId],
       );
       await db.run(`UPDATE licenses SET revoke_epoch = revoke_epoch + 1 WHERE id = ?`, [licenseId]);
-      await revokeConnectionOauth(db, licenseId, connectionId);
     },
 
     // One batch: entitlement, the connection, every active key and token on
@@ -519,7 +518,6 @@ export function createShared(db, options) {
       const hashes = (results[2].results || []).map(row => row.key_hash).filter(Boolean);
       if (!enabled) return { ok: false, error: "not_entitled", hashes: [] };
       if (!connection) return { ok: false, error: "not_found", hashes: [] };
-      await revokeConnectionOauth(db, licenseId, connection.id);
       return {
         ok: true,
         hashes,

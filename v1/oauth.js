@@ -810,30 +810,6 @@ async function licenseRow(db, licenseId) {
   return rows[0] || null;
 }
 
-// A fleet deactivate retires that connection's keys. If one of them is an
-// OAuth token, kill only that token's refresh family. Other apps stay signed in.
-export async function revokeConnectionOauth(db, licenseId, connectionId) {
-  if (!db || !licenseId || !connectionId) return;
-  const now = new Date().toISOString();
-  try {
-    const rows = await db.all(
-      `SELECT key_hash FROM api_keys
-       WHERE license_id = ? AND connection_id = ? AND kind = 'oauth'`,
-      [licenseId, connectionId],
-    );
-    for (const row of rows) {
-      await db.run(
-        `UPDATE oauth_refresh SET rotated_at = COALESCE(rotated_at, ?)
-         WHERE license_id = ? AND access_key_hash = ?`,
-        [now, licenseId, row.key_hash],
-      );
-    }
-  } catch (err) {
-    if (missingTable(err)) return;
-    throw err;
-  }
-}
-
 async function needShared(env, deps) {
   if (!deps || typeof deps.ensureShared !== "function") return null;
   const shared = await deps.ensureShared(env);

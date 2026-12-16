@@ -718,32 +718,13 @@ describe("oauth sign-in", { concurrency: false }, () => {
     const licenseToken = await exchange(env, Object.assign({ posted: signed.posted }, spec));
     assert.equal(licenseToken.status, 200);
     const onboard = await tool(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
-    const connectionKey = (onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/) || [])[0] || "";
-    assert.match(connectionKey, /^FC-/);
-    const minted = await (await worker.fetch(new Request(ORIGIN + "/api/v1/oauth/token", {
-      method: "POST",
-      headers: { authorization: "Bearer " + connectionKey },
-    }), env)).json();
-    assert.ok(minted.access_token);
-    const connectionRefresh = "connection-refresh-token-for-claude-only";
-    const accessHash = await sha256Hex(minted.access_token);
-    const now = new Date().toISOString();
-    const later = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-    await shared.db.run(
-      `INSERT INTO oauth_refresh (
-        token_hash, client_id, license_id, access_key_hash, scope, family_id,
-        expires_at, created_at, key_epoch
-      ) VALUES (?, ?, (SELECT license_id FROM api_keys WHERE key_hash = ?), ?, 'mcp', 'conn-family', ?, ?, 0)`,
-      [await sha256Hex(connectionRefresh), spec.clientId, accessHash, accessHash, later, now],
-    );
+    assert.match(onboard.text, /FC-[A-Z0-9]{5}-[A-Z0-9]{5}/);
     const epochBefore = Number((await shared.db.all(`SELECT oauth_epoch FROM licenses`))[0].oauth_epoch);
     const deactivated = await tool(env, KEY, "fleet", { action: "deactivate", vendor: "Claude" });
     assert.match(deactivated.text, /Deactivated Claude/);
     const epochAfter = Number((await shared.db.all(`SELECT oauth_epoch FROM licenses`))[0].oauth_epoch);
     assert.equal(epochAfter, epochBefore);
     assert.equal((await mcp(env, licenseToken.body.access_token)).status, 200);
-    assert.equal((await mcp(env, minted.access_token)).status, 401);
-    assert.equal((await refresh(env, connectionRefresh, spec.clientId)).status, 400);
     assert.equal((await refresh(env, licenseToken.body.refresh_token, spec.clientId)).status, 200);
   });
 
@@ -979,6 +960,35 @@ describe("oauth sign-in", { concurrency: false }, () => {
     const text = await signed.posted.text();
     assert.match(text, /Rotating your license key disconnects every connected app/);
     assert.equal(/revoke a connected app/i.test(text), false);
+  });
+
+  it("upgrades a version 3 database that has no oauth_epoch", async () => {
+    const { migrateShared, SHARED_VERSION } = await import("../v1/shared.js");
+    const { QA_AUDIT_CHAIN_KEY } = await import("../v1/crypto.js");
+    const { env, shared } = await makeEnv();
+    assert.equal(SHARED_VERSION, 4);
+    await shared.db.run(`ALTER TABLE licenses DROP COLUMN oauth_epoch`);
+    await shared.db.run(`UPDATE shared_schema SET version = 3`);
+    let missing = false;
+    try {
+      await shared.db.all(`SELECT oauth_epoch FROM licenses`);
+    } catch (e) {
+      missing = /no such column/i.test(String(e && (e.message || e)));
+    }
+    assert.equal(missing, true);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 4);
+    const cols = await shared.db.all(`PRAGMA table_info(licenses)`);
+    assert.equal(cols.some(col => col.name === "oauth_epoch"), true);
+    await shared.db.run(`UPDATE shared_schema SET version = 3`);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 4);
+    await registerLicense(env);
+    assert.equal((await mcp(env, KEY)).status, 200);
+    const client = await dcr(env, CHATGPT);
+    const spec = { clientId: client.body.client_id, redirect: CHATGPT };
+    const signed = await signIn(env, spec);
+    const token = await exchange(env, Object.assign({ posted: signed.posted }, spec));
+    assert.equal(token.status, 200);
+    assert.equal((await mcp(env, token.body.access_token)).status, 200);
   });
 });
 
