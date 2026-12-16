@@ -277,6 +277,81 @@ describe("lazy license registration", { concurrency: false }, () => {
   });
 });
 
+describe("mcp unauthorized responses", { concurrency: false }, () => {
+  it("uses one body and one header set for every rejected credential", async () => {
+    const { env, shared } = await makeEnv();
+    await env.LICENSES.put("license:" + LIVE_B, JSON.stringify(licenseRecord({ status: "revoked" })));
+    await env.LICENSES.put("license:FL-INACT-IVE1", JSON.stringify(licenseRecord({ status: "inactive" })));
+    await env.LICENSES.put("test:license:" + LIVE, JSON.stringify(licenseRecord({ test: true })));
+    await register(env, OWNER, { plan: "template" });
+    const minted = await (await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/oauth/token", {
+      method: "POST",
+      headers: { authorization: "Bearer " + OWNER },
+    }), env)).json();
+    await shared.db.run(
+      `UPDATE api_keys SET expires_at = ? WHERE key_hash = ?`,
+      ["2000-01-01T00:00:00.000Z", await sha256Hex(minted.access_token)],
+    );
+
+    async function post(url, headers) {
+      const res = await worker.fetch(new Request(url, {
+        method: "POST",
+        headers: Object.assign({ "content-type": "application/json" }, headers || {}),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      }), env);
+      const text = await res.text();
+      const listed = [...res.headers.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      return JSON.stringify({ status: res.status, text, headers: listed });
+    }
+
+    const base = "https://mcp.fleetlybots.com/mcp";
+    const calls = [
+      post(base, {}),
+      post(base, { "x-fleetly-key": "FL-XX-not-a-key" }),
+      post(base, { authorization: "Bearer FL-XX-not-a-key" }),
+      post(base, { authorization: "Bearer not-a-token" }),
+      post(base, { authorization: "Bearer" }),
+      post(base, { "x-fleetly-key": "FL-NOSUCH-KEY1" }),
+      post(base, { authorization: "Bearer " + LIVE_B }),
+      post(base, { authorization: "Bearer FL-INACT-IVE1" }),
+      post(base, { "x-fleetly-key": LIVE }),
+      post(base, { authorization: "Bearer FC-AAAAA-BBBBB" }),
+      post(base, { "x-fleetly-key": "FC-ZZZZZ-YYYYY" }),
+      post(base, { authorization: "Bearer " + minted.access_token }),
+      post("https://mcp.fleetlybots.com/api/v1/mcp", { "x-fleetly-key": "FL-XX-not-a-key" }),
+    ];
+    const bodies = await Promise.all(calls);
+    const expected = '{"ok":false,"error":"unauthorized","message":"Send a Fleetly key in the Authorization: Bearer header or the X-Fleetly-Key header, or sign in with OAuth. A revoked or inactive key will not work."}';
+    for (const body of bodies) {
+      assert.equal(body, bodies[0]);
+      const parsed = JSON.parse(body);
+      assert.equal(parsed.status, 401);
+      assert.equal(parsed.text, expected);
+      assert.equal(parsed.text.includes("FL-"), false);
+      assert.equal(parsed.text.includes(minted.access_token), false);
+    }
+  });
+
+  it("skips the first-use audit when METRICS_PEPPER is unset", async () => {
+    const { env, shared } = await makeEnv();
+    delete env.METRICS_PEPPER;
+    await env.LICENSES.put("license:" + LIVE, JSON.stringify(licenseRecord()));
+    const logs = [];
+    const orig = console.log;
+    console.log = (line) => { logs.push(String(line)); };
+    try {
+      const listed = await toolsList(env, LIVE);
+      assert.equal(listed.status, 200);
+    } finally {
+      console.log = orig;
+    }
+    const audits = await shared.db.all("SELECT target_ref FROM admin_audit WHERE action = 'register'");
+    assert.equal(audits.length, 0);
+    assert.equal(logs.some(line => line.includes("first_use_audit_skipped") && line.includes("metrics_pepper_missing")), true);
+    assert.equal(logs.some(line => line.includes(LIVE)), false);
+  });
+});
+
 describe("owner key task work", { concurrency: false }, () => {
   it("claims, completes, and lists for the only active connection", async () => {
     const { env, shared, silos } = await makeEnv();
@@ -493,6 +568,34 @@ describe("owner key task work", { concurrency: false }, () => {
     assert.match(stolen.text, new RegExp("Muse \\(" + museId + "\\)"));
     assert.match(stolen.text, /owner on its behalf/);
     assert.equal(sql.all("SELECT claimed_by_connection FROM tasks WHERE task_no = 1")[0].claimed_by_connection, null);
+    const byId = await mcp(env, OWNER, "tasks", {
+      action: "queue",
+      request: "Assigned by connection id",
+      assigned_ai: museId,
+    });
+    assert.equal(byId.isError, false, byId.text);
+    assert.match(byId.text, /for Muse/);
+    const idTask = sql.all("SELECT task_no, assigned_ai, assigned_connection, status FROM tasks ORDER BY task_no DESC")[0];
+    assert.equal(idTask.assigned_ai, "Muse");
+    assert.equal(idTask.assigned_connection, museId);
+    assert.equal(String(idTask.assigned_ai).includes(museId), false);
+    const connectionClaim = await mcp(env, museKey, "tasks", { action: "claim", task_no: idTask.task_no });
+    assert.equal(connectionClaim.isError, false, connectionClaim.text);
+    await mcp(env, OWNER, "tasks", {
+      action: "queue",
+      request: "Owner claims the id assignment",
+      assigned_ai: museId,
+    });
+    const ownerTask = sql.all("SELECT task_no, status FROM tasks ORDER BY task_no DESC")[0];
+    const ownerClaim = await mcp(env, OWNER, "tasks", {
+      action: "claim",
+      connection_id: museId,
+      task_no: ownerTask.task_no,
+    });
+    assert.equal(ownerClaim.isError, false, ownerClaim.text);
+    assert.match(ownerClaim.text, /on behalf of Muse/);
+    assert.equal(sql.all("SELECT status, claimed_by_connection FROM tasks WHERE task_no = ?", [ownerTask.task_no])[0].claimed_by_connection, museId);
+
     const museClaim = await mcp(env, museKey, "tasks", { action: "claim", task_no: 1 });
     assert.equal(museClaim.isError, false, museClaim.text);
     assert.equal(sql.all("SELECT claimed_by_connection FROM tasks WHERE task_no = 1")[0].claimed_by_connection, museId);

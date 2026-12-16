@@ -362,10 +362,8 @@ async function queueTask(ctx, args) {
     };
   }
 
-  const assigned = args.assigned_ai || args.ai || args.vendor || null;
-  const prepared = await prepareTask(ctx, Object.assign({}, base, {
-    assigned_ai: assigned ? clip(assigned, 80) : null,
-  }));
+  const assignment = await ownerAssignment(ctx, args.assigned_ai || args.ai || args.vendor || null);
+  const prepared = await prepareTask(ctx, Object.assign({}, base, assignment));
   const task = commitTask(ctx, prepared);
   await addEntry(ctx, task, "request", request);
   return {
@@ -442,6 +440,22 @@ function rejectConnectionQueueFields(args) {
     }
     throw new SiloError("forbidden_field", "A connection cannot set " + key + ".");
   }
+}
+
+// A display name stays in assigned_ai. Claim still matches that name the
+// way PR #14 does. A value that is an active connection id on this license
+// is stored as that connection: the vendor name plus the id.
+async function ownerAssignment(ctx, raw) {
+  const text = String(raw || "").trim();
+  if (!text) return { assigned_ai: null, assigned_connection: null };
+  const byId = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE id = ?`,
+    [text],
+  )[0];
+  if (byId && await connectionOnThisLicense(ctx, byId)) {
+    return { assigned_ai: clip(byId.vendor, 80), assigned_connection: byId.id };
+  }
+  return { assigned_ai: clip(text, 80), assigned_connection: null };
 }
 
 async function connectionOnThisLicense(ctx, row) {

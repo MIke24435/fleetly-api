@@ -940,6 +940,7 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     assert.match(queued.text, /Queued task 1 for Claude/);
     const row = sqlOf(silos, owner.body.license_id).all(`SELECT * FROM tasks WHERE task_no = 1`)[0];
     assert.equal(row.created_by_connection, null);
+    assert.equal(row.assigned_ai, "Claude");
     assert.equal(row.assigned_connection, null);
     assert.equal(row.chain_depth, null);
     assert.equal(row.routing_reason, "owner picked");

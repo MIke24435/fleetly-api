@@ -404,17 +404,20 @@ export async function handleV1Request(request, env, deps) {
   }
   if (!auth) {
     if (request.method === "POST" && (path === "/mcp" || path === "/api/v1/mcp")) {
-      return v1Json({
-        ok: false,
-        error: "unauthorized",
-        message: "Send a Fleetly key in the Authorization: Bearer header or the X-Fleetly-Key header, or sign in with OAuth. A revoked or inactive key will not work.",
-      }, 401);
+      return mcpUnauthorized();
     }
     return v1Json({ ok: false, error: "unauthorized" }, 401);
   }
   if (auth.fresh_registration) {
-    await writeAudit(request, env, shared, { name: "first-use" }, "register", auth.license_id, "ok");
     auth.fresh_registration = false;
+    if (env && env.METRICS_PEPPER) {
+      await writeAudit(request, env, shared, { name: "first-use" }, "register", auth.license_id, "ok");
+    } else {
+      console.log(JSON.stringify({
+        event: "first_use_audit_skipped",
+        reason: "metrics_pepper_missing",
+      }));
+    }
   }
 
   if (request.method === "GET" && path === "/api/v1/open-tasks") {
@@ -1226,6 +1229,17 @@ async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
     }) }],
     isError: false,
   }, null, 200, { timing });
+}
+
+// One body and one header set for every POST /mcp and POST /api/v1/mcp
+// rejection: missing, malformed, unknown, revoked, inactive, test-mode,
+// connection-key, and expired OAuth. Callers must not build a second 401.
+export function mcpUnauthorized() {
+  return v1Json({
+    ok: false,
+    error: "unauthorized",
+    message: "Send a Fleetly key in the Authorization: Bearer header or the X-Fleetly-Key header, or sign in with OAuth. A revoked or inactive key will not work.",
+  }, 401);
 }
 
 function v1Json(data, status, options) {
