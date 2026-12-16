@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 export const TABLES = new Set([
   "tasks",
@@ -207,6 +207,19 @@ const V8 = [
   `CREATE INDEX idx_queue_attempts_conn_at ON connection_queue_attempts(connection_id, created_at DESC)`,
 ];
 
+// Chain links are their own columns. parent_task_id stays the panel-child link.
+// Sweep, note, rebalance, and claim never write these.
+const V9 = [
+  `ALTER TABLE tasks ADD COLUMN chain_parent_id TEXT`,
+  `UPDATE tasks SET chain_parent_id = parent_task_id
+   WHERE chain_parent_id IS NULL
+     AND created_by_connection IS NOT NULL
+     AND parent_task_id IS NOT NULL`,
+  `UPDATE tasks SET parent_task_id = NULL
+   WHERE created_by_connection IS NOT NULL
+     AND parent_task_id IS NOT NULL`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
@@ -216,6 +229,7 @@ export const MIGRATIONS = [
   { version: 6, statements: V6 },
   { version: 7, statements: V7 },
   { version: 8, statements: V8 },
+  { version: 9, statements: V9 },
 ];
 
 export function ensureMeta(sql) {

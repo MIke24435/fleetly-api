@@ -449,14 +449,13 @@ async function activeAssignee(ctx, connectionId) {
   return local;
 }
 
-// The parent is a connection-created task this caller claimed, including one
-// that is already done or archived. Depth is that task's stored chain_depth
-// plus one, so completing or archiving a hop does not reset the chain.
+// Depth follows tasks assigned to this connection. assigned_connection is set
+// once at queue time. Claim, the stuck sweep, and another-round notes clear
+// claimed_by_connection and must not be the chain source.
 function connectionChainParent(ctx) {
   const rows = ctx.sql.all(
     `SELECT id, chain_depth FROM tasks
-     WHERE claimed_by_connection = ?
-       AND created_by_connection IS NOT NULL
+     WHERE assigned_connection = ?
        AND chain_depth IS NOT NULL
      ORDER BY chain_depth DESC, created_at DESC
      LIMIT 1`,
@@ -559,7 +558,7 @@ async function queueTaskFromConnection(ctx, args) {
     assigned_ai: clip(assignee.vendor, 80),
     assigned_connection: assignee.id,
     created_by_connection: ctx.actor.connection_id,
-    parent_task_id: parent ? parent.id : null,
+    chain_parent_id: parent ? parent.id : null,
     chain_depth: chainDepth,
   });
   const task = commitTask(ctx, prepared);
@@ -728,7 +727,6 @@ async function rebalance(ctx) {
     if (!target) continue;
     updateRow(ctx.sql, "tasks", task.id, {
       assigned_ai: target.vendor,
-      assigned_connection: null,
       reassigned_from: from.vendor,
       reassignments: Number(task.reassignments || 0) + 1,
       routing_reason: exhaustedReason(ctx, from),
@@ -1207,6 +1205,7 @@ async function deleteBlobKey(ctx, key) {
 export async function sweepLicense(ctx, options) {
   const opts = options || {};
   const now = ctx.now();
+  pruneQueueAttempts(ctx);
   let stuck = 0;
   let warned = 0;
   let expired = 0;
@@ -1276,6 +1275,12 @@ export async function sweepLicense(ctx, options) {
     }
   }
   return { stuck, warned, expired, blobs };
+}
+
+function pruneQueueAttempts(ctx) {
+  if (!tableColumns(ctx.sql, "connection_queue_attempts").has("created_at")) return;
+  const cutoff = new Date(Date.parse(ctx.now()) - CONNECTION_QUEUE_WINDOW_MS).toISOString();
+  ctx.sql.run(`DELETE FROM connection_queue_attempts WHERE created_at < ?`, [cutoff]);
 }
 
 export async function describeTask(ctx, taskNo) {

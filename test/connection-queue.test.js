@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import worker from "../worker.js";
+import { runSweeps } from "../v1/server.js";
 import { makeEnv, sqlOf, ADMIN_KEY } from "../v1/harness.js";
 
 const KEY = "FL-CONNQ-AAAA";
@@ -51,6 +52,31 @@ async function onboard(env, vendor) {
   assert.equal(res.isError, false, res.text);
   const key = res.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
   return key;
+}
+
+async function buildChain(env, silos, licenseId) {
+  const keys = {
+    Claude: await onboard(env, "Claude"),
+    Muse: await onboard(env, "Muse"),
+    Grok: await onboard(env, "Grok"),
+    ChatGPT: await onboard(env, "ChatGPT"),
+  };
+  const grouped = rowsByVendor(silos, licenseId);
+  const id = (vendor) => grouped.get(vendor)[0].id;
+  const sql = sqlOf(silos, licenseId);
+  const hops = [["Claude", "Muse"], ["Muse", "Grok"], ["Grok", "ChatGPT"]];
+  for (let i = 0; i < hops.length; i++) {
+    const [caller, assignee] = hops[i];
+    const queued = await mcp(env, keys[caller], "tasks", {
+      action: "queue",
+      request: "linked hop " + (i + 1),
+      assigned_ai: id(assignee),
+    });
+    assert.equal(queued.isError, false, queued.text);
+    const claimed = await mcp(env, keys[assignee], "tasks", { action: "claim", task_no: i + 1 });
+    assert.equal(claimed.isError, false, claimed.text);
+  }
+  return { keys, id, sql };
 }
 
 function rowsByVendor(silos, licenseId) {
@@ -280,15 +306,16 @@ describe("connection tasks.queue", { concurrency: false }, () => {
       });
       assert.equal(queued.isError, false, queued.text);
       const row = sql.all(
-        `SELECT id, chain_depth, created_by_connection, parent_task_id FROM tasks WHERE task_no = ?`,
+        `SELECT id, chain_depth, created_by_connection, parent_task_id, chain_parent_id FROM tasks WHERE task_no = ?`,
         [depth],
       )[0];
       assert.equal(Number(row.chain_depth), depth);
       assert.equal(row.created_by_connection, id(caller));
-      if (depth === 1) assert.equal(row.parent_task_id, null);
+      assert.equal(row.parent_task_id, null);
+      if (depth === 1) assert.equal(row.chain_parent_id, null);
       else {
         const parent = sql.all(`SELECT id FROM tasks WHERE task_no = ?`, [depth - 1])[0];
-        assert.equal(row.parent_task_id, parent.id);
+        assert.equal(row.chain_parent_id, parent.id);
       }
       const claimed = await mcp(env, keys[assignee], "tasks", { action: "claim", task_no: depth });
       assert.equal(claimed.isError, false, claimed.text);
@@ -307,9 +334,10 @@ describe("connection tasks.queue", { concurrency: false }, () => {
       assigned_ai: id("Muse"),
     });
     assert.equal(again.isError, false, again.text);
-    const fresh = sql.all(`SELECT chain_depth, parent_task_id FROM tasks WHERE task_no = 4`)[0];
+    const fresh = sql.all(`SELECT chain_depth, parent_task_id, chain_parent_id FROM tasks WHERE task_no = 4`)[0];
     assert.equal(Number(fresh.chain_depth), 1);
     assert.equal(fresh.parent_task_id, null);
+    assert.equal(fresh.chain_parent_id, null);
   });
 
   it("keeps chain depth after hops are completed and archived", async () => {
@@ -340,11 +368,12 @@ describe("connection tasks.queue", { concurrency: false }, () => {
       assert.equal(queued.isError, false, queued.text);
       const taskNo = i + 1;
       const row = sql.all(
-        `SELECT id, chain_depth, parent_task_id FROM tasks WHERE task_no = ?`,
+        `SELECT id, chain_depth, parent_task_id, chain_parent_id FROM tasks WHERE task_no = ?`,
         [taskNo],
       )[0];
       assert.equal(Number(row.chain_depth), taskNo);
-      assert.equal(row.parent_task_id, previousId);
+      assert.equal(row.parent_task_id, null);
+      assert.equal(row.chain_parent_id, previousId);
       previousId = row.id;
       const claimed = await mcp(env, keys[assignee], "tasks", { action: "claim", task_no: taskNo });
       assert.equal(claimed.isError, false, claimed.text);
@@ -365,6 +394,134 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     assert.equal(blocked.isError, true);
     assert.match(blocked.text, /depth 3/);
     assert.equal(Number(sql.all(`SELECT COUNT(*) AS n FROM tasks WHERE task_no = 4`)[0].n), 0);
+  });
+
+  it("rejects hop 4 after the stuck sweep clears the claim", async () => {
+    const { env, silos } = await makeEnv();
+    const owner = await register(env, KEY);
+    const built = await buildChain(env, silos, owner.body.license_id);
+    const staleAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    built.sql.run(`UPDATE tasks SET started_at = ? WHERE task_no = 3`, [staleAt]);
+    const before = built.sql.all(
+      `SELECT chain_depth, chain_parent_id, assigned_connection, parent_task_id FROM tasks WHERE task_no = 3`,
+    )[0];
+    await runSweeps(env, { stuck: true, retention: false });
+    const cleared = built.sql.all(
+      `SELECT status, claimed_by_connection, chain_depth, chain_parent_id, assigned_connection, parent_task_id FROM tasks WHERE task_no = 3`,
+    )[0];
+    assert.equal(cleared.status, "inbox");
+    assert.equal(cleared.claimed_by_connection, null);
+    assert.equal(Number(cleared.chain_depth), 3);
+    assert.equal(cleared.chain_parent_id, before.chain_parent_id);
+    assert.equal(cleared.assigned_connection, before.assigned_connection);
+    assert.equal(cleared.parent_task_id, null);
+    const blocked = await mcp(env, built.keys.ChatGPT, "tasks", {
+      action: "queue",
+      request: "stale hop 4",
+      assigned_ai: built.id("Claude"),
+    });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.text, /depth 3/);
+    assert.equal(Number(built.sql.all(`SELECT COUNT(*) AS n FROM tasks WHERE task_no = 4`)[0].n), 0);
+  });
+
+  it("rejects hop 4 after an owner note starts another round", async () => {
+    const { env, silos } = await makeEnv();
+    const owner = await register(env, KEY);
+    const built = await buildChain(env, silos, owner.body.license_id);
+    const before = built.sql.all(
+      `SELECT chain_depth, chain_parent_id, assigned_connection FROM tasks WHERE task_no = 3`,
+    )[0];
+    const noted = await mcp(env, KEY, "tasks", {
+      action: "note",
+      task_no: 3,
+      body: "One more pass",
+      another_round: true,
+    });
+    assert.match(noted.text, /started round 2/);
+    const cleared = built.sql.all(
+      `SELECT status, claimed_by_connection, chain_depth, chain_parent_id, assigned_connection, parent_task_id FROM tasks WHERE task_no = 3`,
+    )[0];
+    assert.equal(cleared.status, "inbox");
+    assert.equal(cleared.claimed_by_connection, null);
+    assert.equal(Number(cleared.chain_depth), Number(before.chain_depth));
+    assert.equal(cleared.chain_parent_id, before.chain_parent_id);
+    assert.equal(cleared.assigned_connection, before.assigned_connection);
+    assert.equal(cleared.parent_task_id, null);
+    const blocked = await mcp(env, built.keys.ChatGPT, "tasks", {
+      action: "queue",
+      request: "noted hop 4",
+      assigned_ai: built.id("Claude"),
+    });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.text, /depth 3/);
+    assert.equal(Number(built.sql.all(`SELECT COUNT(*) AS n FROM tasks WHERE task_no = 4`)[0].n), 0);
+  });
+
+  it("rebalances a chained hop the same way as any other open task", async () => {
+    const { env, silos } = await makeEnv();
+    const owner = await register(env, KEY);
+    const claudeKey = await onboard(env, "Claude");
+    const museKey = await onboard(env, "Muse");
+    await onboard(env, "Grok");
+    const ids = rowsByVendor(silos, owner.body.license_id);
+    const sql = sqlOf(silos, owner.body.license_id);
+    await mcp(env, KEY, "usage", { action: "log", vendor: "Claude", pct_used: 10, source: "owner" });
+    await mcp(env, KEY, "usage", { action: "log", vendor: "Muse", pct_used: 10, source: "owner" });
+    await mcp(env, KEY, "usage", { action: "log", vendor: "Grok", pct_used: 95, source: "owner" });
+    const first = await mcp(env, claudeKey, "tasks", {
+      action: "queue",
+      request: "Hop that stays with Muse",
+      assigned_ai: ids.get("Muse")[0].id,
+    });
+    assert.equal(first.isError, false, first.text);
+    const claimed = await mcp(env, museKey, "tasks", { action: "claim", task_no: 1 });
+    assert.equal(claimed.isError, false, claimed.text);
+    const second = await mcp(env, museKey, "tasks", {
+      action: "queue",
+      request: "Chained hop for Grok",
+      assigned_ai: ids.get("Grok")[0].id,
+    });
+    assert.equal(second.isError, false, second.text);
+    const hop = sql.all(
+      `SELECT id, parent_task_id, chain_parent_id, chain_depth, assigned_connection FROM tasks WHERE task_no = 2`,
+    )[0];
+    assert.equal(hop.parent_task_id, null);
+    assert.equal(Number(hop.chain_depth), 2);
+    assert.equal(hop.assigned_connection, ids.get("Grok")[0].id);
+    const moved = await mcp(env, KEY, "tasks", { action: "rebalance" });
+    assert.equal(moved.isError, false, moved.text);
+    assert.match(moved.text, /Moved 1 task/);
+    assert.match(moved.text, /#2 Grok →/);
+    const after = sql.all(
+      `SELECT assigned_ai, assigned_connection, parent_task_id, chain_parent_id, chain_depth FROM tasks WHERE task_no = 2`,
+    )[0];
+    assert.notEqual(after.assigned_ai, "Grok");
+    assert.equal(after.assigned_connection, hop.assigned_connection);
+    assert.equal(after.parent_task_id, null);
+    assert.equal(after.chain_parent_id, hop.chain_parent_id);
+    assert.equal(Number(after.chain_depth), 2);
+  });
+
+  it("drops queue attempts older than an hour during the license sweep", async () => {
+    const { env, silos } = await makeEnv();
+    const owner = await register(env, KEY);
+    await onboard(env, "Claude");
+    const claudeId = rowsByVendor(silos, owner.body.license_id).get("Claude")[0].id;
+    const sql = sqlOf(silos, owner.body.license_id);
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const recent = new Date().toISOString();
+    sql.run(
+      `INSERT INTO connection_queue_attempts (id, connection_id, created_at) VALUES ('old-try', ?, ?)`,
+      [claudeId, old],
+    );
+    sql.run(
+      `INSERT INTO connection_queue_attempts (id, connection_id, created_at) VALUES ('recent-try', ?, ?)`,
+      [claudeId, recent],
+    );
+    await runSweeps(env, { stuck: false, retention: false });
+    const left = sql.all(`SELECT id FROM connection_queue_attempts ORDER BY id`);
+    assert.deepEqual(left.map(row => row.id), ["recent-try"]);
   });
 
   it("dedupes only the caller's own open tasks and still counts the attempt", async () => {
