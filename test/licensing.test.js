@@ -16,6 +16,7 @@ import {
   planForSubscriptionStatus,
   subscriptionIdFromInvoice,
   publicLicenseView,
+  stripeLookupView,
   regionRadarBlockRule,
   regionRefusalEmail,
   secretsMatch,
@@ -75,6 +76,20 @@ async function signStripe(raw, secret) {
   const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(t + "." + raw));
   const hex = [...new Uint8Array(mac)].map(b => b.toString(16).padStart(2, "0")).join("");
   return "t=" + t + ",v1=" + hex;
+}
+
+async function adminGet(env, path, headers) {
+  await attachNamedAdmin(env, ADMIN_KEY);
+  const hdrs = Object.assign({}, headers || {});
+  const explicit = headers || {};
+  if (!Object.prototype.hasOwnProperty.call(explicit, "x-admin-key")
+      && !Object.prototype.hasOwnProperty.call(explicit, "x-admin-secret")) {
+    hdrs["x-admin-key"] = ADMIN_KEY;
+  }
+  return worker.fetch(new Request("https://api.fleetlybots.com" + path, {
+    method: "GET",
+    headers: hdrs,
+  }), env);
 }
 
 async function postJson(env, path, body, headers) {
@@ -272,6 +287,17 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(view.license_ending, "WXYZ");
     assert.equal(JSON.stringify(view).includes(key), false);
     assert.equal(view.note.includes("WXYZ"), true);
+    const stripeView = stripeLookupView({
+      status: "disputed",
+      plan: "membership",
+      dispute_reason: "copied " + key,
+      disputed_at: "2026-12-02T00:00:00.000Z",
+      revoke_reason: "",
+    }, key, false);
+    assert.equal(stripeView.license_ending, "WXYZ");
+    assert.equal(stripeView.dispute_reason, "copied WXYZ");
+    assert.equal(stripeView.membership.state, "active");
+    assert.equal(JSON.stringify(stripeView).includes(key), false);
     const html = cancellationHtml(key, ["Your Fleetly membership is cancelled — you won't be charged again."]);
     assert.equal(html.includes(key), false);
     assert.match(html, /Key ending <strong>WXYZ<\/strong>/);
@@ -361,6 +387,140 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(again.status, 200);
     assert.equal((await kv.get("license:" + key, "json")).status, "revoked");
     assert.equal((await skills(env, key)).status, 403);
+  });
+
+  it("looks up a license by stripe customer or checkout session without the full key", async () => {
+    const kv = memoryKv();
+    const revokedKey = "FL-LOOKU-PREV";
+    const disputedKey = "FL-LOOKU-PDIS";
+    const testKey = "FL-LOOKU-TEST";
+    const otherKey = "FL-LOOKU-OTHR";
+    await kv.put("license:" + revokedKey, JSON.stringify(activeRecord({
+      status: "revoked",
+      plan: "template",
+      stripe_customer: "cus_lookup_rev",
+      revoke_reason: "refund copied " + revokedKey,
+      revoked_at: "2026-12-01",
+      updates_schedule_cancelled: true,
+      updates_first_bill: "2027-04-01",
+      purchased: "2026-10-01",
+      created: "2026-10-01",
+    })));
+    await kv.put("license-customer:cus_lookup_rev", revokedKey);
+    await kv.put("stripe-checkout:cs_lookup_rev", JSON.stringify({ key: revokedKey, product: "template" }));
+    await kv.put("test:license:" + otherKey, JSON.stringify(activeRecord({
+      status: "active",
+      plan: "membership",
+      test: true,
+    })));
+    await kv.put("test:license-customer:cus_lookup_rev", otherKey);
+
+    await kv.put("license:" + disputedKey, JSON.stringify(activeRecord({
+      status: "disputed",
+      plan: "membership",
+      stripe_customer: "cus_lookup_dis",
+      dispute_reason: "fraudulent " + disputedKey,
+      disputed_at: "2026-12-02T03:04:05.000Z",
+      updates_schedule_released: true,
+      updates_first_bill: "2027-05-01",
+    })));
+    await kv.put("license-customer:cus_lookup_dis", disputedKey);
+
+    await kv.put("test:license:" + testKey, JSON.stringify(activeRecord({
+      status: "active",
+      plan: "membership",
+      stripe_customer: "cus_lookup_test",
+      test: true,
+      updates_first_bill: "2027-06-01",
+    })));
+    await kv.put("test:license-customer:cus_lookup_test", testKey);
+    await kv.put("test:stripe-checkout:cs_lookup_test", JSON.stringify({ key: testKey, product: "membership" }));
+    await kv.put("stripe-checkout:cs_region_only", JSON.stringify({
+      key: "", product: "region_refusal", ignore: true,
+    }));
+
+    const env = testEnv(kv);
+    const denied = await adminGet(env, "/api/admin/stripe-lookup?customer=cus_lookup_rev", { "x-admin-key": "nope" });
+    assert.equal(denied.status, 401);
+    const secretOnly = await adminGet(env, "/api/admin/stripe-lookup?customer=cus_lookup_rev", { "x-admin-secret": ADMIN });
+    assert.equal(secretOnly.status, 401);
+    const blank = await adminGet(env, "/api/admin/stripe-lookup?customer=cus_lookup_rev", { "x-admin-key": "" });
+    assert.equal(blank.status, 401);
+
+    const byCustomer = await adminGet(env, "/api/admin/stripe-lookup?customer=cus_lookup_rev");
+    const customerBody = await byCustomer.json();
+    assert.equal(byCustomer.status, 200);
+    assert.equal(customerBody.license_ending, "PREV");
+    assert.equal(customerBody.status, "revoked");
+    assert.equal(customerBody.revoke_reason, "refund copied PREV");
+    assert.equal(customerBody.dispute_reason, "");
+    assert.equal(customerBody.membership.state, "ended");
+    assert.equal(customerBody.membership.plan, "template");
+    assert.equal(customerBody.membership.schedule_cancelled, true);
+    assert.equal(customerBody.timestamps.revoked_at, "2026-12-01");
+    assert.equal(customerBody.timestamps.purchased, "2026-10-01");
+    assert.equal(customerBody.timestamps.updates_first_bill, "2027-04-01");
+    assert.equal(customerBody.test, false);
+    assert.equal(JSON.stringify(customerBody).includes(revokedKey), false);
+    assert.equal(JSON.stringify(customerBody).includes(otherKey), false);
+
+    const bySession = await (await adminGet(env, "/api/admin/stripe-lookup?session=cs_lookup_rev")).json();
+    assert.equal(bySession.license_ending, "PREV");
+    assert.equal(bySession.status, "revoked");
+    assert.equal(JSON.stringify(bySession).includes(revokedKey), false);
+    const byAlias = await (await adminGet(env, "/api/admin/stripe-lookup?checkout_session=cs_lookup_rev")).json();
+    assert.equal(byAlias.license_ending, "PREV");
+
+    const dispute = await (await adminGet(env, "/api/admin/stripe-lookup?customer=cus_lookup_dis")).json();
+    assert.equal(dispute.status, "disputed");
+    assert.equal(dispute.dispute_reason, "fraudulent PDIS");
+    assert.equal(dispute.membership.state, "active");
+    assert.equal(dispute.membership.schedule_released, true);
+    assert.equal(dispute.timestamps.disputed_at, "2026-12-02T03:04:05.000Z");
+    assert.equal(JSON.stringify(dispute).includes(disputedKey), false);
+
+    const testHit = await (await adminGet(env, "/api/admin/stripe-lookup?session=cs_lookup_test")).json();
+    assert.equal(testHit.test, true);
+    assert.equal(testHit.status, "active");
+    assert.equal(testHit.membership.state, "active");
+    assert.equal(testHit.membership.plan, "membership");
+    assert.equal(testHit.license_ending, "TEST");
+    assert.equal(testHit.timestamps.updates_first_bill, "2027-06-01");
+    assert.equal(JSON.stringify(testHit).includes(testKey), false);
+    assert.equal((await adminGet(env, "/api/admin/stripe-lookup?customer=cus_lookup_test&test=0")).status, 404);
+    const pinned = await (await adminGet(env, "/api/admin/stripe-lookup?customer=cus_lookup_test&test=1")).json();
+    assert.equal(pinned.test, true);
+    assert.equal(pinned.license_ending, "TEST");
+
+    const absent = await adminGet(env, "/api/admin/stripe-lookup?customer=cus_missing");
+    assert.equal(absent.status, 404);
+    assert.equal((await absent.json()).error, "not_found");
+    const refused = await adminGet(env, "/api/admin/stripe-lookup?checkout_session=cs_region_only");
+    const refusedBody = await refused.json();
+    assert.equal(refused.status, 404);
+    assert.equal(refusedBody.region_refusal, true);
+    assert.equal(JSON.stringify(refusedBody).includes("FL-"), false);
+
+    assert.equal((await adminGet(env, "/api/admin/stripe-lookup?customer=cus_lookup_rev&session=cs_lookup_rev")).status, 400);
+    assert.equal((await adminGet(env, "/api/admin/stripe-lookup?session=cs_a&checkout_session=cs_b")).status, 400);
+    assert.equal((await adminGet(env, "/api/admin/stripe-lookup")).status, 400);
+    assert.equal((await adminGet(env, "/api/admin/stripe-lookup?customer=cus_lookup_rev&test=2")).status, 400);
+    const posted = await postJson(env, "/api/admin/stripe-lookup", { customer: "cus_lookup_rev" }, { "x-admin-key": ADMIN_KEY });
+    assert.equal(posted.status, 405);
+
+    const audits = await env.__testShared.db.all(
+      "SELECT action, result, target_ref FROM admin_audit WHERE action = 'legacy.stripe-lookup'",
+    );
+    assert.equal(audits.some(row => row.result === "ok"), true);
+    assert.equal(audits.some(row => row.result === "failed"), true);
+    const auditText = JSON.stringify(audits);
+    assert.equal(auditText.includes(revokedKey), false);
+    assert.equal(auditText.includes(disputedKey), false);
+    assert.equal(auditText.includes(testKey), false);
+    const auth = await env.__testShared.db.all(
+      "SELECT action, result FROM admin_audit WHERE action = 'legacy.auth'",
+    );
+    assert.equal(auth.some(row => row.result === "unauthorized"), true);
   });
 
   it("rotates a key, carries the purchase forward, and emails only the new key", async () => {
@@ -984,6 +1144,87 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(emails[0].subject, "Your Fleetly Updates & Support is cancelled");
     assert.equal(emails[0].html.includes(key), false);
     assert.match(emails[0].html, /RIBE/);
+  });
+
+  it("does not change a revoked, disputed, or inactive license when its subscription is deleted", async () => {
+    const kv = memoryKv();
+    const emails = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        if (String(url).includes("api.resend.com")) emails.push(JSON.parse(init.body));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    async function seed(key, status, extra) {
+      await kv.put("license:" + key, JSON.stringify(activeRecord(Object.assign({
+        email: status + "@example.com",
+        plan: "membership",
+        stripe_customer: "cus_" + status,
+        stripe_subscription: "sub_" + status,
+        stripe_subscription_schedule: "sched_" + status,
+        status: status,
+      }, extra || {}))));
+      await kv.put("stripe-subscription:sub_" + status, JSON.stringify({ key: key, product: "membership" }));
+    }
+    await seed("FL-REVOK-ED01", "revoked", {
+      revoke_reason: "full refund of template purchase",
+      revoked_at: "2026-12-01",
+    });
+    await seed("FL-DISPU-TED1", "disputed", {
+      dispute_reason: "fraudulent",
+      disputed_at: "2026-12-02T00:00:00.000Z",
+    });
+    await seed("FL-INACT-IVE1", "deactivated", {
+      deactivate_reason: "rotated",
+    });
+    await seed("FL-ACTIV-EKEY", "active", {});
+
+    async function deleted(status) {
+      return postWebhook(env, {
+        id: "evt_del_" + status,
+        livemode: true,
+        type: "customer.subscription.deleted",
+        data: { object: { id: "sub_" + status, customer: "cus_" + status, status: "canceled" } },
+      }, LIVE_SECRET);
+    }
+
+    const beforeRevoked = await kv.get("license:FL-REVOK-ED01");
+    const beforeDisputed = await kv.get("license:FL-DISPU-TED1");
+    const beforeInactive = await kv.get("license:FL-INACT-IVE1");
+
+    assert.equal((await deleted("revoked")).status, 200);
+    assert.equal(await kv.get("license:FL-REVOK-ED01"), beforeRevoked);
+    let rec = await kv.get("license:FL-REVOK-ED01", "json");
+    assert.equal(rec.status, "revoked");
+    assert.equal(rec.revoke_reason, "full refund of template purchase");
+    assert.equal(rec.plan, "membership");
+    assert.equal(emails.length, 0);
+
+    assert.equal((await deleted("disputed")).status, 200);
+    assert.equal(await kv.get("license:FL-DISPU-TED1"), beforeDisputed);
+    rec = await kv.get("license:FL-DISPU-TED1", "json");
+    assert.equal(rec.status, "disputed");
+    assert.equal(rec.dispute_reason, "fraudulent");
+    assert.equal(rec.disputed_at, "2026-12-02T00:00:00.000Z");
+    assert.equal(emails.length, 0);
+
+    assert.equal((await deleted("deactivated")).status, 200);
+    assert.equal(await kv.get("license:FL-INACT-IVE1"), beforeInactive);
+    rec = await kv.get("license:FL-INACT-IVE1", "json");
+    assert.equal(rec.status, "deactivated");
+    assert.equal(rec.plan, "membership");
+    assert.equal(emails.length, 0);
+
+    assert.equal((await deleted("active")).status, 200);
+    rec = await kv.get("license:FL-ACTIV-EKEY", "json");
+    assert.equal(rec.status, "active");
+    assert.equal(rec.plan, "template");
+    assert.equal(rec.stripe_subscription, "");
+    assert.equal(rec.stripe_subscription_schedule, "");
+    assert.equal(emails.length, 1);
+    assert.equal(emails[0].html.includes("FL-ACTIV-EKEY"), false);
+    assert.match(emails[0].html, /Key ending <strong>EKEY<\/strong>/);
+    assert.match(emails[0].subject, /Updates & Support is cancelled/);
   });
 
   it("keeps test licenses in their own namespace and requires the test signing secret", async () => {

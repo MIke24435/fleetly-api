@@ -18,6 +18,7 @@ import {
   ownsTemplateAfterCheckout,
   paymentRefFromInvoice,
   publicLicenseView,
+  stripeLookupView,
   subscriptionIdFromInvoice,
   regionRefusalEmail,
   stripeId,
@@ -2093,12 +2094,16 @@ async function handleSubscriptionDeleted(obj, env, testMode) {
   }
   const loaded = match.loaded;
   if (loaded) {
+    // End Updates & Support for an active key. A refund revoke or a
+    // dispute can delete the subscription afterwards. That event must
+    // not write the license at all: the old status = "active" assignment
+    // turned a revoked, disputed, or otherwise inactive key back on.
+    if (!isActiveLicense(loaded.record)) return json({ ok: true });
     if (obj.id && loaded.record.stripe_subscription === stripeId(obj.id)) {
       loaded.record.stripe_subscription = "";
       loaded.record.stripe_subscription_schedule = "";
     }
     loaded.record.plan = "template";
-    loaded.record.status = "active";
     await env.LICENSES.put(loaded.storageKey, JSON.stringify(loaded.record));
     if (loaded.record.email) {
       const html = cancellationHtml(loaded.key, [
@@ -2345,6 +2350,72 @@ async function handleLookup(request, env) {
     return done(json(publicLicenseView(found.record, key, found.test)));
   } catch (e) {
     return done(json({ ok: false, error: "redaction_failed", license_ending: licenseEnding(key) }, 500));
+  }
+}
+
+// Read-only. Live namespace first, then test, unless test=1 or test=0
+// pins one. A region-refusal checkout has no license.
+async function findLicenseByStripeRef(env, ref) {
+  const modes = ref.modes;
+  let refusal = null;
+  for (const testMode of modes) {
+    if (ref.session) {
+      const mapping = await readMapping(env, testMode, "stripe-checkout:", ref.session);
+      if (mapping && mapping.key) {
+        const loaded = await loadMappedLicense(env, testMode, mapping);
+        if (loaded) return { loaded: loaded };
+      } else if (isRegionRefusal(mapping) && !refusal) {
+        refusal = { test: testMode };
+      }
+    } else if (ref.customer) {
+      const loaded = await loadByCustomer(env, ref.customer, testMode);
+      if (loaded) return { loaded: loaded };
+    }
+  }
+  if (refusal) return { refusal: refusal };
+  return null;
+}
+
+function stripeLookupQuery(url) {
+  const customer = String(url.searchParams.get("customer") || "").trim();
+  const session = String(url.searchParams.get("session") || "").trim();
+  const checkoutSession = String(url.searchParams.get("checkout_session") || "").trim();
+  if (session && checkoutSession && session !== checkoutSession) {
+    return { error: "conflicting_session" };
+  }
+  const sessionId = session || checkoutSession;
+  if (customer && sessionId) return { error: "one_ref" };
+  if (!customer && !sessionId) return { error: "ref_required" };
+  const testParam = url.searchParams.get("test");
+  let modes = [false, true];
+  if (testParam === "1") modes = [true];
+  else if (testParam === "0") modes = [false];
+  else if (testParam != null && testParam !== "") return { error: "bad_test" };
+  return { customer: customer, session: sessionId, modes: modes };
+}
+
+async function handleStripeLookup(request, env) {
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const query = stripeLookupQuery(new URL(request.url));
+  const targetRef = query.error ? "" : (query.customer
+    ? "customer:" + maskSessionId(query.customer)
+    : "session:" + maskSessionId(query.session));
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.stripe-lookup", response, targetRef);
+  if (query.error) return done(json({ ok: false, error: query.error }, 400));
+  if (!env.LICENSES) return done(json({ ok: false, error: "not_configured" }, 503));
+  const found = await findLicenseByStripeRef(env, query);
+  if (found && found.refusal) {
+    return done(json({ ok: false, error: "not_found", region_refusal: true }, 404));
+  }
+  if (!found || !found.loaded || !found.loaded.record) {
+    return done(json({ ok: false, error: "not_found" }, 404));
+  }
+  const loaded = found.loaded;
+  try {
+    return done(json(stripeLookupView(loaded.record, loaded.key, loaded.test)));
+  } catch (e) {
+    return done(json({ ok: false, error: "redaction_failed", license_ending: licenseEnding(loaded.key) }, 500));
   }
 }
 
@@ -3440,6 +3511,11 @@ export default {
     if (path === "/api/admin/lookup") {
       if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
       return handleLookup(request, env);
+    }
+
+    if (path === "/api/admin/stripe-lookup") {
+      if (request.method !== "GET") return json({ ok: false, error: "method" }, 405);
+      return handleStripeLookup(request, env);
     }
 
     if (path === "/api/admin/backfill-subscription-mappings") {

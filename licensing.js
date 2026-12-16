@@ -265,6 +265,40 @@ export function publicLicenseView(record, key, test) {
   return view;
 }
 
+// Operator lookup by Stripe customer or checkout session. Same masking
+// as publicLicenseView: the full key is never a field, and any copy of
+// it inside a reason or timestamp is replaced with the last 4 characters.
+export function stripeLookupView(record, key, test) {
+  const rec = record || {};
+  const plan = rec.plan || "";
+  const view = {
+    ok: true,
+    license_ending: licenseEnding(key),
+    test: !!(test || rec.test),
+    status: rec.status || "",
+    revoke_reason: redactLicenseKey(rec.revoke_reason || "", key),
+    dispute_reason: redactLicenseKey(rec.dispute_reason || "", key),
+    membership: {
+      state: plan === "membership" ? "active" : "ended",
+      plan: plan,
+      schedule_cancelled: rec.updates_schedule_cancelled === true,
+      schedule_released: rec.updates_schedule_released === true,
+    },
+    timestamps: {
+      created: redactLicenseKey(rec.created || "", key),
+      purchased: redactLicenseKey(rec.purchased || "", key),
+      revoked_at: redactLicenseKey(rec.revoked_at || "", key),
+      disputed_at: redactLicenseKey(rec.disputed_at || "", key),
+      updates_first_bill: redactLicenseKey(rec.updates_first_bill || "", key),
+    },
+  };
+  const blob = JSON.stringify(view);
+  if (key && key.length > 4 && blob.includes(key)) {
+    throw new Error("lookup leaked a full license key");
+  }
+  return view;
+}
+
 export function cancellationHtml(key, lines) {
   const ending = licenseEnding(key);
   const body = (lines || []).map(line => "<p>" + line + "</p>").join("");
