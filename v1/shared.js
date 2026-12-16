@@ -178,7 +178,12 @@ export async function migrateShared(db, auditKey) {
     `ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`,
   ]) {
-    try { await db.run(extra); } catch (e) { /* column already present */ }
+    try {
+      await db.run(extra);
+    } catch (e) {
+      // A locked database must not be stamped as version 4 with the column missing.
+      if (!/duplicate column/i.test(String(e && (e.message || e)))) throw e;
+    }
   }
   for (const row of featureInserts("template", TEMPLATE_FEATURES)) {
     await db.run(row.sql, row.params);

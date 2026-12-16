@@ -990,6 +990,39 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.equal(token.status, 200);
     assert.equal((await mcp(env, token.body.access_token)).status, 200);
   });
+
+  it("leaves the schema at version 3 when adding oauth_epoch fails, then retries", async () => {
+    const { migrateShared } = await import("../v1/shared.js");
+    const { QA_AUDIT_CHAIN_KEY } = await import("../v1/crypto.js");
+    const { shared } = await makeEnv();
+    await shared.db.run(`ALTER TABLE licenses DROP COLUMN oauth_epoch`);
+    await shared.db.run(`UPDATE shared_schema SET version = 3`);
+    const orig = shared.db.run.bind(shared.db);
+    let locked = false;
+    shared.db.run = async (sql, params) => {
+      if (!locked && /ADD COLUMN oauth_epoch/i.test(String(sql))) {
+        locked = true;
+        throw new Error("database is locked");
+      }
+      return orig(sql, params);
+    };
+    await assert.rejects(() => migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), /database is locked/);
+    shared.db.run = orig;
+    const stuck = Number((await shared.db.all(`SELECT version FROM shared_schema WHERE id = 1`))[0].version);
+    assert.equal(stuck, 3);
+    let stillMissing = false;
+    try {
+      await shared.db.all(`SELECT oauth_epoch FROM licenses`);
+    } catch (e) {
+      stillMissing = /no such column/i.test(String(e && (e.message || e)));
+    }
+    assert.equal(stillMissing, true);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 4);
+    const upgraded = Number((await shared.db.all(`SELECT version FROM shared_schema WHERE id = 1`))[0].version);
+    assert.equal(upgraded, 4);
+    const cols = await shared.db.all(`PRAGMA table_info(licenses)`);
+    assert.equal(cols.some(col => col.name === "oauth_epoch"), true);
+  });
 });
 
 async function refresh(env, refreshToken, clientId) {
