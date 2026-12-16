@@ -132,12 +132,20 @@ export function normalizeCall(name, args) {
   if (!tool) return null;
   const provided = args && args.action != null ? String(args.action).trim().toLowerCase().replace(/:$/, "") : "";
   let action = provided || IMPLIED_ACTION[rawName] || DEFAULT_ACTION[tool];
-  if (!provided && (rawName === "my usage" || rawName === "my-usage") && args && (args.pct_used != null || args.pct != null)) {
+  if (!provided && tool === "usage" && hasUsageReading(args)) {
     action = "log";
   }
   const table = ACTION_TABLE[tool];
   if (table) action = table[action] || action;
   return { tool, action };
+}
+
+function hasUsageReading(args) {
+  if (!args) return false;
+  for (const key of ["pct_used", "pct", "percent", "usage_pct"]) {
+    if (args[key] != null && String(args[key]).trim() !== "") return true;
+  }
+  return false;
 }
 
 export function publicArgs(args) {
@@ -149,25 +157,67 @@ export function publicArgs(args) {
   return out;
 }
 
+const FIELD = {
+  action: "Action name. Old Notion trigger phrases are accepted as aliases.",
+  task_no: "Task number, a bare number, or #N.",
+  task: "Task number or id. #N is accepted.",
+  id: "Task id, or a task number as #N.",
+  task_id: "Task id.",
+  connection_id: "Connection id, or the AI's name.",
+  ai: "AI name.",
+  name: "AI name.",
+  vendor: "AI name.",
+  result_md: "Result text for tasks.complete.",
+  request: "Task request for tasks.queue.",
+  assigned_ai: "Connection id or AI name to assign a queued task.",
+  pct_used: "Percent used, from 0 to 100. A trailing % is accepted.",
+  pct: "Percent used, from 0 to 100. A trailing % is accepted.",
+  percent: "Percent used, from 0 to 100. A trailing % is accepted.",
+  usage_pct: "Percent used, from 0 to 100. A trailing % is accepted.",
+  resets_at: "When this AI's quota resets.",
+};
+
+function field(name) {
+  return { type: "string", description: FIELD[name] };
+}
+
+function fields(names) {
+  const properties = {};
+  for (const name of names) properties[name] = field(name);
+  return properties;
+}
+
 export function toolDefinitions() {
-  const actionHint = "Action name. Old Notion trigger phrases are accepted as aliases.";
   return [
-    { name: "tasks", description: "Queue, list, claim, complete, archive, rebalance, and note tasks. mode=single is supported; mode=panel fans a task out; relay is later.", actions: ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note"] },
-    { name: "fleet", description: "Roster, onboard, deactivate, update, and rotate connection keys. A new connection key is shown once.", actions: ["roster", "onboard", "deactivate", "update", "rotate"] },
-    { name: "usage", description: "Quota board, this connection's usage, and a logged reading.", actions: ["board", "mine", "log"] },
-    { name: "reports", description: "Save a report, load it by name, or set the report style.", actions: ["save", "load", "style"] },
-    { name: "setup", description: "How to connect a Fleetly key to this server.", actions: ["show"] },
-    { name: "maintenance", description: "Health check for this license's store.", actions: ["show"] },
-    { name: "help", description: "Tool and alias index.", actions: ["show"] },
-    { name: "kb", description: "Where knowledge-base search lives in this release.", actions: ["show"] },
+    {
+      name: "tasks",
+      description: "Queue, list, claim, complete, archive, rebalance, and note tasks. mode=single is supported; mode=panel fans a task out; relay is later.",
+      actions: ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note"],
+      fields: ["task_no", "task", "id", "task_id", "connection_id", "ai", "name", "vendor", "result_md", "request", "assigned_ai"],
+    },
+    {
+      name: "fleet",
+      description: "Roster, onboard, deactivate, update, and rotate connection keys. A new connection key is shown once.",
+      actions: ["roster", "onboard", "deactivate", "update", "rotate"],
+      fields: ["connection_id", "ai", "name", "vendor"],
+    },
+    {
+      name: "usage",
+      description: "Quota board, this connection's usage, and a logged reading. A usage call with a percent and no action logs that reading.",
+      actions: ["board", "mine", "log"],
+      fields: ["pct_used", "pct", "percent", "usage_pct", "connection_id", "ai", "name", "vendor", "resets_at"],
+    },
+    { name: "reports", description: "Save a report, load it by name, or set the report style.", actions: ["save", "load", "style"], fields: ["name"] },
+    { name: "setup", description: "How to connect a Fleetly key to this server.", actions: ["show"], fields: [] },
+    { name: "maintenance", description: "Health check for this license's store.", actions: ["show"], fields: [] },
+    { name: "help", description: "Tool and alias index.", actions: ["show"], fields: [] },
+    { name: "kb", description: "Where knowledge-base search lives in this release.", actions: ["show"], fields: [] },
   ].map(tool => ({
     name: tool.name,
     description: tool.description,
     inputSchema: {
       type: "object",
-      properties: {
-        action: { type: "string", enum: tool.actions, description: actionHint },
-      },
+      properties: Object.assign({ action: { type: "string", enum: tool.actions, description: FIELD.action } }, fields(tool.fields)),
       additionalProperties: true,
     },
   }));

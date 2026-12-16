@@ -101,7 +101,7 @@ export async function resolveCredential(shared, token, loadLicense, env) {
     if (row.kind === "license_key") await shared.endLicense(row.license_id, "expired", nowIso);
     return null;
   }
-  if (row.kind === "oauth" && row.scope && row.scope.split(",").indexOf("mcp") < 0) return null;
+  if (row.kind === "oauth" && row.scope && row.scope.split(/[\s,]+/).indexOf("mcp") < 0) return null;
   if (row.kind === "license_key" && typeof loadLicense === "function") {
     let found;
     try {

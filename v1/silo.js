@@ -109,9 +109,26 @@ export function makeConnectionKey() {
 }
 
 const TASK_ACTIONS = ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note"];
+const FLEET_ACTIONS = ["roster", "onboard", "deactivate", "update", "rotate"];
+const USAGE_ACTIONS = ["board", "mine", "log"];
+const REPORT_ACTIONS = ["save", "load", "style"];
+const SHOW_ACTIONS = ["show"];
 
-function unknownTasksAction() {
-  return "Unknown action. Valid actions: " + TASK_ACTIONS.join(", ") + ".";
+const TOOL_ACTIONS = {
+  tasks: TASK_ACTIONS,
+  fleet: FLEET_ACTIONS,
+  usage: USAGE_ACTIONS,
+  reports: REPORT_ACTIONS,
+  setup: SHOW_ACTIONS,
+  maintenance: SHOW_ACTIONS,
+  help: SHOW_ACTIONS,
+  kb: SHOW_ACTIONS,
+};
+
+function unknownToolAction(tool) {
+  const actions = TOOL_ACTIONS[tool] || [];
+  const label = tool === "tasks" ? "Unknown action" : "Unknown " + tool + " action";
+  return label + ". Valid actions: " + actions.join(", ") + ".";
 }
 
 export function featuresFor(tool, action, args) {
@@ -158,8 +175,8 @@ export async function runTool(ctx, tool, action, args) {
   if (tool === "tasks" && action === "queue" && ctx.actor && ctx.actor.kind === "connection" && normalizeMode(args && args.mode) === "panel") {
     throw new SiloError("forbidden_field", "A connection cannot set panel mode.");
   }
-  if (tool === "tasks" && TASK_ACTIONS.indexOf(action) < 0) {
-    throw new SiloError("unknown_action", unknownTasksAction());
+  if (TOOL_ACTIONS[tool] && TOOL_ACTIONS[tool].indexOf(action) < 0) {
+    throw new SiloError("unknown_action", unknownToolAction(tool));
   }
   await assertEntitled(ctx, featuresFor(tool, action, args));
   const result = await perform(ctx, tool, action, args || {});
@@ -223,7 +240,7 @@ async function performTasks(ctx, action, args) {
   if (action === "unarchive") return setArchived(ctx, args, false);
   if (action === "rebalance") return rebalance(ctx);
   if (action === "note") return noteTask(ctx, args);
-  throw new SiloError("unknown_action", unknownTasksAction());
+  throw new SiloError("unknown_action", unknownToolAction("tasks"));
 }
 
 async function listTasks(ctx, args) {
@@ -1134,7 +1151,7 @@ async function performFleet(ctx, action, args) {
   if (action === "rotate") return rotateConnection(ctx, args);
   if (action === "deactivate") return setConnectionActive(ctx, args, false);
   if (action === "update") return updateConnection(ctx, args);
-  throw new SiloError("unknown_action", "Unknown fleet action.");
+  throw new SiloError("unknown_action", unknownToolAction("fleet"));
 }
 
 async function onboard(ctx, args) {
@@ -1280,10 +1297,13 @@ async function updateConnection(ctx, args) {
 }
 
 async function performUsage(ctx, action, args) {
+  if (action === "log") {
+    await adoptOwnerConnection(ctx, args, { required: true, allowDefault: true });
+  }
   if (action === "board") return usageBoard(ctx);
   if (action === "mine") return usageMine(ctx, args);
   if (action === "log") return usageLog(ctx, args);
-  throw new SiloError("unknown_action", "Unknown usage action.");
+  throw new SiloError("unknown_action", unknownToolAction("usage"));
 }
 
 function usageBoard(ctx) {
@@ -1319,12 +1339,23 @@ async function usageMine(ctx, args) {
   };
 }
 
-function usageLog(ctx, args) {
-  const row = ctx.actor.kind === "connection"
-    ? ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [ctx.actor.connection_id])[0]
-    : requireConnection(ctx, args);
-  if (!row) throw new SiloError("not_found", "No connection.");
-  const pct = Number(args.pct_used != null ? args.pct_used : args.pct);
+async function usageLog(ctx, args) {
+  if (!ctx.actor || (ctx.actor.kind !== "connection" && !ctx.actor.on_behalf)) {
+    await adoptOwnerConnection(ctx, args, { required: true, allowDefault: true });
+  }
+  const acting = actingFor(ctx);
+  let row = acting
+    ? ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [acting.id])[0]
+    : null;
+  if (row && !(await connectionOnThisLicense(ctx, row))) row = null;
+  if (!row) {
+    const choices = await activeConnectionChoices(ctx);
+    throw new SiloError(
+      "not_found",
+      "Pass connection_id, or use the AI's connection key. Active connections: " + choices + ".",
+    );
+  }
+  const pct = readUsagePercent(args);
   if (!Number.isFinite(pct) || pct < 0 || pct > 100) throw new SiloError("bad_pct", "Usage percent must be from 0 to 100.");
   let source = String(args.source || (ctx.actor.kind === "connection" ? "self" : "owner")).toLowerCase();
   if (!SOURCES.has(source)) throw new SiloError("bad_source", "Source must be self, owner, ai, or estimate.");
@@ -1357,7 +1388,7 @@ function performReports(ctx, action, args) {
   if (action === "save") return saveReport(ctx, args);
   if (action === "load") return loadReport(ctx, args);
   if (action === "style") return reportStyle(ctx, args);
-  throw new SiloError("unknown_action", "Unknown reports action.");
+  throw new SiloError("unknown_action", unknownToolAction("reports"));
 }
 
 async function saveReport(ctx, args) {
@@ -2010,6 +2041,20 @@ function requireTask(ctx, args) {
     );
   }
   return rows[0];
+}
+
+function readUsagePercent(args) {
+  const source = args || {};
+  const keys = ["pct_used", "pct", "percent", "usage_pct"];
+  let raw = null;
+  for (const key of keys) {
+    if (source[key] != null && String(source[key]).trim() !== "") {
+      raw = source[key];
+      break;
+    }
+  }
+  if (raw == null) return NaN;
+  return Number(String(raw).trim().replace(/\s*%$/, ""));
 }
 
 function requireConnection(ctx, args) {
