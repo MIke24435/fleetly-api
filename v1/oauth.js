@@ -365,8 +365,12 @@ async function registerClient(request, env, deps) {
   const parsed = await readParams(request);
   if (parsed.error) return oauthError("invalid_client_metadata", "The registration body could not be read.");
   const params = parsed.params;
+  // Gemini asks for client_secret_post or client_secret_basic. Registration
+  // is unauthenticated, so a secret minted here would not identify the app.
+  // Every client stays public. PKCE S256 stays mandatory. The response says
+  // the token method is none and includes no client_secret.
   const method = String(params.token_endpoint_auth_method || "none").trim();
-  if (method !== "none") {
+  if (method !== "none" && method !== "client_secret_post" && method !== "client_secret_basic") {
     return oauthError("invalid_client_metadata", "Fleetly registers public clients only.");
   }
   const grants = grantsOf(params.grant_types);
@@ -562,8 +566,11 @@ async function token(request, env, deps, url) {
   }
   const parsed = await readParams(request);
   if (parsed.error) return oauthError("invalid_request", "The token request could not be read.");
-  const params = parsed.params;
-  if (String(params.client_secret || "").trim()) return invalidClient();
+  // A public client may still send client_secret_post or client_secret_basic.
+  // The secret is not a credential. PKCE, the client id, and the redirect are.
+  const authed = publicClientAuth(request, parsed.params);
+  if (authed.error) return invalidClient();
+  const params = authed.params;
   const grant = String(params.grant_type || "").trim();
   if (grant === "authorization_code") return codeGrant(shared, env, params, url.origin, now);
   if (grant === "refresh_token") return refreshGrant(shared, env, params, url.origin, now);
@@ -834,6 +841,31 @@ async function getClient(db, clientId) {
   return row;
 }
 
+function publicClientAuth(request, params) {
+  const source = params || {};
+  const bodyId = String(source.client_id || "").trim();
+  const header = request.headers.get("authorization") || "";
+  if (!/^Basic\s+/i.test(header)) return { params: source };
+  const clientId = basicClientId(header);
+  if (!clientId) return { error: true };
+  if (bodyId && bodyId !== clientId) return { error: true };
+  return { params: Object.assign({}, source, { client_id: clientId }) };
+}
+
+function basicClientId(header) {
+  const match = header.match(/^Basic\s+([A-Za-z0-9+/=]+)$/i);
+  if (!match || match[1].length > 512) return "";
+  const token = match[1];
+  const padded = token + (token.length % 4 === 0 ? "" : "=".repeat(4 - (token.length % 4)));
+  let decoded = "";
+  try { decoded = atob(padded); } catch (e) { return ""; }
+  const sep = decoded.indexOf(":");
+  if (sep < 1) return "";
+  const clientId = decoded.slice(0, sep);
+  if (!clientId || clientId.length > 80 || /[\u0000-\u001f\u007f]/.test(clientId)) return "";
+  return clientId;
+}
+
 function registeredRedirect(client, redirectUri) {
   return !!(client && client.redirect_uris.includes(redirectUri) && redirectAllowed(redirectUri));
 }
@@ -938,7 +970,7 @@ function grantsOf(value) {
 }
 
 function redirectList(value) {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 5) return null;
+  if (!Array.isArray(value) || value.length < 1 || value.length > 10) return null;
   const uris = [];
   for (const item of value) {
     if (typeof item !== "string" || !redirectAllowed(item)) return null;

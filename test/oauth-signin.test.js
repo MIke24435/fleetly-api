@@ -312,12 +312,165 @@ describe("oauth sign-in", { concurrency: false }, () => {
       assert.equal(created.body.error, "invalid_redirect_uri");
     }
     const secret = await dcr(env, CHATGPT, { token_endpoint_auth_method: "client_secret_basic" });
-    assert.equal(secret.status, 400);
-    assert.equal(secret.body.error, "invalid_client_metadata");
+    assert.equal(secret.status, 201);
+    assert.equal(secret.body.token_endpoint_auth_method, "none");
+    assert.equal(secret.body.client_secret, undefined);
+    const posted = await dcr(env, "https://claude.ai/api/mcp/auth_callback", { token_endpoint_auth_method: "client_secret_post" });
+    assert.equal(posted.status, 201);
+    assert.equal(posted.body.token_endpoint_auth_method, "none");
+    assert.equal(posted.body.client_secret, undefined);
+    const jwt = await dcr(env, "https://claude.com/api/mcp/auth_callback", { token_endpoint_auth_method: "private_key_jwt" });
+    assert.equal(jwt.status, 400);
+    assert.equal(jwt.body.error, "invalid_client_metadata");
     const implicit = await dcr(env, CHATGPT, { response_types: ["code", "token"] });
     assert.equal(implicit.status, 400);
     const password = await dcr(env, CHATGPT, { grant_types: ["password"] });
     assert.equal(password.status, 400);
+  });
+
+  it("registers the Gemini app's six redirect URIs as a public client", async () => {
+    const { env } = await makeEnv();
+    await registerLicense(env);
+    const slug = "user_bound_custom-mcp-abc123-fleetly";
+    const geminiUris = [
+      "https://oauth-redirect-sandbox.googleusercontent.com/r/" + slug,
+      "https://oauth-redirect-test.googleusercontent.com/r/" + slug,
+      "https://oauth-redirect.googleusercontent.com/r/" + slug,
+      "https://oauth-redirect-sandbox.googleusercontent.com/a/" + slug,
+      "https://oauth-redirect-test.googleusercontent.com/a/" + slug,
+      "https://oauth-redirect.googleusercontent.com/a/" + slug,
+    ];
+    const production = geminiUris[2];
+
+    async function registerGemini(method, uris) {
+      const res = await worker.fetch(new Request(ORIGIN + "/oauth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Google",
+          redirect_uris: uris,
+          response_types: ["code"],
+          grant_types: ["authorization_code", "refresh_token"],
+          token_endpoint_auth_method: method,
+        }),
+      }), env);
+      return { status: res.status, body: await res.json() };
+    }
+
+    const posted = await registerGemini("client_secret_post", geminiUris);
+    assert.equal(posted.status, 201);
+    assert.equal(posted.body.client_name, "Google");
+    assert.equal(posted.body.token_endpoint_auth_method, "none");
+    assert.equal(posted.body.client_secret, undefined);
+    assert.equal(JSON.stringify(posted.body).includes("client_secret"), false);
+    assert.deepEqual(posted.body.redirect_uris, geminiUris);
+
+    const signed = await signIn(env, {
+      clientId: posted.body.client_id,
+      redirect: production,
+      key: KEY,
+    });
+    assert.equal(signed.posted.status, 303, signed.html.slice(0, 240));
+    const location = new URL(signed.posted.headers.get("location"));
+    assert.equal(location.origin + location.pathname, production);
+    assert.ok(location.searchParams.get("code"));
+    const withSecret = await worker.fetch(new Request(ORIGIN + "/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: location.searchParams.get("code"),
+        redirect_uri: production,
+        client_id: posted.body.client_id,
+        client_secret: "gemini-sent-a-secret",
+        code_verifier: VERIFIER,
+        resource: ORIGIN + "/mcp",
+      }),
+    }), env);
+    const secretBody = await withSecret.json();
+    assert.equal(withSecret.status, 200, JSON.stringify(secretBody));
+    assert.equal(secretBody.token_type, "Bearer");
+    assert.equal((await mcp(env, secretBody.access_token)).status, 200);
+
+    const basicReg = await registerGemini("client_secret_basic", geminiUris);
+    assert.equal(basicReg.status, 201);
+    assert.equal(basicReg.body.token_endpoint_auth_method, "none");
+    assert.equal(basicReg.body.client_secret, undefined);
+    const basicSign = await signIn(env, {
+      clientId: basicReg.body.client_id,
+      redirect: production,
+      key: KEY,
+      state: "gemini-basic",
+    });
+    assert.equal(basicSign.posted.status, 303);
+    const basicLocation = new URL(basicSign.posted.headers.get("location"));
+    assert.equal(basicLocation.origin + basicLocation.pathname, production);
+    const code = basicLocation.searchParams.get("code");
+    const mismatched = await worker.fetch(new Request(ORIGIN + "/oauth/token", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: "Basic " + Buffer.from(basicReg.body.client_id + ":ignored").toString("base64"),
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: production,
+        client_id: "flc_someone_else",
+        code_verifier: VERIFIER,
+      }),
+    }), env);
+    assert.equal(mismatched.status, 401);
+    assert.equal((await mismatched.json()).error, "invalid_client");
+    const wrongPkce = await worker.fetch(new Request(ORIGIN + "/oauth/token", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: "Basic " + Buffer.from(basicReg.body.client_id + ":ignored").toString("base64"),
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: production,
+        code_verifier: "wrong-verifier-wrong-verifier-wrong-verifier-1",
+      }),
+    }), env);
+    assert.equal((await wrongPkce.json()).error, "invalid_grant");
+    const basicToken = await worker.fetch(new Request(ORIGIN + "/oauth/token", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: "Basic " + Buffer.from(basicReg.body.client_id + ":ignored").toString("base64"),
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: production,
+        code_verifier: VERIFIER,
+      }),
+    }), env);
+    const basicBody = await basicToken.json();
+    assert.equal(basicToken.status, 200, JSON.stringify(basicBody));
+    assert.equal((await mcp(env, basicBody.access_token)).status, 200);
+
+    const ten = geminiUris.concat([
+      "https://chatgpt.com/connector/oauth/gemini_extra_1",
+      "https://chatgpt.com/connector/oauth/gemini_extra_2",
+      "https://chatgpt.com/connector/oauth/gemini_extra_3",
+      "https://chatgpt.com/connector/oauth/gemini_extra_4",
+    ]);
+    assert.equal(ten.length, 10);
+    assert.equal((await registerGemini("none", ten)).status, 201);
+    const eleven = await registerGemini("client_secret_post", ten.concat([
+      "https://chatgpt.com/connector/oauth/gemini_extra_5",
+    ]));
+    assert.equal(eleven.status, 400);
+    assert.equal(eleven.body.error, "invalid_redirect_uri");
+    const badHost = geminiUris.slice();
+    badHost[5] = "https://evil.example/callback";
+    const rejected = await registerGemini("client_secret_basic", badHost);
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.body.error, "invalid_redirect_uri");
   });
 
   it("caps and rate limits dynamic registration", async () => {
