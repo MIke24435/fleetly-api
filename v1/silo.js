@@ -26,6 +26,7 @@ export const RETENTION_FALLBACK_DAYS = 90;
 export const RETENTION_WARNING_DAYS = 7;
 const CONNECTION_QUEUE_LIMIT = 20;
 const CONNECTION_QUEUE_WINDOW_MS = 60 * 60 * 1000;
+const CONNECTION_OPEN_CAP = 50;
 const CONNECTION_CHAIN_MAX = 3;
 const CONNECTION_QUEUE_FIELDS = new Set(["action", "request", "prompt", "assigned_ai", "category", "type"]);
 const VENDOR_ENUM = new Set(["claude", "chatgpt", "muse", "grok", "grok-bot"]);
@@ -142,6 +143,9 @@ export function featuresFor(tool, action, args) {
 export async function runTool(ctx, tool, action, args) {
   assertWritable(ctx);
   const started = performance.now();
+  if (tool === "tasks" && action === "queue" && ctx.actor && ctx.actor.kind === "connection") {
+    noteConnectionQueueAttempt(ctx);
+  }
   if (tool === "tasks" && action === "queue" && normalizeMode(args && args.mode) === "relay") {
     throw new SiloError("not_available", "Relay mode is not available in this version.");
   }
@@ -445,26 +449,46 @@ async function activeAssignee(ctx, connectionId) {
   return local;
 }
 
-function connectionChainDepth(ctx) {
+// The parent is a connection-created task this caller claimed, including one
+// that is already done or archived. Depth is that task's stored chain_depth
+// plus one, so completing or archiving a hop does not reset the chain.
+function connectionChainParent(ctx) {
   const rows = ctx.sql.all(
-    `SELECT COALESCE(MAX(chain_depth), 0) AS depth
-     FROM tasks
+    `SELECT id, chain_depth FROM tasks
      WHERE claimed_by_connection = ?
-       AND status = 'working'
        AND created_by_connection IS NOT NULL
-       AND chain_depth IS NOT NULL`,
+       AND chain_depth IS NOT NULL
+     ORDER BY chain_depth DESC, created_at DESC
+     LIMIT 1`,
     [ctx.actor.connection_id],
   );
-  return Number(rows[0] && rows[0].depth || 0);
+  return rows[0] || null;
 }
 
-function connectionQueuesThisHour(ctx) {
-  const since = new Date(Date.parse(ctx.now()) - CONNECTION_QUEUE_WINDOW_MS).toISOString();
+function connectionOpenTasks(ctx) {
   const rows = ctx.sql.all(
-    `SELECT COUNT(*) AS n FROM tasks WHERE created_by_connection = ? AND created_at >= ?`,
-    [ctx.actor.connection_id, since],
+    `SELECT COUNT(*) AS n FROM tasks
+     WHERE created_by_connection = ?
+       AND status NOT IN ('done', 'archived', 'expired')`,
+    [ctx.actor.connection_id],
   );
   return Number(rows[0] && rows[0].n || 0);
+}
+
+function noteConnectionQueueAttempt(ctx) {
+  const since = new Date(Date.parse(ctx.now()) - CONNECTION_QUEUE_WINDOW_MS).toISOString();
+  const rows = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM connection_queue_attempts
+     WHERE connection_id = ? AND created_at >= ?`,
+    [ctx.actor.connection_id, since],
+  );
+  if (Number(rows[0] && rows[0].n || 0) >= CONNECTION_QUEUE_LIMIT) {
+    throw new SiloError("rate_limited", "A connection can queue " + CONNECTION_QUEUE_LIMIT + " tasks per hour.");
+  }
+  ctx.sql.run(
+    `INSERT INTO connection_queue_attempts (id, connection_id, created_at) VALUES (?, ?, ?)`,
+    [ulid(), ctx.actor.connection_id, ctx.now()],
+  );
 }
 
 async function queueTaskFromConnection(ctx, args) {
@@ -484,9 +508,12 @@ async function queueTaskFromConnection(ctx, args) {
   const prompt = args.prompt ? clip(String(args.prompt), 16000) : request;
   const hash = await lookupHash(ctx, request);
   const existing = ctx.sql.all(
-    `SELECT * FROM tasks WHERE request_hash = ? AND parent_task_id IS NULL
-     AND status IN ('inbox', 'working', 'needs_approval', 'scheduled') LIMIT 1`,
-    [hash],
+    `SELECT * FROM tasks
+     WHERE request_hash = ?
+       AND created_by_connection = ?
+       AND status IN ('inbox', 'working', 'needs_approval', 'scheduled')
+     LIMIT 1`,
+    [hash, ctx.actor.connection_id],
   );
   if (existing[0]) {
     return {
@@ -495,11 +522,12 @@ async function queueTaskFromConnection(ctx, args) {
       data: { task_no: existing[0].task_no, id: existing[0].id, deduped: true },
     };
   }
-  if (connectionQueuesThisHour(ctx) >= CONNECTION_QUEUE_LIMIT) {
-    throw new SiloError("rate_limited", "A connection can queue " + CONNECTION_QUEUE_LIMIT + " tasks per hour.");
+  if (connectionOpenTasks(ctx) >= CONNECTION_OPEN_CAP) {
+    throw new SiloError("open_cap", "A connection can have " + CONNECTION_OPEN_CAP + " open tasks.");
   }
-  const parentDepth = connectionChainDepth(ctx);
-  if (parentDepth >= CONNECTION_CHAIN_MAX) {
+  const parent = connectionChainParent(ctx);
+  const chainDepth = parent ? Number(parent.chain_depth) + 1 : 1;
+  if (chainDepth > CONNECTION_CHAIN_MAX) {
     throw new SiloError("chain_depth", "AI-to-AI task chains stop at depth " + CONNECTION_CHAIN_MAX + ".");
   }
   const now = ctx.now();
@@ -531,7 +559,8 @@ async function queueTaskFromConnection(ctx, args) {
     assigned_ai: clip(assignee.vendor, 80),
     assigned_connection: assignee.id,
     created_by_connection: ctx.actor.connection_id,
-    chain_depth: parentDepth + 1,
+    parent_task_id: parent ? parent.id : null,
+    chain_depth: chainDepth,
   });
   const task = commitTask(ctx, prepared);
   await addEntry(ctx, task, "request", request);
@@ -1157,7 +1186,7 @@ export async function shredSilo(ctx) {
   if (ctx.license) ctx.license.wrapped_data_key = null;
   setSetting(ctx.sql, "shred_progress", "key_dropped");
   if (ctx.blobs && ctx.blobs.deletePrefix) await ctx.blobs.deletePrefix(ctx.license.id + "/");
-  for (const table of ["tasks", "entries", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments"]) {
+  for (const table of ["tasks", "entries", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments", "connection_queue_attempts"]) {
     ctx.sql.run(`DELETE FROM ${table}`);
   }
   ctx.sql.run(`DELETE FROM settings WHERE key != 'shredded' AND key != 'license_id' AND key != 'shred_progress'`);

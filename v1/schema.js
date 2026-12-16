@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 export const TABLES = new Set([
   "tasks",
@@ -14,6 +14,7 @@ export const TABLES = new Set([
   "saved_queries",
   "attachments",
   "settings",
+  "connection_queue_attempts",
 ]);
 
 const V1 = [
@@ -195,6 +196,17 @@ const V7 = [
   `ALTER TABLE tasks ADD COLUMN assigned_connection TEXT`,
 ];
 
+// One row per connection queue attempt, including dedupe hits and rejections.
+// Created tasks are not the counter: a rejected attempt has no task row.
+const V8 = [
+  `CREATE TABLE connection_queue_attempts (
+    id TEXT PRIMARY KEY,
+    connection_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX idx_queue_attempts_conn_at ON connection_queue_attempts(connection_id, created_at DESC)`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
@@ -203,6 +215,7 @@ export const MIGRATIONS = [
   { version: 5, statements: V5 },
   { version: 6, statements: V6 },
   { version: 7, statements: V7 },
+  { version: 8, statements: V8 },
 ];
 
 export function ensureMeta(sql) {
