@@ -185,7 +185,7 @@ async function perform(ctx, tool, action, args) {
   }
   if (tool === "help" && action === "show") {
     return {
-      summary: "Tools: tasks (list, results, queue, claim, complete, archive, unarchive, rebalance, note), fleet (roster, onboard, deactivate, update, rotate), usage (board, mine, log), reports (save, load, style), setup, maintenance, help, kb. A connection key from onboard is shown once; rotate issues a new one. Old trigger phrases such as \"my tasks\", \"Agent\", \"quota board\", and \"health check\" are aliases.",
+      summary: "Tools: tasks (list, results, queue, claim, complete, archive, unarchive, rebalance, note), fleet (roster, onboard, deactivate, update, rotate), usage (board, mine, log), reports (save, load, style), setup, maintenance, help, kb. A connection key from onboard is shown once; rotate issues a new one. Old trigger phrases such as \"my tasks\", \"Agent\", \"quota board\", and \"health check\" are aliases. An owner key claims and completes for one AI when connection_id or that AI's name is passed. One active AI is the default for claim and complete. Listing that AI's tasks, or usage.mine, needs connection_id or the AI's name. Pass task_no as a number or #N.",
       link: queueLink(ctx),
     };
   }
@@ -199,6 +199,12 @@ async function perform(ctx, tool, action, args) {
 }
 
 async function performTasks(ctx, action, args) {
+  if (action === "claim" || action === "complete") {
+    await adoptOwnerConnection(ctx, args, { required: true, allowDefault: true });
+  }
+  if (action === "list") {
+    await adoptOwnerConnection(ctx, args, { required: false, allowDefault: false, explicitOnly: true });
+  }
   if (action === "list") return listTasks(ctx, args);
   if (action === "results") return resultTasks(ctx, args);
   if (action === "queue") return queueTask(ctx, args);
@@ -213,6 +219,10 @@ async function performTasks(ctx, action, args) {
 
 async function listTasks(ctx, args) {
   requireActor(ctx);
+  if (ctx.actor.on_behalf) {
+    await auditOnBehalf(ctx, "list");
+    return listConnectionTasks(ctx);
+  }
   if (ctx.actor.kind === "connection") return listConnectionTasks(ctx);
   const vendor = args.vendor || args.ai || null;
   const rows = ctx.sql.all(
@@ -352,10 +362,8 @@ async function queueTask(ctx, args) {
     };
   }
 
-  const assigned = args.assigned_ai || args.ai || args.vendor || null;
-  const prepared = await prepareTask(ctx, Object.assign({}, base, {
-    assigned_ai: assigned ? clip(assigned, 80) : null,
-  }));
+  const assignment = await ownerAssignment(ctx, args.assigned_ai || args.ai || args.vendor || null);
+  const prepared = await prepareTask(ctx, Object.assign({}, base, assignment));
   const task = commitTask(ctx, prepared);
   await addEntry(ctx, task, "request", request);
   return {
@@ -434,6 +442,22 @@ function rejectConnectionQueueFields(args) {
   }
 }
 
+// A display name stays in assigned_ai. Claim still matches that name the
+// way PR #14 does. A value that is an active connection id on this license
+// is stored as that connection: the vendor name plus the id.
+async function ownerAssignment(ctx, raw) {
+  const text = String(raw || "").trim();
+  if (!text) return { assigned_ai: null, assigned_connection: null };
+  const byId = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE id = ?`,
+    [text],
+  )[0];
+  if (byId && await connectionOnThisLicense(ctx, byId)) {
+    return { assigned_ai: clip(byId.vendor, 80), assigned_connection: byId.id };
+  }
+  return { assigned_ai: clip(text, 80), assigned_connection: null };
+}
+
 async function connectionOnThisLicense(ctx, row) {
   if (!row || row.status !== "active") return false;
   if (!ctx.shared || typeof ctx.shared.connectionForLicense !== "function") return false;
@@ -446,7 +470,7 @@ async function connectionOnThisLicense(ctx, row) {
 async function resolveAssignee(ctx, raw) {
   const text = String(raw || "").trim();
   if (!text) {
-    return { error: "assigned_ai must name an active connection on this license." };
+    return { error: "assigned_ai must name an active connection on this license.", reason: "missing" };
   }
   const byId = ctx.sql.all(
     `SELECT id, vendor, status FROM connections WHERE id = ?`,
@@ -454,7 +478,7 @@ async function resolveAssignee(ctx, raw) {
   )[0];
   if (byId) {
     if (await connectionOnThisLicense(ctx, byId)) return { assignee: byId };
-    return { error: "assigned_ai must be an active connection id on this license." };
+    return { error: "assigned_ai must be an active connection id on this license.", reason: "other_license" };
   }
   const named = ctx.sql.all(
     `SELECT id, vendor, status FROM connections WHERE lower(vendor) = lower(?) ORDER BY id`,
@@ -469,11 +493,172 @@ async function resolveAssignee(ctx, raw) {
   if (matches.length > 1) {
     return {
       error: '"' + text + '" matches more than one active connection. Active connections: ' + choices + ".",
+      reason: "ambiguous",
     };
   }
   return {
     error: 'No active connection named "' + text + '". Active connections: ' + choices + ".",
+    reason: "missing",
   };
+}
+
+function connectionSelector(args, explicitOnly) {
+  const source = args || {};
+  if (source.connection_id != null && String(source.connection_id).trim()) {
+    return { value: String(source.connection_id).trim(), strict: true };
+  }
+  if (source.name != null && String(source.name).trim()) {
+    return { value: String(source.name).trim(), strict: true };
+  }
+  if (explicitOnly) return null;
+  const vendor = source.vendor != null && String(source.vendor).trim()
+    ? String(source.vendor).trim()
+    : (source.ai != null && String(source.ai).trim() ? String(source.ai).trim() : "");
+  if (vendor) return { value: vendor, strict: false };
+  return null;
+}
+
+function behalfMessage(resolved, selector) {
+  const lead = "Pass connection_id, or use the AI's connection key.";
+  if (selector && selector.strict && resolved && resolved.reason === "other_license") {
+    return lead + " That connection is not on this license.";
+  }
+  if (resolved && resolved.error) return lead + " " + resolved.error;
+  return lead;
+}
+
+async function soleActiveConnection(ctx) {
+  const rows = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE status = 'active' ORDER BY id`,
+  );
+  const active = [];
+  for (const row of rows) {
+    if (await connectionOnThisLicense(ctx, row)) active.push(row);
+  }
+  return active.length === 1 ? active[0] : null;
+}
+
+// Owner keys have no connection id. Claim and complete can act as one
+// connection on this license, including the single-connection default.
+// List and usage.mine adopt only when connection_id or name is passed.
+// A connection key keeps its own id.
+async function adoptOwnerConnection(ctx, args, options) {
+  if (!ctx.actor || ctx.actor.kind !== "owner" || ctx.actor.on_behalf) return;
+  const opts = options || {};
+  const picked = connectionSelector(args, !!opts.explicitOnly);
+  let assignee = null;
+  if (picked) {
+    const resolved = await resolveAssignee(ctx, picked.value);
+    if (!resolved.assignee) {
+      if (!picked.strict && resolved.reason === "missing") return;
+      throw new SiloError("assignee_rejected", behalfMessage(resolved, picked));
+    }
+    assignee = resolved.assignee;
+  } else if (opts.allowDefault) {
+    assignee = await soleActiveConnection(ctx);
+  }
+  if (!assignee) {
+    if (opts.required) {
+      const choices = await activeConnectionChoices(ctx);
+      throw new SiloError(
+        "connection_required",
+        "Pass connection_id, or use the AI's connection key. Active connections: " + choices + ".",
+      );
+    }
+    return;
+  }
+  ctx.actor = {
+    kind: "owner",
+    connection_id: assignee.id,
+    vendor: assignee.vendor,
+    on_behalf: true,
+    on_behalf_of: assignee.id,
+  };
+}
+
+function actingFor(ctx) {
+  if (!ctx.actor || !ctx.actor.connection_id) return null;
+  if (ctx.actor.kind === "connection") {
+    return { id: ctx.actor.connection_id, vendor: ctx.actor.vendor || "", on_behalf: false };
+  }
+  if (ctx.actor.on_behalf) {
+    return { id: ctx.actor.connection_id, vendor: ctx.actor.vendor || "", on_behalf: true };
+  }
+  return null;
+}
+
+function onBehalfHistory(ctx, action) {
+  const vendor = ctx.actor.vendor || "AI";
+  return "actor=owner on_behalf_of=" + vendor + " (" + ctx.actor.connection_id + ") action=" + action;
+}
+
+async function auditOnBehalf(ctx, action) {
+  if (!ctx.actor || !ctx.actor.on_behalf) return;
+  if (!ctx.shared || typeof ctx.shared.audit !== "function") {
+    throw new SiloError("audit_unavailable", "The audit chain is not available.");
+  }
+  await ctx.shared.audit({
+    id: ulid(),
+    operator_name: "owner",
+    action: "tasks." + action,
+    target_ref: ctx.actor.on_behalf_of || ctx.actor.connection_id,
+    result: "on_behalf",
+    ip_hash: "",
+    created_at: ctx.now(),
+  });
+}
+
+async function finishOnBehalf(ctx, action, task, undo) {
+  if (!ctx.actor || !ctx.actor.on_behalf) return;
+  let entryId = null;
+  try {
+    if (task) entryId = await addEntry(ctx, task, "note", onBehalfHistory(ctx, action));
+    await auditOnBehalf(ctx, action);
+  } catch (err) {
+    if (entryId) ctx.sql.run(`DELETE FROM entries WHERE id = ?`, [entryId]);
+    if (undo) undo();
+    throw err;
+  }
+}
+
+async function connectionLabel(ctx, connectionId) {
+  if (!connectionId) return null;
+  const row = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE id = ?`,
+    [String(connectionId)],
+  )[0];
+  if (!row || !(await connectionOnThisLicense(ctx, row))) return null;
+  return { id: row.id, vendor: row.vendor || "AI" };
+}
+
+async function uniqueNamedConnection(ctx, vendor) {
+  const text = String(vendor || "").trim();
+  if (!text) return null;
+  const named = ctx.sql.all(
+    `SELECT id, vendor, status FROM connections WHERE lower(vendor) = lower(?) ORDER BY id`,
+    [text],
+  );
+  const matches = [];
+  for (const row of named) {
+    if (await connectionOnThisLicense(ctx, row)) matches.push(row);
+  }
+  return matches.length === 1 ? { id: matches[0].id, vendor: matches[0].vendor || "AI" } : null;
+}
+
+async function assigneePhrase(ctx, task) {
+  if (task.assigned_connection) {
+    const label = await connectionLabel(ctx, task.assigned_connection);
+    if (label) return label.vendor + " (" + label.id + ")";
+    return "";
+  }
+  const named = await uniqueNamedConnection(ctx, task.assigned_ai);
+  if (named) return named.vendor + " (" + named.id + ")";
+  return task.assigned_ai ? String(task.assigned_ai) : "";
+}
+
+async function claimerPhrase(ctx, connectionId) {
+  const label = await connectionLabel(ctx, connectionId);
+  return label ? label.vendor + " (" + label.id + ")" : "";
 }
 
 async function activeConnectionChoices(ctx) {
@@ -627,52 +812,122 @@ async function queueTaskFromConnection(ctx, args) {
   };
 }
 
-function claimTask(ctx, args) {
-  if (ctx.actor.kind !== "connection") throw new SiloError("connection_only", "A fleet connection claims tasks.");
+async function claimTask(ctx, args) {
+  const acting = actingFor(ctx);
+  if (!acting) {
+    throw new SiloError("connection_only", "Pass connection_id, or use the AI's connection key.");
+  }
   const task = requireTask(ctx, args);
-  if (task.status !== "inbox") throw new SiloError("not_claimable", "That task is not waiting to be claimed.");
+  if (task.status !== "inbox") throw new SiloError("not_claimable", await notClaimableMessage(ctx, task));
   if (task.needs_approval && !task.approved_at) throw new SiloError("needs_approval", "That task is waiting for approval.");
   if (task.assigned_connection) {
-    if (task.assigned_connection !== ctx.actor.connection_id) {
-      throw new SiloError("not_assigned", "That task is assigned to another AI.");
+    if (task.assigned_connection !== acting.id) {
+      throw new SiloError("not_assigned", await assignedElsewhereMessage(ctx, task));
     }
-  } else if (task.assigned_ai && task.assigned_ai.toLowerCase() !== String(ctx.actor.vendor || "").toLowerCase()) {
-    throw new SiloError("not_assigned", "That task is assigned to another AI.");
+  } else if (task.assigned_ai && task.assigned_ai.toLowerCase() !== String(acting.vendor || "").toLowerCase()) {
+    throw new SiloError("not_assigned", await assignedElsewhereMessage(ctx, task));
   }
   const now = ctx.now();
   const days = Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS);
+  const before = {
+    status: task.status,
+    assigned_ai: task.assigned_ai,
+    claimed_by_connection: task.claimed_by_connection,
+    claimed_at: task.claimed_at,
+    retrieved_at: task.retrieved_at,
+    started_at: task.started_at,
+    retain_until: task.retain_until,
+    assigned_connection: task.assigned_connection,
+  };
   const patch = {
     status: "working",
-    assigned_ai: task.assigned_ai || ctx.actor.vendor,
-    claimed_by_connection: ctx.actor.connection_id,
+    assigned_ai: task.assigned_ai || acting.vendor,
+    claimed_by_connection: acting.id,
     claimed_at: now,
     retrieved_at: now,
     started_at: now,
     retain_until: addDaysIso(now, days),
   };
   if (task.chain_depth != null && task.assigned_connection == null) {
-    patch.assigned_connection = ctx.actor.connection_id;
+    patch.assigned_connection = acting.id;
   }
   updateRow(ctx.sql, "tasks", task.id, patch);
   const updated = reload(ctx, task.id);
+  await finishOnBehalf(ctx, "claim", updated, () => {
+    updateRow(ctx.sql, "tasks", task.id, before);
+  });
   const from = sourceVendor(ctx, updated);
   const data = { task_no: updated.task_no, status: "working" };
   if (from) data.from_ai = from;
+  const summary = acting.on_behalf
+    ? "Claimed task " + updated.task_no + " on behalf of " + acting.vendor + " (" + acting.id + ")."
+    : "Claimed task " + updated.task_no + (from ? " from " + from : "") + ".";
   return {
-    summary: "Claimed task " + updated.task_no + (from ? " from " + from : "") + ".",
+    summary,
     link: taskLink(ctx, updated.task_no),
     data,
     task: updated,
-    write: { stage: "claim", status: "working", task_category: updated.category, vendor: ctx.actor.vendor },
+    write: { stage: "claim", status: "working", task_category: updated.category, vendor: acting.vendor },
   };
+}
+
+async function notClaimableMessage(ctx, task) {
+  const status = task.status || "unknown";
+  if (status === "working") {
+    const who = await claimerPhrase(ctx, task.claimed_by_connection);
+    const claimed = who ? "already claimed by " + who : "already claimed";
+    return "That task is not waiting to be claimed. It is working, " + claimed + ". That AI can complete it, or the owner can complete it on that AI's behalf.";
+  }
+  if (status === "done") {
+    return await alreadyCompleteMessage(ctx, task);
+  }
+  if (status === "archived") {
+    return "That task is not waiting to be claimed. It is archived. The owner can unarchive it.";
+  }
+  if (status === "needs_approval") {
+    return "That task is not waiting to be claimed. It is needs_approval. The owner approves it before anyone claims it.";
+  }
+  if (status === "scheduled") {
+    return "That task is not waiting to be claimed. It is scheduled. It enters the inbox at its next run.";
+  }
+  if (status === "expired") {
+    return "That task is not waiting to be claimed. It is expired. Queue a new task.";
+  }
+  return "That task is not waiting to be claimed. It is " + status + ".";
+}
+
+async function alreadyCompleteMessage(ctx, task) {
+  const who = await claimerPhrase(ctx, task.claimed_by_connection);
+  const by = who ? " by " + who : "";
+  const when = task.completed_at ? " at " + task.completed_at : "";
+  return "That task is already complete" + by + when + ". Read the result, or queue a new task.";
+}
+
+async function assignedElsewhereMessage(ctx, task) {
+  const who = await assigneePhrase(ctx, task);
+  const named = who ? ", " + who : "";
+  return "That task is assigned to another AI" + named + ". Only that AI or the owner on its behalf can claim it.";
+}
+
+async function claimedByOtherMessage(ctx, task) {
+  const who = await claimerPhrase(ctx, task.claimed_by_connection);
+  const named = who ? ": " + who : "";
+  return "Another connection claimed that task" + named + ". That AI can complete it, or the owner can complete it on that AI's behalf.";
 }
 
 async function completeTask(ctx, args) {
   complexityPatch(args);
   const task = requireTask(ctx, args);
-  if (task.status !== "working") throw new SiloError("not_working", "Claim the task before completing it.");
-  if (ctx.actor.kind === "connection" && task.claimed_by_connection !== ctx.actor.connection_id) {
-    throw new SiloError("not_assigned", "Another connection claimed that task.");
+  const acting = actingFor(ctx);
+  if (task.status === "done") throw new SiloError("already_complete", await alreadyCompleteMessage(ctx, task));
+  if (task.status !== "working") {
+    throw new SiloError("not_working", "Claim the task before completing it. It is " + (task.status || "unknown") + ".");
+  }
+  if (acting && task.claimed_by_connection && task.claimed_by_connection !== acting.id) {
+    throw new SiloError("not_assigned", await claimedByOtherMessage(ctx, task));
+  }
+  if (acting && !task.claimed_by_connection) {
+    throw new SiloError("not_working", "Claim the task before completing it. It is working and not claimed yet.");
   }
   const stored = await storeResult(ctx, task, requiredText(args.result_md, "result_required", "A result is required."));
   const files = await storeAttachments(ctx, task, null, args.attachments);
@@ -705,8 +960,20 @@ async function completeTask(ctx, args) {
   }
   updateRow(ctx.sql, "tasks", task.id, patch);
   const updated = reload(ctx, task.id);
+  await finishOnBehalf(ctx, "complete", updated, () => {
+    ctx.sql.run(`DELETE FROM entries WHERE id = ?`, [entryId]);
+    updateRow(ctx.sql, "tasks", task.id, {
+      status: task.status,
+      result_md: task.result_md,
+      result_r2_key: task.result_r2_key,
+      result_len: task.result_len,
+      completed_at: task.completed_at,
+      work_ms: task.work_ms,
+    });
+  });
+  const behalf = acting && acting.on_behalf ? " on behalf of " + acting.vendor + " (" + acting.id + ")" : "";
   return {
-    summary: "Completed task " + updated.task_no + ".",
+    summary: "Completed task " + updated.task_no + behalf + ".",
     link: taskLink(ctx, updated.task_no),
     data: { task_no: updated.task_no, status: "done", result_r2_key: updated.result_r2_key || null },
     task: updated,
@@ -1004,7 +1271,7 @@ async function updateConnection(ctx, args) {
   };
 }
 
-function performUsage(ctx, action, args) {
+async function performUsage(ctx, action, args) {
   if (action === "board") return usageBoard(ctx);
   if (action === "mine") return usageMine(ctx, args);
   if (action === "log") return usageLog(ctx, args);
@@ -1027,11 +1294,15 @@ function usageBoard(ctx) {
   };
 }
 
-function usageMine(ctx, args) {
-  const row = ctx.actor.kind === "connection"
-    ? ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [ctx.actor.connection_id])[0]
-    : requireConnection(ctx, args);
-  if (!row) throw new SiloError("not_found", "No connection.");
+async function usageMine(ctx, args) {
+  if (!ctx.actor || (ctx.actor.kind !== "connection" && !ctx.actor.on_behalf)) {
+    await adoptOwnerConnection(ctx, args, { required: true, allowDefault: false, explicitOnly: true });
+  }
+  const acting = actingFor(ctx);
+  const row = acting
+    ? ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [acting.id])[0]
+    : null;
+  if (!row) throw new SiloError("not_found", "Pass connection_id, or use the AI's connection key.");
   const view = usageView(ctx, row);
   return {
     summary: row.vendor + " " + view.pctLabel + " as of " + view.asOfLabel + (view.resets_at ? ", resets " + view.resets_at : "") + " " + view.dot,
@@ -1705,13 +1976,31 @@ function requireActor(ctx) {
   }
 }
 
-function requireTask(ctx, args) {
-  let rows = [];
-  if (args.task_id) rows = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [String(args.task_id)]);
-  else if (args.task_no != null && args.task_no !== "") {
-    rows = ctx.sql.all(`SELECT * FROM tasks WHERE task_no = ?`, [Number(args.task_no)]);
+function taskLookup(args) {
+  const source = args || {};
+  for (const field of ["task_no", "task", "id", "task_id"]) {
+    if (source[field] == null || source[field] === "") continue;
+    const text = String(source[field]).trim();
+    if (!text) continue;
+    const hashed = text.match(/^#(\d+)$/);
+    if (hashed) return { task_no: Number(hashed[1]) };
+    if (/^\d+$/.test(text)) return { task_no: Number(text) };
+    return { task_id: text };
   }
-  if (!rows[0]) throw new SiloError("not_found", "No task with that id.");
+  return null;
+}
+
+function requireTask(ctx, args) {
+  const ref = taskLookup(args);
+  let rows = [];
+  if (ref && ref.task_id) rows = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [ref.task_id]);
+  else if (ref && ref.task_no != null) rows = ctx.sql.all(`SELECT * FROM tasks WHERE task_no = ?`, [ref.task_no]);
+  if (!rows[0]) {
+    throw new SiloError(
+      "not_found",
+      "No task with that task_no. Pass task_no, \"#N\", or id. List tasks to see what is open.",
+    );
+  }
   return rows[0];
 }
 
