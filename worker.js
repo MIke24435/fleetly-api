@@ -1997,6 +1997,9 @@ async function handleSubscriptionCreated(obj, env, testMode) {
   const scheduleId = stripeId(obj.schedule);
   const loaded = match.loaded;
   const record = loaded.record;
+  // A replay after a revoke, dispute, or deactivation must not write the
+  // license or mark it active again. Active keys still take the path below.
+  if (!isActiveLicense(record)) return json({ ok: true });
   if (obj.id) record.stripe_subscription = stripeId(obj.id);
   if (obj.id && env.LICENSES) {
     await env.LICENSES.put(prefix + "stripe-subscription:" + stripeId(obj.id),
@@ -2055,7 +2058,9 @@ async function handleSubscriptionUpdated(obj, env, testMode) {
   if (loaded && (obj.status === "past_due" || obj.status === "unpaid")) {
     // Same plan change as cancellation, including buyers who only ever
     // bought the membership. Whether that honeymoon is right is an owner
-    // pricing decision.
+    // pricing decision. A non-active key is left unchanged: this branch
+    // used to set status back to active.
+    if (!isActiveLicense(loaded.record)) return json({ ok: true });
     if (loaded.record.plan !== "template") {
       loaded.record.plan = "template";
       loaded.record.status = "active";
@@ -2072,6 +2077,7 @@ async function handleSubscriptionUpdated(obj, env, testMode) {
     return json({ ok: true, membership_dropped: true, status: obj.status });
   }
   if (loaded && (obj.status === "active" || obj.status === "trialing") && loaded.record.plan !== "membership") {
+    if (!isActiveLicense(loaded.record)) return json({ ok: true });
     loaded.record.plan = "membership";
     loaded.record.status = "active";
     await markLicenseActive(env, loaded.key);

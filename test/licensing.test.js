@@ -1227,6 +1227,78 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.match(emails[0].subject, /Updates & Support is cancelled/);
   });
 
+  it("does not reactivate a revoked, disputed, or deactivated license when subscription events are replayed", async () => {
+    const kv = memoryKv();
+    const emails = [];
+    const env = testEnv(kv, {
+      fetch: async (url, init) => {
+        if (String(url).includes("api.resend.com")) emails.push(JSON.parse(init.body));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const licenses = [
+      { status: "revoked", key: "FL-REPLAY-REV1", revoke_reason: "full refund of template purchase", revoked_at: "2026-12-01" },
+      { status: "disputed", key: "FL-REPLAY-DIS1", dispute_reason: "fraudulent", disputed_at: "2026-12-02T00:00:00.000Z" },
+      { status: "deactivated", key: "FL-REPLAY-DEA1", deactivate_reason: "rotated", deactivated_at: "2026-12-03" },
+    ];
+    const replays = [
+      {
+        name: "created",
+        type: "customer.subscription.created",
+        plan: "template",
+        object: (id) => ({ id: id, customer: "cus_" + id, schedule: "sched_" + id, status: "active" }),
+      },
+      {
+        name: "past_due",
+        type: "customer.subscription.updated",
+        plan: "membership",
+        object: (id) => ({ id: id, customer: "cus_" + id, status: "past_due" }),
+      },
+      {
+        name: "active",
+        type: "customer.subscription.updated",
+        plan: "template",
+        object: (id) => ({ id: id, customer: "cus_" + id, status: "active" }),
+      },
+    ];
+    for (const lic of licenses) {
+      for (const replay of replays) {
+        const id = "sub_" + replay.name + "_" + lic.status;
+        await kv.put("license:" + lic.key + replay.name, JSON.stringify(activeRecord(Object.assign({
+          email: lic.status + "@example.com",
+          plan: replay.plan,
+          stripe_customer: "cus_" + id,
+          stripe_subscription: id,
+          stripe_subscription_schedule: "sched_" + id,
+          status: lic.status,
+        }, lic))));
+        await kv.put("stripe-subscription:" + id, JSON.stringify({ key: lic.key + replay.name, product: "membership" }));
+        await kv.put("stripe-schedule:sched_" + id, JSON.stringify({ key: lic.key + replay.name, product: "membership" }));
+      }
+    }
+    for (const lic of licenses) {
+      for (const replay of replays) {
+        const id = "sub_" + replay.name + "_" + lic.status;
+        const storage = "license:" + lic.key + replay.name;
+        const before = await kv.get(storage);
+        const mapBefore = await kv.get("stripe-subscription:" + id);
+        const res = await postWebhook(env, {
+          id: "evt_" + replay.name + "_" + lic.status,
+          livemode: true,
+          type: replay.type,
+          data: { object: replay.object(id) },
+        }, LIVE_SECRET);
+        assert.equal(res.status, 200, replay.name + " " + lic.status);
+        assert.equal(await kv.get(storage), before, replay.name + " " + lic.status);
+        assert.equal(await kv.get("stripe-subscription:" + id), mapBefore, replay.name + " " + lic.status);
+        const rec = await kv.get(storage, "json");
+        assert.equal(rec.status, lic.status, replay.name + " " + lic.status);
+        assert.equal(rec.plan, replay.plan, replay.name + " " + lic.status);
+      }
+    }
+    assert.equal(emails.length, 0);
+  });
+
   it("keeps test licenses in their own namespace and requires the test signing secret", async () => {
     const kv = memoryKv();
     await kv.put("license:FL-LIVE0-LIVE", JSON.stringify(activeRecord({ email: "buyer@example.com" })));
