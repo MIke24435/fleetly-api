@@ -1908,7 +1908,9 @@ async function handleChargeRefunded(obj, env, testMode, event) {
   }
   if (decision.action === "drop_membership") {
     record.plan = "template";
-    if (record.status !== "revoked" && record.status !== "disputed") record.status = "active";
+    // A membership refund ends Updates & Support. It must not turn a
+    // revoked, disputed, or deactivated key back on.
+    if (isActiveLicense(record)) record.status = "active";
     await env.LICENSES.put(storageKey, JSON.stringify(record));
     return json({ ok: true, membership_dropped: true, test: !!testMode });
   }

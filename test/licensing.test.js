@@ -656,6 +656,42 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.equal(dropped.purchased, "2026-03-03");
   });
 
+  it("keeps a deactivated license deactivated when a membership refund drops the plan", async () => {
+    const kv = memoryKv();
+    const key = "FL-DEACT-MEM1";
+    await kv.put("license:" + key, JSON.stringify(activeRecord({
+      status: "deactivated",
+      plan: "membership",
+      purchased: "2026-03-03",
+      stripe_customer: "cus_deact_mem",
+      deactivate_reason: "rotated",
+      deactivated_at: "2026-12-03",
+      owns_template: true,
+    })));
+    await kv.put("license-customer:cus_deact_mem", key);
+    await kv.put("stripe-payment:pi_deact_mem", JSON.stringify({ key: key, product: "membership" }));
+    const env = testEnv(kv, { fetch: async () => new Response("{}", { status: 200 }) });
+    const refund = await postWebhook(env, {
+      id: "evt_deact_mem",
+      livemode: true,
+      type: "charge.refunded",
+      data: { object: {
+        payment_intent: "pi_deact_mem",
+        customer: "cus_deact_mem",
+        amount: 800,
+        amount_refunded: 800,
+        refunded: true,
+      } },
+    }, LIVE_SECRET);
+    assert.equal((await refund.json()).membership_dropped, true);
+    const rec = await kv.get("license:" + key, "json");
+    assert.equal(rec.status, "deactivated");
+    assert.equal(rec.plan, "template");
+    assert.equal(rec.deactivate_reason, "rotated");
+    assert.equal(rec.deactivated_at, "2026-12-03");
+    assert.equal(rec.purchased, "2026-03-03");
+  });
+
   it("grants the template on a subscription-mode $49 checkout and revokes on a full refund", async () => {
     const kv = memoryKv();
     const env = testEnv(kv, { fetch: async () => new Response("{}", { status: 200 }) });
