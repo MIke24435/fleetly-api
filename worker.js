@@ -1104,7 +1104,7 @@ async function stripeApi(env, testMode, method, path, params, headers) {
     const err = data && data.error || {};
     const code = err.code || ("stripe_" + res.status);
     const msg = err.message || code;
-    return { ok: false, error: msg, code: code, status: res.status };
+    return { ok: false, error: msg, code: code, type: err.type || "", status: res.status };
   }
   return { ok: true, data: data };
 }
@@ -1171,15 +1171,80 @@ async function cancelUpdatesSchedule(env, testMode, scheduleId) {
   return { ok: true };
 }
 
+function scheduleStatusSettled(status) {
+  return status === "released" || status === "completed";
+}
+
+// Stripe's message for a schedule that end_behavior already released, or
+// that an earlier release call released before this handler saved state.
+// "could not be released" does not match: that one is a real failure.
+function releaseErrorMeansSettled(message) {
+  const msg = String(message || "");
+  return /`released`|already released|has been released|in the released state/i.test(msg);
+}
+
 // Release a subscription schedule so its subscription becomes a
 // standalone subscription the buyer can cancel in the Customer Portal.
-// Best-effort: returns { ok, error? }. Never throws.
+// Best-effort: returns { ok, error?, code?, type?, already?, missing?, notAttached? }.
+// Never throws. No Idempotency-Key: Stripe caches a failed response under
+// that key for 24 hours, which would freeze a transient failure. A second
+// POST after a release that already landed is recognized from the error
+// text and treated as settled.
 async function releaseUpdatesSchedule(env, testMode, scheduleId) {
-  if (!scheduleId) return { ok: false, error: "no_schedule" };
+  if (!scheduleId) {
+    return { ok: false, error: "no_schedule", code: "no_schedule", type: "invalid_request_error", missing: true };
+  }
+  const current = await stripeApi(env, testMode, "GET",
+    "/v1/subscription_schedules/" + encodeURIComponent(scheduleId));
+  if (current.ok && current.data && scheduleStatusSettled(current.data.status)) {
+    return { ok: true, already: true };
+  }
+  if (!current.ok && (current.status === 404 || current.code === "resource_missing")) {
+    return {
+      ok: false,
+      missing: true,
+      error: current.error || "no_schedule",
+      code: current.code || "resource_missing",
+      type: current.type || "invalid_request_error",
+    };
+  }
+  // Releasing a schedule that has not started drops the future subscription.
+  // Leave it for a later event once Stripe has attached it.
+  if (current.ok && current.data && current.data.status === "not_started") {
+    return {
+      ok: false,
+      notAttached: true,
+      error: "schedule_not_attached",
+      code: "schedule_not_attached",
+      type: "invalid_request_error",
+    };
+  }
   const res = await stripeApi(env, testMode, "POST",
     "/v1/subscription_schedules/" + encodeURIComponent(scheduleId) + "/release");
-  if (!res.ok) return { ok: false, error: res.error || "schedule_release_failed" };
-  return { ok: true };
+  if (res.ok) return { ok: true };
+  if (releaseErrorMeansSettled(res.error) || (res.data && scheduleStatusSettled(res.data.status))) {
+    return { ok: true, already: true };
+  }
+  return {
+    ok: false,
+    error: res.error || "schedule_release_failed",
+    code: res.code || "",
+    type: res.type || "",
+    status: res.status,
+  };
+}
+
+function logScheduleReleaseFailure(eventId, scheduleId, failure) {
+  try {
+    console.error(JSON.stringify({
+      event: "updates_schedule_release_error",
+      id: eventId || "",
+      schedule: scheduleId || "",
+      type: (failure && failure.type) || "",
+      code: (failure && failure.code) || "",
+      message: (failure && failure.error) || "",
+    }));
+  } catch (e) { /* logging must not break the webhook */ }
 }
 
 async function claimStripeEvent(env, eventId, testMode) {
@@ -1984,7 +2049,7 @@ async function matchSubscriptionLicense(obj, env, testMode) {
   return { unmatched: true };
 }
 
-async function handleSubscriptionCreated(obj, env, testMode) {
+async function handleSubscriptionCreated(obj, env, testMode, event) {
   const match = await matchSubscriptionLicense(obj, env, testMode);
   if (match.refusal) return json({ ok: true, ignored: "region_refusal" });
   if (!match.loaded) {
@@ -1996,7 +2061,6 @@ async function handleSubscriptionCreated(obj, env, testMode) {
     return json({ ok: true, ignored: "subscription.created_no_license" });
   }
   const prefix = nsPrefix(testMode);
-  const scheduleId = stripeId(obj.schedule);
   const loaded = match.loaded;
   const record = loaded.record;
   // A replay after a revoke, dispute, or deactivation must not write the
@@ -2010,20 +2074,23 @@ async function handleSubscriptionCreated(obj, env, testMode) {
   record.plan = "membership";
   record.status = "active";
   await markLicenseActive(env, loaded.key);
-  if (scheduleId && record.stripe_subscription_schedule === scheduleId && !record.updates_schedule_released) {
-    const released = await releaseUpdatesSchedule(env, testMode, scheduleId);
+  // Release only this license's own schedule. A payload with no schedule
+  // id still checks the id stored at checkout: a test-clock renewal often
+  // delivers subscription.created after end_behavior has already released
+  // it, and the subscription field is then empty.
+  const scheduleOnEvent = stripeId(obj.schedule);
+  const storedSchedule = record.stripe_subscription_schedule || "";
+  let releaseId = "";
+  if (scheduleOnEvent && storedSchedule === scheduleOnEvent) releaseId = scheduleOnEvent;
+  else if (!scheduleOnEvent && storedSchedule) releaseId = storedSchedule;
+  if (releaseId && !record.updates_schedule_released) {
+    const released = await releaseUpdatesSchedule(env, testMode, releaseId);
     if (released.ok) {
       record.updates_schedule_released = true;
+      delete record.updates_schedule_release_error;
     } else {
-      // Item 2 (Task #217): a failed release returns non-2xx so Stripe
-      // retries the event — the old code recorded the error and returned
-      // 200, so a release that failed during a test-clock advance was
-      // never retried. The record is saved first so the error is kept
-      // for ops; the webhook releases the event claim on non-2xx, so
-      // the retry is processed instead of being deduped.
-      record.updates_schedule_release_error = released.error;
-      if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
-      return json({ ok: false, error: "schedule_release_failed", detail: released.error }, 500);
+      record.updates_schedule_release_error = released.error || "schedule_release_failed";
+      logScheduleReleaseFailure(event && event.id, releaseId, released);
     }
   }
   if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
@@ -2132,7 +2199,7 @@ async function dispatchStripeEvent(event, env, testMode) {
   if (type === "checkout.session.completed") return handleCheckoutCompleted(obj, env, testMode);
   if (type === "charge.refunded") return handleChargeRefunded(obj, env, testMode, event);
   if (type === "charge.dispute.created") return handleDisputeCreated(obj, env, testMode, event);
-  if (type === "customer.subscription.created") return handleSubscriptionCreated(obj, env, testMode);
+  if (type === "customer.subscription.created") return handleSubscriptionCreated(obj, env, testMode, event);
   if (type === "customer.subscription.updated") return handleSubscriptionUpdated(obj, env, testMode);
   if (type === "customer.subscription.deleted") return handleSubscriptionDeleted(obj, env, testMode);
   return json({ ok: true, ignored: type });

@@ -1620,11 +1620,12 @@ describe("licensing hardening", { concurrency: false }, () => {
     assert.ok(startedHtml.includes("Customer Portal"));
   });
 
-  it("returns non-2xx when the schedule release fails, and the retry releases it", async () => {
-    // Item 2: a failed release must not be swallowed with 200 — Stripe
-    // retries the event, and the retry must be processed, not deduped.
+  it("records a schedule release failure, alerts, and acks so Stripe does not retry forever", async () => {
     const kv = memoryKv();
     const stripeCalls = [];
+    const errors = [];
+    const orig = console.error;
+    console.error = (line) => errors.push(String(line));
     let releaseFails = true;
     const env = testEnv(kv, {
       STRIPE_SECRET_KEY_TEST: "sk_test_fake",
@@ -1640,8 +1641,19 @@ describe("licensing hardening", { concurrency: false }, () => {
             return new Response(JSON.stringify({ id: "pm_test_card", customer: "cus_test" }), { status: 200 });
           }
           if (u.includes("/release")) {
-            if (releaseFails) return new Response(JSON.stringify({ error: { message: "No such subscription_schedule: 'sub_sched_test_1'" } }), { status: 404 });
+            if (releaseFails) {
+              return new Response(JSON.stringify({
+                error: {
+                  type: "invalid_request_error",
+                  code: "subscription_schedule_not_releasable",
+                  message: "The schedule is not active yet.",
+                },
+              }), { status: 400 });
+            }
             return new Response(JSON.stringify({ id: "sub_sched_test_1", status: "released" }), { status: 200 });
+          }
+          if (u.includes("/v1/subscription_schedules/sub_sched_test_1")) {
+            return new Response(JSON.stringify({ id: "sub_sched_test_1", status: "active" }), { status: 200 });
           }
           if (u.includes("/v1/subscription_schedules")) {
             return new Response(JSON.stringify({ id: "sub_sched_test_1" }), { status: 200 });
@@ -1651,11 +1663,167 @@ describe("licensing hardening", { concurrency: false }, () => {
         return new Response("{}", { status: 200 });
       },
     });
+    try {
+      const first = await postWebhook(env, testCheckoutEvent(), TEST_SECRET);
+      assert.equal((await first.json()).updates_schedule.created, true);
+      const key = await kv.get("test:license-email:buyer@example.com");
+      const subEvent = {
+        id: "evt_test_sub_created_retry",
+        livemode: false,
+        type: "customer.subscription.created",
+        data: { object: {
+          id: "sub_8_test",
+          customer: "cus_test",
+          schedule: "sub_sched_test_1",
+          status: "active",
+        } },
+      };
+      const failed = await postWebhook(env, subEvent, TEST_SECRET);
+      assert.equal(failed.status, 200);
+      const failedBody = await failed.json();
+      assert.equal(failedBody.subscription_created, true);
+      assert.equal(failedBody.schedule_released, false);
+      const rec = await kv.get("test:license:" + key, "json");
+      assert.equal(rec.status, "active");
+      assert.equal(rec.plan, "membership");
+      assert.equal(rec.stripe_subscription, "sub_8_test");
+      assert.equal(rec.updates_schedule_released, false);
+      assert.equal(rec.updates_schedule_release_error, "The schedule is not active yet.");
+      assert.equal(await kv.get("test:stripe-event:evt_test_sub_created_retry"), "done");
+      assert.equal(errors.length, 1);
+      const alert = JSON.parse(errors[0]);
+      assert.equal(alert.event, "updates_schedule_release_error");
+      assert.equal(alert.id, "evt_test_sub_created_retry");
+      assert.equal(alert.schedule, "sub_sched_test_1");
+      assert.equal(alert.type, "invalid_request_error");
+      assert.equal(alert.code, "subscription_schedule_not_releasable");
+      assert.equal(alert.message, "The schedule is not active yet.");
+      assert.equal(errors[0].includes(key), false);
+      // The failure is saved, so a later created event can release it.
+      // The same event id is not run again.
+      releaseFails = false;
+      const replay = await postWebhook(env, subEvent, TEST_SECRET);
+      assert.equal((await replay.json()).deduped, true);
+      assert.equal((await kv.get("test:license:" + key, "json")).updates_schedule_released, false);
+      const again = await postWebhook(env, Object.assign({}, subEvent, { id: "evt_test_sub_created_again" }), TEST_SECRET);
+      assert.equal(again.status, 200);
+      assert.equal((await again.json()).schedule_released, true);
+      const after = await kv.get("test:license:" + key, "json");
+      assert.equal(after.updates_schedule_released, true);
+      assert.equal(after.updates_schedule_release_error, undefined);
+    } finally {
+      console.error = orig;
+    }
+  });
+
+  it("treats a schedule Stripe already released as released", async () => {
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const key = "FL-RELSD-DONE";
+    await kv.put("test:license:" + key, JSON.stringify(activeRecord({
+      status: "active",
+      plan: "membership",
+      stripe_customer: "cus_rel",
+      stripe_subscription_schedule: "sub_sched_done",
+      test: true,
+    })));
+    await kv.put("test:stripe-schedule:sub_sched_done", JSON.stringify({ key: key, product: "membership" }));
+    const env = testEnv(kv, {
+      fetch: async (url) => {
+        const u = String(url);
+        stripeCalls.push(u);
+        if (u.includes("/release")) {
+          return new Response(JSON.stringify({
+            error: {
+              type: "invalid_request_error",
+              code: "subscription_schedule_invalid",
+              message: "You cannot release a subscription schedule that is currently in the `released` state. It must be in `not_started, active` state.",
+            },
+          }), { status: 400 });
+        }
+        if (u.includes("/v1/subscription_schedules/sub_sched_done")) {
+          return new Response(JSON.stringify({ id: "sub_sched_done", status: "active" }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      },
+    });
+    const res = await postWebhook(env, {
+      id: "evt_already_released",
+      livemode: false,
+      type: "customer.subscription.created",
+      data: { object: { id: "sub_rel", customer: "cus_rel", schedule: "sub_sched_done", status: "active" } },
+    }, TEST_SECRET);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).schedule_released, true);
+    const rec = await kv.get("test:license:" + key, "json");
+    assert.equal(rec.updates_schedule_released, true);
+    assert.equal(rec.updates_schedule_release_error, undefined);
+    assert.equal(rec.status, "active");
+    assert.equal(stripeCalls.some(u => u.includes("/release")), true);
+  });
+
+  it("acks a missing schedule without retrying the webhook", async () => {
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const errors = [];
+    const orig = console.error;
+    console.error = (line) => errors.push(String(line));
+    const key = "FL-NOSCH-EDUL";
+    await kv.put("test:license:" + key, JSON.stringify(activeRecord({
+      status: "active",
+      plan: "template",
+      stripe_customer: "cus_nosched",
+      stripe_subscription_schedule: "sub_sched_gone",
+      test: true,
+    })));
+    await kv.put("test:stripe-schedule:sub_sched_gone", JSON.stringify({ key: key, product: "membership" }));
+    const env = testEnv(kv, {
+      fetch: async (url) => {
+        const u = String(url);
+        stripeCalls.push({ method: "GET", url: u });
+        return new Response(JSON.stringify({
+          error: { type: "invalid_request_error", code: "resource_missing", message: "No such subscription_schedule: 'sub_sched_gone'" },
+        }), { status: 404 });
+      },
+    });
+    try {
+      const res = await postWebhook(env, {
+        id: "evt_missing_schedule",
+        livemode: false,
+        type: "customer.subscription.created",
+        data: { object: { id: "sub_nosched", customer: "cus_nosched", schedule: "sub_sched_gone", status: "active" } },
+      }, TEST_SECRET);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.subscription_created, true);
+      assert.equal(body.schedule_released, false);
+      const rec = await kv.get("test:license:" + key, "json");
+      assert.equal(rec.stripe_subscription, "sub_nosched");
+      assert.equal(rec.plan, "membership");
+      assert.equal(rec.status, "active");
+      assert.equal(rec.updates_schedule_released, undefined);
+      assert.equal(rec.updates_schedule_release_error, "No such subscription_schedule: 'sub_sched_gone'");
+      assert.equal(stripeCalls.some(c => c.url.includes("/release")), false);
+      assert.equal(await kv.get("test:stripe-event:evt_missing_schedule"), "done");
+      assert.equal(errors.length, 1);
+      const alert = JSON.parse(errors[0]);
+      assert.equal(alert.code, "resource_missing");
+      assert.equal(alert.schedule, "sub_sched_gone");
+      assert.equal(errors[0].includes(key), false);
+    } finally {
+      console.error = orig;
+    }
+  });
+
+  it("does not release twice when customer.subscription.created is replayed", async () => {
+    const kv = memoryKv();
+    const stripeCalls = [];
+    const env = stripeTestEnv(kv, stripeCalls);
     const first = await postWebhook(env, testCheckoutEvent(), TEST_SECRET);
     assert.equal((await first.json()).updates_schedule.created, true);
     const key = await kv.get("test:license-email:buyer@example.com");
-    const subEvent = {
-      id: "evt_test_sub_created_retry",
+    const event = {
+      id: "evt_test_sub_created_replay",
       livemode: false,
       type: "customer.subscription.created",
       data: { object: {
@@ -1665,22 +1833,16 @@ describe("licensing hardening", { concurrency: false }, () => {
         status: "active",
       } },
     };
-    const failed = await postWebhook(env, subEvent, TEST_SECRET);
-    assert.equal(failed.status, 500);
-    assert.equal((await failed.json()).error, "schedule_release_failed");
+    const created = await postWebhook(env, event, TEST_SECRET);
+    assert.equal((await created.json()).schedule_released, true);
+    const releases = () => stripeCalls.filter(c => c.method === "POST" && c.url.includes("/release"));
+    assert.equal(releases().length, 1);
+    const replay = await postWebhook(env, event, TEST_SECRET);
+    assert.equal((await replay.json()).deduped, true);
+    assert.equal(releases().length, 1);
     const rec = await kv.get("test:license:" + key, "json");
-    assert.equal(rec.updates_schedule_released, false);
-    assert.ok(rec.updates_schedule_release_error);
-    assert.equal(await kv.get("test:stripe-event:evt_test_sub_created_retry"), "failed");
-    // Stripe retries the same event: it must be processed, not deduped.
-    releaseFails = false;
-    const retried = await postWebhook(env, subEvent, TEST_SECRET);
-    assert.equal(retried.status, 200);
-    const retriedBody = await retried.json();
-    assert.equal(retriedBody.subscription_created, true);
-    assert.equal(retriedBody.schedule_released, true);
-    assert.equal((await kv.get("test:license:" + key, "json")).updates_schedule_released, true);
-    assert.equal(await kv.get("test:stripe-event:evt_test_sub_created_retry"), "done");
+    assert.equal(rec.updates_schedule_released, true);
+    assert.equal(rec.status, "active");
   });
 
   it("records a dispute that arrives before the checkout mapping, and a later event revokes it", async () => {
