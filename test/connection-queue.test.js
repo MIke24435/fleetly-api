@@ -523,6 +523,88 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     assert.equal(followRow.chain_parent_id, hop.id);
   });
 
+  it("pins a chain task with no connection when that connection claims it", async () => {
+    const { env, silos } = await makeEnv();
+    const owner = await register(env, KEY);
+    const claudeKey = await onboard(env, "Claude");
+    const museKey = await onboard(env, "Muse");
+    const ids = rowsByVendor(silos, owner.body.license_id);
+    const claudeId = ids.get("Claude")[0].id;
+    const museId = ids.get("Muse")[0].id;
+    const sql = sqlOf(silos, owner.body.license_id);
+    const queued = await mcp(env, claudeKey, "tasks", {
+      action: "queue",
+      request: "Unpinned chain hop",
+      assigned_ai: museId,
+    });
+    assert.equal(queued.isError, false, queued.text);
+    sql.run(`UPDATE tasks SET assigned_connection = NULL WHERE task_no = 1`);
+    const claimed = await mcp(env, museKey, "tasks", { action: "claim", task_no: 1 });
+    assert.equal(claimed.isError, false, claimed.text);
+    const pinned = sql.all(
+      `SELECT assigned_connection, chain_depth FROM tasks WHERE task_no = 1`,
+    )[0];
+    assert.equal(pinned.assigned_connection, museId);
+    assert.equal(Number(pinned.chain_depth), 1);
+    const follow = await mcp(env, museKey, "tasks", {
+      action: "queue",
+      request: "Continues from the claimed hop",
+      assigned_ai: claudeId,
+    });
+    assert.equal(follow.isError, false, follow.text);
+    const next = sql.all(`SELECT chain_depth, chain_parent_id, id FROM tasks WHERE task_no = 1`)[0];
+    const child = sql.all(`SELECT chain_depth, chain_parent_id FROM tasks WHERE task_no = 2`)[0];
+    assert.equal(Number(child.chain_depth), 2);
+    assert.equal(child.chain_parent_id, next.id);
+    const ownerQueued = await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Owner task stays unpinned",
+      assigned_ai: "Muse",
+    });
+    assert.equal(ownerQueued.isError, false, ownerQueued.text);
+    const ownerClaim = await mcp(env, museKey, "tasks", { action: "claim", task_no: 3 });
+    assert.equal(ownerClaim.isError, false, ownerClaim.text);
+    const ownerRow = sql.all(
+      `SELECT chain_depth, assigned_connection FROM tasks WHERE task_no = 3`,
+    )[0];
+    assert.equal(ownerRow.chain_depth, null);
+    assert.equal(ownerRow.assigned_connection, null);
+  });
+
+  it("folds vendor case when rebalance pins a connection and leaves a tie unpinned", async () => {
+    const { env, silos } = await makeEnv();
+    const owner = await register(env, KEY);
+    await onboard(env, "Claude");
+    await onboard(env, "Muse");
+    const ids = rowsByVendor(silos, owner.body.license_id);
+    const sql = sqlOf(silos, owner.body.license_id);
+    sql.run(`UPDATE connections SET vendor = 'claude' WHERE id = ?`, [ids.get("Claude")[0].id]);
+    await mcp(env, KEY, "usage", { action: "log", vendor: "claude", pct_used: 10, source: "owner" });
+    await mcp(env, KEY, "usage", { action: "log", vendor: "Muse", pct_used: 95, source: "owner" });
+    const moved = await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Case folded assignee",
+      assigned_ai: "MUSE",
+    });
+    assert.equal(moved.isError, false, moved.text);
+    const rebalanced = await mcp(env, KEY, "tasks", { action: "rebalance" });
+    assert.match(rebalanced.text, /Muse → claude/);
+    const pinned = sql.all(`SELECT assigned_ai, assigned_connection FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(pinned.assigned_ai, "claude");
+    assert.equal(pinned.assigned_connection, ids.get("Claude")[0].id);
+
+    await mcp(env, KEY, "fleet", { action: "onboard", vendor: "CLAUDE" });
+    await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Two claudes share the name",
+      assigned_ai: "Muse",
+    });
+    const tied = await mcp(env, KEY, "tasks", { action: "rebalance" });
+    assert.match(tied.text, /Muse →/);
+    const unpinned = sql.all(`SELECT assigned_connection FROM tasks WHERE task_no = 2`)[0];
+    assert.equal(unpinned.assigned_connection, null);
+  });
+
   it("drops queue attempts older than an hour during the license sweep", async () => {
     const { env, silos } = await makeEnv();
     const owner = await register(env, KEY);

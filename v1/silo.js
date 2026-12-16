@@ -602,7 +602,7 @@ function claimTask(ctx, args) {
   }
   const now = ctx.now();
   const days = Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS);
-  updateRow(ctx.sql, "tasks", task.id, {
+  const patch = {
     status: "working",
     assigned_ai: task.assigned_ai || ctx.actor.vendor,
     claimed_by_connection: ctx.actor.connection_id,
@@ -610,7 +610,11 @@ function claimTask(ctx, args) {
     retrieved_at: now,
     started_at: now,
     retain_until: addDaysIso(now, days),
-  });
+  };
+  if (task.chain_depth != null && task.assigned_connection == null) {
+    patch.assigned_connection = ctx.actor.connection_id;
+  }
+  updateRow(ctx.sql, "tasks", task.id, patch);
   const updated = reload(ctx, task.id);
   const from = sourceVendor(ctx, updated);
   const data = { task_no: updated.task_no, status: "working" };
@@ -1812,13 +1816,13 @@ function namesMatch(left, right) {
   return String(left || "").trim().toLowerCase() === String(right || "").trim().toLowerCase();
 }
 
-// Exact vendor on this license. Two active connections with the same name,
-// or a name that is not a connection, leave the task unpinned.
+// Case-insensitive vendor on this license. Two active connections that fold
+// to the same name, or a name that is not a connection, leave the task unpinned.
 function activeConnectionIdForVendor(ctx, vendor) {
   const name = vendor == null ? "" : String(vendor);
   if (!name) return null;
   const rows = ctx.sql.all(
-    `SELECT id FROM connections WHERE vendor = ? AND status = 'active'`,
+    `SELECT id FROM connections WHERE lower(vendor) = lower(?) AND status = 'active'`,
     [name],
   );
   return rows.length === 1 ? rows[0].id : null;
