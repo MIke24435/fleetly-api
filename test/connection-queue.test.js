@@ -463,7 +463,7 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     const owner = await register(env, KEY);
     const claudeKey = await onboard(env, "Claude");
     const museKey = await onboard(env, "Muse");
-    await onboard(env, "Grok");
+    const grokKey = await onboard(env, "Grok");
     const ids = rowsByVendor(silos, owner.body.license_id);
     const sql = sqlOf(silos, owner.body.license_id);
     await mcp(env, KEY, "usage", { action: "log", vendor: "Claude", pct_used: 10, source: "owner" });
@@ -489,18 +489,38 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     assert.equal(hop.parent_task_id, null);
     assert.equal(Number(hop.chain_depth), 2);
     assert.equal(hop.assigned_connection, ids.get("Grok")[0].id);
+    const grokClaim = await mcp(env, grokKey, "tasks", { action: "claim", task_no: 2 });
+    assert.equal(grokClaim.isError, false, grokClaim.text);
     const moved = await mcp(env, KEY, "tasks", { action: "rebalance" });
     assert.equal(moved.isError, false, moved.text);
     assert.match(moved.text, /Moved 1 task/);
     assert.match(moved.text, /#2 Grok →/);
     const after = sql.all(
-      `SELECT assigned_ai, assigned_connection, parent_task_id, chain_parent_id, chain_depth FROM tasks WHERE task_no = 2`,
+      `SELECT assigned_ai, assigned_connection, claimed_by_connection, claimed_at, parent_task_id, chain_parent_id, chain_depth FROM tasks WHERE task_no = 2`,
     )[0];
     assert.notEqual(after.assigned_ai, "Grok");
-    assert.equal(after.assigned_connection, hop.assigned_connection);
+    assert.equal(after.assigned_connection, ids.get(after.assigned_ai)[0].id);
+    assert.equal(after.claimed_by_connection, null);
+    assert.equal(after.claimed_at, null);
     assert.equal(after.parent_task_id, null);
     assert.equal(after.chain_parent_id, hop.chain_parent_id);
     assert.equal(Number(after.chain_depth), 2);
+    const oldClaim = await mcp(env, grokKey, "tasks", { action: "claim", task_no: 2 });
+    assert.equal(oldClaim.isError, true);
+    assert.match(oldClaim.text, /assigned to another AI/);
+    const newKey = after.assigned_ai === "Claude" ? claudeKey : museKey;
+    const newClaim = await mcp(env, newKey, "tasks", { action: "claim", task_no: 2 });
+    assert.equal(newClaim.isError, false, newClaim.text);
+    const otherId = after.assigned_ai === "Claude" ? ids.get("Muse")[0].id : ids.get("Claude")[0].id;
+    const follow = await mcp(env, newKey, "tasks", {
+      action: "queue",
+      request: "Depth follows the moved task",
+      assigned_ai: otherId,
+    });
+    assert.equal(follow.isError, false, follow.text);
+    const followRow = sql.all(`SELECT chain_depth, chain_parent_id FROM tasks WHERE task_no = 3`)[0];
+    assert.equal(Number(followRow.chain_depth), Number(hop.chain_depth) + 1);
+    assert.equal(followRow.chain_parent_id, hop.id);
   });
 
   it("drops queue attempts older than an hour during the license sweep", async () => {

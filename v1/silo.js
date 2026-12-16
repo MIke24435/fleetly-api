@@ -727,11 +727,13 @@ async function rebalance(ctx) {
     if (!target) continue;
     updateRow(ctx.sql, "tasks", task.id, {
       assigned_ai: target.vendor,
+      assigned_connection: activeConnectionIdForVendor(ctx, target.vendor),
       reassigned_from: from.vendor,
       reassignments: Number(task.reassignments || 0) + 1,
       routing_reason: exhaustedReason(ctx, from),
       status: "inbox",
       claimed_by_connection: null,
+      claimed_at: null,
     });
     moves.push({ task_no: task.task_no, from: from.vendor, to: target.vendor, why: exhaustedReason(ctx, from) });
   }
@@ -1808,6 +1810,18 @@ function numberOrNull(value) {
 
 function namesMatch(left, right) {
   return String(left || "").trim().toLowerCase() === String(right || "").trim().toLowerCase();
+}
+
+// Exact vendor on this license. Two active connections with the same name,
+// or a name that is not a connection, leave the task unpinned.
+function activeConnectionIdForVendor(ctx, vendor) {
+  const name = vendor == null ? "" : String(vendor);
+  if (!name) return null;
+  const rows = ctx.sql.all(
+    `SELECT id FROM connections WHERE vendor = ? AND status = 'active'`,
+    [name],
+  );
+  return rows.length === 1 ? rows[0].id : null;
 }
 
 function millisBetween(start, end) {
