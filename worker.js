@@ -79,7 +79,8 @@ import {
   requeueUpdatePart,
   retryPendingPurges,
 } from "./update-sends.js";
-import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, markLicenseActive, rotateStoredLicense, anchorAuditChain, LicenseSilo, adminIpAllowed, recordLegacyAudit, ensureShared } from "./v1/server.js";
+import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, markLicenseActive, rotateStoredLicense, anchorAuditChain, LicenseSilo, adminIpAllowed, recordLegacyAudit, ensureShared, resolveCredential } from "./v1/server.js";
+import { handleOauthRequest, challengeMcpResponse } from "./v1/oauth.js";
 import { sha256Hex, stagingSecretRejected } from "./v1/crypto.js";
 
 const SKILLS = {
@@ -3542,6 +3543,12 @@ export default {
     }
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
+    const oauthResponse = await handleOauthRequest(request, env, {
+      loadLicense: (key) => loadLicense(env, key),
+      ensureShared,
+      resolveCredential,
+    });
+    if (oauthResponse) return oauthResponse;
     if (request.method === "OPTIONS") {
       if (isV1Path(path)) return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key), ctx });
       return json(null, 204);
@@ -3699,7 +3706,10 @@ export default {
     }
 
     if (isV1Path(path)) {
-      return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key), ctx });
+      return challengeMcpResponse(request, path, await handleV1Request(request, env, {
+        loadLicense: (key) => loadLicense(env, key),
+        ctx,
+      }));
     }
 
     return json({ ok: false, error: "not_found" }, 404);

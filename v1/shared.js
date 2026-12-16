@@ -3,8 +3,9 @@
 
 import { METRIC_FIELDS } from "./metrics.js";
 import { sha256Hex, hmacHex } from "./crypto.js";
+import { revokeLicenseOauth } from "./oauth.js";
 
-export const SHARED_VERSION = 3;
+export const SHARED_VERSION = 4;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -172,11 +173,17 @@ export async function migrateShared(db, auditKey) {
     `ALTER TABLE licenses ADD COLUMN ended_at TEXT`,
     `ALTER TABLE licenses ADD COLUMN current_key_hash TEXT`,
     `ALTER TABLE licenses ADD COLUMN revoke_epoch INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE licenses ADD COLUMN oauth_epoch INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE admin_audit ADD COLUMN seq INTEGER`,
     `ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`,
   ]) {
-    try { await db.run(extra); } catch (e) { /* column already present */ }
+    try {
+      await db.run(extra);
+    } catch (e) {
+      // A locked database must not be stamped as version 4 with the column missing.
+      if (!/duplicate column/i.test(String(e && (e.message || e)))) throw e;
+    }
   }
   for (const row of featureInserts("template", TEMPLATE_FEATURES)) {
     await db.run(row.sql, row.params);
@@ -354,7 +361,8 @@ export function createShared(db, options) {
                 l.plan_tier, l.updates_until, l.channel, l.addons_json,
                 l.notify_prefs_json, l.status AS license_status, l.internal,
                 l.wrapped_data_key, l.kek_version, l.dek_version,
-                k.expires_at, k.scope, l.ended_at, l.current_key_hash, l.revoke_epoch
+                k.expires_at, k.scope, l.ended_at, l.current_key_hash, l.revoke_epoch,
+                l.oauth_epoch
          FROM api_keys k
          JOIN licenses l ON l.id = k.license_id
          WHERE k.key_hash = ?`,
@@ -542,7 +550,7 @@ export function createShared(db, options) {
     async endLicense(licenseId, status, endedAt) {
       const stamp = endedAt || new Date().toISOString();
       await db.run(
-        `UPDATE licenses SET status = ?, ended_at = COALESCE(ended_at, ?), revoke_epoch = revoke_epoch + 1 WHERE id = ?`,
+        `UPDATE licenses SET status = ?, ended_at = COALESCE(ended_at, ?), revoke_epoch = revoke_epoch + 1, oauth_epoch = oauth_epoch + 1 WHERE id = ?`,
         [status, stamp, licenseId],
       );
       await db.run(
@@ -555,11 +563,14 @@ export function createShared(db, options) {
          WHERE license_id = ? AND kind = 'license_key' AND status = 'active'`,
         [licenseId],
       );
+      await revokeLicenseOauth(db, licenseId);
     },
 
     // Only the license's current key. Retired, rotated, and revoked keys
     // stay retired, and connection keys and OAuth tokens are not restored.
     async reactivateLicense(licenseId) {
+      await db.run(`UPDATE licenses SET oauth_epoch = oauth_epoch + 1 WHERE id = ?`, [licenseId]);
+      await revokeLicenseOauth(db, licenseId);
       await db.run(`UPDATE licenses SET status = 'active', ended_at = NULL WHERE id = ?`, [licenseId]);
       const rows = await db.all(`SELECT current_key_hash FROM licenses WHERE id = ?`, [licenseId]);
       const hash = rows[0] && rows[0].current_key_hash;
@@ -585,9 +596,10 @@ export function createShared(db, options) {
         [row.newHash, row.licenseId, row.now],
       );
       await db.run(
-        `UPDATE licenses SET current_key_hash = ?, revoke_epoch = revoke_epoch + 1 WHERE id = ?`,
+        `UPDATE licenses SET current_key_hash = ?, revoke_epoch = revoke_epoch + 1, oauth_epoch = oauth_epoch + 1 WHERE id = ?`,
         [row.newHash, row.licenseId],
       );
+      await revokeLicenseOauth(db, row.licenseId);
     },
 
     async listEndedLicenses(cutoffIso) {
