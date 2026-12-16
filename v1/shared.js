@@ -643,6 +643,18 @@ export function createShared(db, options) {
       }
     },
 
+    // Exact id on this license. Callers must not fall back to a vendor name.
+    async connectionForLicense(licenseId, connectionId) {
+      const id = String(connectionId || "");
+      const license = String(licenseId || "");
+      if (!id || !license) return null;
+      const rows = await db.all(
+        `SELECT id, license_id, vendor, status FROM connections WHERE id = ? AND license_id = ?`,
+        [id, license],
+      );
+      return rows[0] || null;
+    },
+
     async setConnectionStatus(licenseId, connectionId, status) {
       await db.run(
         `UPDATE connections SET status = ? WHERE id = ? AND license_id = ?`,
