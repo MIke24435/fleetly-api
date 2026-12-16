@@ -85,11 +85,13 @@ export async function resolveCredential(shared, token, loadLicense, env) {
   // only after the bearer rate limit for this request.
   if (!row) {
     if (isConnectionKey(token)) return null;
-    row = await registerLiveLicense(shared, env, token, loadLicense);
+    const provisioned = await registerLiveLicense(shared, env, token, loadLicense);
+    row = provisioned && provisioned.row;
     if (!row || row.kind !== "license_key" || row.connection_id) return null;
     if (row.key_status !== "active" || row.license_status !== "active") return null;
     row.channel = row.key_channel || row.channel || "stable";
     row.dek_version = row.dek_version || 1;
+    if (provisioned.created) row.fresh_registration = true;
     return row;
   }
   if (row.key_status !== "active" || row.license_status !== "active") return null;
@@ -400,7 +402,20 @@ export async function handleV1Request(request, env, deps) {
     }
     throw err;
   }
-  if (!auth) return v1Json({ ok: false, error: "unauthorized" }, 401);
+  if (!auth) {
+    if (request.method === "POST" && (path === "/mcp" || path === "/api/v1/mcp")) {
+      return v1Json({
+        ok: false,
+        error: "unauthorized",
+        message: "Send a Fleetly key in the Authorization: Bearer header or the X-Fleetly-Key header, or sign in with OAuth. A revoked or inactive key will not work.",
+      }, 401);
+    }
+    return v1Json({ ok: false, error: "unauthorized" }, 401);
+  }
+  if (auth.fresh_registration) {
+    await writeAudit(request, env, shared, { name: "first-use" }, "register", auth.license_id, "ok");
+    auth.fresh_registration = false;
+  }
 
   if (request.method === "GET" && path === "/api/v1/open-tasks") {
     const counts = await readOpenCounts(buildKv(env), auth.license_id);
@@ -635,8 +650,7 @@ async function registerLiveLicense(shared, env, token, loadLicense) {
   // Stripe test-mode keys live at test:license:. Revoked and inactive
   // records are not registered.
   if (!found || found.test || !found.record || found.record.status !== "active") return null;
-  const provisioned = await provisionLicenseKey(shared, env, token, found, {});
-  return provisioned.row;
+  return provisionLicenseKey(shared, env, token, found, {});
 }
 
 async function shredLicense(request, env, shared) {

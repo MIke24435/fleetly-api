@@ -124,6 +124,16 @@ describe("lazy license registration", { concurrency: false }, () => {
     assert.equal(opened.status, 200);
     assert.equal(opened.isError, false);
     assert.match(opened.text, /0 tasks/);
+
+    const audits = await shared.db.all(
+      "SELECT operator_name, action, target_ref, result FROM admin_audit WHERE action = 'register'",
+    );
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].operator_name, "first-use");
+    assert.equal(audits[0].result, "ok");
+    assert.equal(audits[0].target_ref.includes(LIVE), false);
+    assert.equal(audits[0].target_ref.includes("buyer@example.com"), false);
+    assert.notEqual(audits[0].target_ref, licenses[0].id);
   });
 
   it("rejects test-mode, revoked, and inactive keys without writing D1", async () => {
@@ -132,12 +142,24 @@ describe("lazy license registration", { concurrency: false }, () => {
     await env.LICENSES.put("license:" + LIVE_B, JSON.stringify(licenseRecord({ status: "revoked" })));
     await env.LICENSES.put("license:FL-INACT-IVE1", JSON.stringify(licenseRecord({ status: "inactive" })));
     await env.LICENSES.put("license:FL-DEACT-IVE1", JSON.stringify(licenseRecord({ status: "deactivated" })));
-    for (const key of [LIVE, LIVE_B, "FL-INACT-IVE1", "FL-DEACT-IVE1"]) {
-      const res = await toolsList(env, key);
+    const missing = await toolsList(env, "FL-NOSUCH-KEY1");
+    const seen = [];
+    for (const key of [LIVE, LIVE_B, "FL-INACT-IVE1", "FL-DEACT-IVE1", "FL-NOSUCH-KEY1"]) {
+      const res = key === "FL-NOSUCH-KEY1" ? missing : await toolsList(env, key);
       assert.equal(res.status, 401, key);
+      assert.equal(res.body.error, "unauthorized");
+      assert.match(res.body.message, /Authorization: Bearer/);
+      assert.match(res.body.message, /X-Fleetly-Key/);
+      assert.match(res.body.message, /OAuth/);
+      assert.match(res.body.message, /revoked or inactive/);
+      assert.equal(res.body.message.includes(key), false);
+      seen.push(res.body.message);
     }
+    assert.equal(new Set(seen).size, 1);
     assert.equal((await licenseRows(shared)).length, 0);
     assert.equal((await keyRows(shared)).length, 0);
+    const audits = await shared.db.all("SELECT action FROM admin_audit WHERE action = 'register'");
+    assert.equal(audits.length, 0);
   });
 
   it("does not provision a connection key or an OAuth token from KV", async () => {
@@ -209,6 +231,10 @@ describe("lazy license registration", { concurrency: false }, () => {
     assert.equal(keys[0].license_id, licenses[0].id);
     assert.equal(keys[0].kind, "license_key");
     assert.equal(keys[0].connection_id, null);
+    const audits = await shared.db.all("SELECT action, result FROM admin_audit WHERE action = 'register'");
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].result, "ok");
+    assert.equal(JSON.stringify(audits).includes(LIVE), false);
   });
 
   it("lets lifecycle hooks revoke, restore, and rotate a lazily registered license", async () => {
@@ -253,7 +279,7 @@ describe("lazy license registration", { concurrency: false }, () => {
 
 describe("owner key task work", { concurrency: false }, () => {
   it("claims, completes, and lists for the only active connection", async () => {
-    const { env, silos } = await makeEnv();
+    const { env, shared, silos } = await makeEnv();
     const created = await register(env, OWNER, { plan: "membership" });
     const onboard = await mcp(env, OWNER, "fleet", { action: "onboard", vendor: "Claude" });
     const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
@@ -262,25 +288,57 @@ describe("owner key task work", { concurrency: false }, () => {
 
     const listed = await mcp(env, OWNER, "tasks", { action: "list" });
     assert.equal(listed.isError, false, listed.text);
-    assert.match(listed.text, /1 task for Claude/);
+    assert.match(listed.text, /1 task for the fleet/);
     assert.match(listed.text, /Write the brief/);
-    const mine = await mcp(env, OWNER, "usage", { action: "mine" });
+    const implied = await mcp(env, OWNER, "usage", { action: "mine" });
+    assert.equal(implied.isError, true);
+    assert.match(implied.text, /connection_id/);
+    const mine = await mcp(env, OWNER, "usage", { action: "mine", name: "Claude" });
+    assert.equal(mine.isError, false, mine.text);
     assert.match(mine.text, /Claude 12%/);
+    const mineList = await mcp(env, OWNER, "tasks", { action: "list", name: "Claude" });
+    assert.match(mineList.text, /1 task for Claude/);
 
     const claim = await mcp(env, OWNER, "tasks", { action: "claim", task: "#1" });
     assert.equal(claim.isError, false, claim.text);
     assert.match(claim.text, /Claimed task 1/);
+    assert.match(claim.text, /on behalf of Claude/);
     const sql = sqlOf(silos, created.body.license_id);
-    const claimed = sql.all("SELECT status, claimed_by_connection, assigned_ai FROM tasks WHERE task_no = 1")[0];
+    const claimed = sql.all("SELECT id, status, claimed_by_connection, assigned_ai FROM tasks WHERE task_no = 1")[0];
     assert.equal(claimed.status, "working");
     assert.equal(claimed.assigned_ai, "Claude");
     const connectionId = sql.all("SELECT id FROM connections WHERE vendor = 'Claude'")[0].id;
     assert.equal(claimed.claimed_by_connection, connectionId);
+    const claimAuthor = sql.all("SELECT author FROM entries WHERE task_id = ? AND kind = 'note'", [claimed.id]);
+    assert.equal(claimAuthor[0].author, "owner");
+    const claimAudit = await shared.db.all(
+      "SELECT operator_name, action, target_ref, result FROM admin_audit WHERE action = 'tasks.claim'",
+    );
+    assert.equal(claimAudit.length, 1);
+    assert.equal(claimAudit[0].operator_name, "owner");
+    assert.equal(claimAudit[0].target_ref, connectionId);
+    assert.equal(claimAudit[0].result, "on_behalf");
+    assert.equal(JSON.stringify(claimAudit).includes(OWNER), false);
 
     const done = await mcp(env, OWNER, "tasks", { action: "complete", task: "#1", result_md: "Brief is ready" });
     assert.equal(done.isError, false, done.text);
     assert.match(done.text, /Completed task 1/);
+    assert.match(done.text, /on behalf of Claude/);
     assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+    const resultAuthor = sql.all("SELECT author FROM entries WHERE task_id = ? AND kind = 'result'", [claimed.id]);
+    assert.equal(resultAuthor[0].author, "owner");
+    const completeAudit = await shared.db.all(
+      "SELECT operator_name, target_ref, result FROM admin_audit WHERE action = 'tasks.complete'",
+    );
+    assert.equal(completeAudit[0].operator_name, "owner");
+    assert.equal(completeAudit[0].target_ref, connectionId);
+    assert.equal(completeAudit[0].result, "on_behalf");
+    const listAudit = await shared.db.all(
+      "SELECT operator_name, target_ref FROM admin_audit WHERE action = 'tasks.list'",
+    );
+    assert.equal(listAudit.length, 1);
+    assert.equal(listAudit[0].operator_name, "owner");
+    assert.equal(listAudit[0].target_ref, connectionId);
 
     const viaKey = await mcp(env, connectionKey, "tasks", { action: "list" });
     assert.match(viaKey.text, /0 tasks for Claude/);
@@ -314,10 +372,14 @@ describe("owner key task work", { concurrency: false }, () => {
 
     const missing = await mcp(env, OWNER, "tasks", { action: "complete", task: "#99", result_md: "nope" });
     assert.equal(missing.isError, true);
+    assert.match(missing.text, /No task with that task_no/);
+    assert.match(missing.text, /#N/);
     assert.match(missing.text, /task_no/);
+    assert.match(missing.text, /\bid\b/);
+    assert.match(missing.text, /List tasks/);
     const missingId = await mcp(env, OWNER, "tasks", { action: "claim", id: "not-a-task" });
     assert.equal(missingId.isError, true);
-    assert.match(missingId.text, /task_no/);
+    assert.match(missingId.text, /No task with that task_no/);
   });
 
   it("claims and lists by connection_id or unique vendor name", async () => {
@@ -428,9 +490,66 @@ describe("owner key task work", { concurrency: false }, () => {
     const stolen = await mcp(env, claudeKey, "tasks", { action: "claim", connection_id: museId, task_no: 1 });
     assert.equal(stolen.isError, true);
     assert.match(stolen.text, /assigned to another AI/);
+    assert.match(stolen.text, new RegExp("Muse \\(" + museId + "\\)"));
+    assert.match(stolen.text, /owner on its behalf/);
     assert.equal(sql.all("SELECT claimed_by_connection FROM tasks WHERE task_no = 1")[0].claimed_by_connection, null);
     const museClaim = await mcp(env, museKey, "tasks", { action: "claim", task_no: 1 });
     assert.equal(museClaim.isError, false, museClaim.text);
     assert.equal(sql.all("SELECT claimed_by_connection FROM tasks WHERE task_no = 1")[0].claimed_by_connection, museId);
+  });
+
+  it("names the same-license AI and the next step, and hides another license", async () => {
+    const { env, silos } = await makeEnv();
+    const owner = await register(env, OWNER, { plan: "template" });
+    const other = await register(env, OTHER, { plan: "template" });
+    const claude = await mcp(env, OWNER, "fleet", { action: "onboard", vendor: "Claude" });
+    const muse = await mcp(env, OWNER, "fleet", { action: "onboard", vendor: "Muse" });
+    const claudeKey = claude.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    const museKey = muse.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    await mcp(env, OTHER, "fleet", { action: "onboard", vendor: "Other" });
+    await mcp(env, OWNER, "tasks", { action: "queue", request: "Claude work", assigned_ai: "Claude" });
+    await mcp(env, OWNER, "tasks", { action: "queue", request: "Muse work", assigned_ai: "Muse" });
+    const sql = sqlOf(silos, owner.body.license_id);
+    const claudeId = sql.all("SELECT id FROM connections WHERE vendor = 'Claude'")[0].id;
+    const museId = sql.all("SELECT id FROM connections WHERE vendor = 'Muse'")[0].id;
+    const foreignId = sqlOf(silos, other.body.license_id).all("SELECT id FROM connections")[0].id;
+
+    const claimed = await mcp(env, claudeKey, "tasks", { action: "claim", task_no: 1 });
+    assert.equal(claimed.isError, false, claimed.text);
+    const again = await mcp(env, claudeKey, "tasks", { action: "claim", task_no: 1 });
+    assert.equal(again.isError, true);
+    assert.match(again.text, /not waiting to be claimed/);
+    assert.match(again.text, /working/);
+    assert.match(again.text, new RegExp("Claude \\(" + claudeId + "\\)"));
+    assert.match(again.text, /complete it/);
+    assert.equal(again.text.includes(foreignId), false);
+
+    const museComplete = await mcp(env, museKey, "tasks", { action: "complete", task_no: 1, result_md: "nope" });
+    assert.equal(museComplete.isError, true);
+    assert.match(museComplete.text, /Another connection claimed that task/);
+    assert.match(museComplete.text, new RegExp("Claude \\(" + claudeId + "\\)"));
+    assert.match(museComplete.text, /owner can complete it on that AI's behalf/);
+    assert.equal(museComplete.text.includes(foreignId), false);
+
+    const done = await mcp(env, claudeKey, "tasks", { action: "complete", task_no: 1, result_md: "done" });
+    assert.equal(done.isError, false, done.text);
+    const second = await mcp(env, claudeKey, "tasks", { action: "complete", task_no: 1, result_md: "again" });
+    assert.equal(second.isError, true);
+    assert.match(second.text, /already complete/);
+    assert.match(second.text, new RegExp("Claude \\(" + claudeId + "\\)"));
+    assert.match(second.text, /at /);
+    assert.match(second.text, /queue a new task/);
+    assert.equal(second.text.includes(foreignId), false);
+
+    sql.run(`UPDATE tasks SET assigned_connection = ? WHERE task_no = 2`, [foreignId]);
+    const hidden = await mcp(env, claudeKey, "tasks", { action: "claim", task_no: 2 });
+    assert.equal(hidden.isError, true);
+    assert.match(hidden.text, /assigned to another AI/);
+    assert.match(hidden.text, /owner on its behalf/);
+    assert.equal(hidden.text.includes(foreignId), false);
+
+    const early = await mcp(env, museKey, "tasks", { action: "complete", task_no: 2, result_md: "nope" });
+    assert.equal(early.isError, true);
+    assert.match(early.text, /Claim the task before completing it/);
   });
 });
