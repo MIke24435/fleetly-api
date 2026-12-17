@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import worker from "../worker.js";
 import { ADMIN_KEY, makeEnv } from "../v1/harness.js";
-import { OAUTH_MIGRATION_SQL, rateLimitAddress } from "../v1/oauth.js";
+import { OAUTH_DENIALS_SQL, OAUTH_MIGRATION_SQL, rateLimitAddress } from "../v1/oauth.js";
 import { sha256Hex } from "../v1/crypto.js";
 import { markLicenseActive, markLicenseInactive, rotateStoredLicense, runSweeps } from "../v1/server.js";
 
@@ -160,8 +160,12 @@ describe("oauth sign-in", { concurrency: false }, () => {
   it("keeps the FLEETLY_DB migration identical to the runtime schema", () => {
     const disk = readFileSync(new URL("../v1/migrations/0001_oauth_sign_in.sql", import.meta.url), "utf8");
     assert.equal(disk, OAUTH_MIGRATION_SQL);
+    assert.equal(disk.includes("oauth_denials"), false);
+    const denials = readFileSync(new URL("../v1/migrations/0003_oauth_denials.sql", import.meta.url), "utf8");
+    assert.equal(denials, OAUTH_DENIALS_SQL);
     const db = new DatabaseSync(":memory:");
     db.exec(disk);
+    db.exec(denials);
     const names = db.prepare(
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'oauth_%' ORDER BY name`,
     ).all().map(row => row.name);
@@ -1374,7 +1378,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.equal(chatSign.posted.headers.get("location").startsWith(CHATGPT), true);
   });
 
-  it("records authorize and token rejections without secrets for the owner", async () => {
+  it("records authorize and token rejections without secrets for an operator", async () => {
     const { env, shared } = await makeEnv();
     await registerLicense(env);
     const created = await dcr(env, CHATGPT, { client_name: "Google" });
@@ -1424,11 +1428,11 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.equal(new URL(denied.headers.get("location")).searchParams.get("error"), "invalid_target");
     assert.equal(tokenDenied.status, 400);
 
-    const owner = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
-      headers: { authorization: "Bearer " + KEY },
+    const operator = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { "x-admin-key": ADMIN_KEY },
     }), env);
-    const body = await owner.json();
-    assert.equal(owner.status, 200);
+    const body = await operator.json();
+    assert.equal(operator.status, 200);
     assert.ok(body.denials.length >= 2);
     assert.ok(body.denials.length <= 50);
     const resourceRow = body.denials.find(row => row.parameter === "resource" && row.error === "invalid_target");
@@ -1446,29 +1450,40 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.equal(packedRow.redirect_host, "");
     assert.equal(packedRow.parameter, "client_id");
 
-    const headerOwner = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+    const licenseBearer = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { authorization: "Bearer " + KEY },
+    }), env);
+    assert.equal(licenseBearer.status, 401);
+    assert.equal((await licenseBearer.json()).error, "unauthorized");
+    const licenseHeader = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
       headers: { "x-fleetly-key": KEY },
     }), env);
-    assert.equal(headerOwner.status, 200);
+    assert.equal(licenseHeader.status, 401);
+    const licenseAsAdmin = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { "x-admin-key": KEY },
+    }), env);
+    assert.equal(licenseAsAdmin.status, 401);
     const anonymous = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics"), env);
     assert.equal(anonymous.status, 401);
-    const admin = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
-      headers: { "x-admin-key": ADMIN_KEY },
+    assert.equal((await anonymous.json()).error, "unauthorized");
+    const bearerAdmin = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { authorization: "Bearer " + ADMIN_KEY },
     }), env);
-    assert.equal(admin.status, 401);
+    assert.equal(bearerAdmin.status, 401);
     const onboard = await tool(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
     const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
     const connection = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
-      headers: { authorization: "Bearer " + connectionKey },
+      headers: { authorization: "Bearer " + connectionKey, "x-admin-key": connectionKey },
     }), env);
-    assert.equal(connection.status, 403);
+    assert.equal(connection.status, 401);
     const access = (await exchange(env, Object.assign({
       posted: (await signIn(env, { clientId, redirect: CHATGPT })).posted,
     }, { clientId, redirect: CHATGPT }))).body.access_token;
     const oauthToken = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
-      headers: { authorization: "Bearer " + access },
+      headers: { authorization: "Bearer " + access, "x-admin-key": access },
     }), env);
-    assert.equal(oauthToken.status, 403);
+    assert.equal(oauthToken.status, 401);
+    assert.equal((await oauthToken.json()).denials, undefined);
 
     const stored = JSON.stringify(await shared.db.all(`SELECT * FROM oauth_denials`));
     const blob = lines.join("\n") + stored + JSON.stringify(body);
@@ -1487,7 +1502,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
       );
     }
     const capped = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
-      headers: { authorization: "Bearer " + KEY },
+      headers: { "x-admin-key": ADMIN_KEY },
     }), env);
     assert.equal((await capped.json()).denials.length, 50);
 
@@ -1499,10 +1514,54 @@ describe("oauth sign-in", { concurrency: false }, () => {
       [stale],
     );
     const fresh = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
-      headers: { authorization: "Bearer " + KEY },
+      headers: { "x-admin-key": ADMIN_KEY },
     }), env);
     const kept = await fresh.json();
     assert.equal(kept.denials.some(row => row.client_prefix === "flc_old"), false);
+  });
+
+  it("keeps a rejection from becoming a 500 when oauth_denials is missing", async () => {
+    const created = await makeEnv();
+    await registerLicense(created.env);
+    await created.shared.db.run(`DROP TABLE IF EXISTS oauth_denials`);
+    const before = await created.shared.db.all(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'oauth_denials'`,
+    );
+    assert.equal(before.length, 0);
+    const missing = await worker.fetch(new Request(ORIGIN + "/oauth/authorize?client_id=missing"), created.env);
+    assert.equal(missing.status, 400);
+    const after = await created.shared.db.all(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'oauth_denials'`,
+    );
+    assert.equal(after.length, 1);
+    const rows = await created.shared.db.all(`SELECT parameter, error FROM oauth_denials`);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].parameter, "client_id");
+    assert.equal(rows[0].error, "invalid_request");
+
+    const blocked = await makeEnv();
+    const orig = blocked.shared.db.run.bind(blocked.shared.db);
+    blocked.shared.db.run = async (sql, params) => {
+      if (/oauth_denials/i.test(String(sql))) throw new Error("no such table: oauth_denials");
+      return orig(sql, params);
+    };
+    const lines = [];
+    const original = console.log;
+    console.log = (...args) => {
+      lines.push(args.map(String).join(" "));
+      original.apply(console, args);
+    };
+    let refused;
+    try {
+      refused = await worker.fetch(new Request(ORIGIN + "/oauth/authorize?client_id=missing"), blocked.env);
+    } finally {
+      console.log = original;
+    }
+    assert.equal(refused.status, 400);
+    assert.match(await refused.text(), /isn&#39;t valid/);
+    assert.equal(lines.some(line => line.includes("oauth_denied")), true);
+    assert.equal(lines.some(line => line.includes("oauth_denial_log_failed")), true);
+    assert.equal(lines.join("\n").includes("no such table"), false);
   });
 });
 

@@ -113,9 +113,13 @@ CREATE TABLE IF NOT EXISTS oauth_budget (
 CREATE INDEX IF NOT EXISTS idx_oauth_refresh_family ON oauth_refresh(family_id);
 
 CREATE INDEX IF NOT EXISTS idx_oauth_refresh_access ON oauth_refresh(access_key_hash);
+`;
 
--- Authorize and token rejections only. A client id prefix, an error code,
--- a parameter name, and a redirect host. No keys, codes, verifiers, or URLs.
+// Applied on its own. Prod D1 already ran 0001, so editing that file does
+// not create this table. recordDenial creates it when the table is missing.
+export const OAUTH_DENIALS_SQL = `-- Authorize and token rejections only. Apply to FLEETLY_DB only.
+-- A client id prefix, an error code, a parameter name, and a redirect host.
+-- No keys, codes, verifiers, or URLs.
 -- The worker deletes rows older than seven days and keeps at most 200.
 
 CREATE TABLE IF NOT EXISTS oauth_denials (
@@ -132,6 +136,7 @@ CREATE INDEX IF NOT EXISTS idx_oauth_denials_created ON oauth_denials(created_at
 `;
 
 const migrated = new WeakSet();
+const denialReady = new WeakSet();
 
 export function migrationStatements(sql = OAUTH_MIGRATION_SQL) {
   const out = [];
@@ -1439,6 +1444,21 @@ async function denialShared(env, deps) {
   try { return await needShared(env, deps); } catch (err) { return null; }
 }
 
+function denialLogFailed() {
+  console.log(JSON.stringify({ event: "oauth_denial_log_failed" }));
+}
+
+async function ensureDenials(db) {
+  if (!db || denialReady.has(db)) return true;
+  try {
+    for (const statement of migrationStatements(OAUTH_DENIALS_SQL)) await db.run(statement);
+    denialReady.add(db);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
 async function recordDenial(shared, fields) {
   const spec = fields || {};
   const row = {
@@ -1460,6 +1480,10 @@ async function recordDenial(shared, fields) {
   const db = shared && shared.db;
   if (!db) return;
   try {
+    if (!(await ensureDenials(db))) {
+      denialLogFailed();
+      return;
+    }
     await db.run(
       `INSERT INTO oauth_denials (
         id, created_at, step, client_prefix, error, parameter, redirect_host
@@ -1468,7 +1492,7 @@ async function recordDenial(shared, fields) {
     );
     await purgeDenials(db, createdAt);
   } catch (err) {
-    console.log(JSON.stringify({ event: "oauth_denial_log_failed" }));
+    denialLogFailed();
   }
 }
 
@@ -1476,14 +1500,22 @@ async function purgeDenials(db, nowIso) {
   if (!db) return;
   const nowMs = Date.parse(nowIso);
   if (!Number.isFinite(nowMs)) return;
-  const cutoff = new Date(nowMs - DENIAL_TTL_MS).toISOString();
-  await db.run(`DELETE FROM oauth_denials WHERE created_at <= ?`, [cutoff]);
-  await db.run(
-    `DELETE FROM oauth_denials WHERE id NOT IN (
-      SELECT id FROM oauth_denials ORDER BY created_at DESC, id DESC LIMIT ?
-    )`,
-    [DENIAL_CAP],
-  );
+  try {
+    if (!(await ensureDenials(db))) {
+      denialLogFailed();
+      return;
+    }
+    const cutoff = new Date(nowMs - DENIAL_TTL_MS).toISOString();
+    await db.run(`DELETE FROM oauth_denials WHERE created_at <= ?`, [cutoff]);
+    await db.run(
+      `DELETE FROM oauth_denials WHERE id NOT IN (
+        SELECT id FROM oauth_denials ORDER BY created_at DESC, id DESC LIMIT ?
+      )`,
+      [DENIAL_CAP],
+    );
+  } catch (err) {
+    denialLogFailed();
+  }
 }
 
 async function tokenDenial(shared, fields, description, status) {
@@ -1492,39 +1524,35 @@ async function tokenDenial(shared, fields, description, status) {
   return oauthError(fields && fields.error, description, status);
 }
 
-function presentedCredential(request) {
-  const header = request.headers.get("authorization") || "";
-  const bearer = header.match(/^Bearer\s+(\S+)\s*$/i);
-  if (bearer) return bearer[1];
-  const alt = request.headers.get("x-fleetly-key");
-  return alt ? alt.trim() : "";
+function unauthorizedOperator() {
+  return json({ ok: false, error: "unauthorized" }, 401);
 }
 
 async function oauthDiagnostics(request, env, deps) {
   if (!(await allow(env, "oauth-diagnostics:" + clientIp(request)))) return rateLimited();
   const shared = await needShared(env, deps);
-  if (!shared || !deps || typeof deps.resolveCredential !== "function") return unavailable();
-  const key = presentedCredential(request);
-  if (!key) return oauthError("access_denied", "Owner license key required.", 401);
-  let auth;
-  try {
-    auth = await deps.resolveCredential(shared, key, deps.loadLicense, env);
-  } catch (err) {
-    if (err && err.code === "unavailable") return unavailable();
-    throw err;
-  }
-  if (!auth || auth.kind !== "license_key") {
-    return oauthError("access_denied", "Only the license owner can read sign-in diagnostics.", 403);
-  }
+  if (!shared || typeof shared.getOperator !== "function") return unavailable();
+  // Same gate as /api/v1/admin: the x-admin-key header, checked as an active
+  // operator. A license key, connection key, or OAuth token is not an operator.
+  const presented = request.headers.get("x-admin-key") || "";
+  if (!presented) return unauthorizedOperator();
+  const operator = await shared.getOperator(await sha256Hex(presented));
+  if (!operator || operator.status !== "active") return unauthorizedOperator();
   const now = new Date().toISOString();
-  await purgeDenials(shared.db, now);
-  const rows = await shared.db.all(
-    `SELECT created_at, step, client_prefix, error, parameter, redirect_host
-       FROM oauth_denials
-      ORDER BY created_at DESC, id DESC
-      LIMIT 50`,
-  );
-  return json({ denials: rows }, 200);
+  try {
+    if (!(await ensureDenials(shared.db))) return json({ denials: [] }, 200);
+    await purgeDenials(shared.db, now);
+    const rows = await shared.db.all(
+      `SELECT created_at, step, client_prefix, error, parameter, redirect_host
+         FROM oauth_denials
+        ORDER BY created_at DESC, id DESC
+        LIMIT 50`,
+    );
+    return json({ denials: rows }, 200);
+  } catch (err) {
+    denialLogFailed();
+    return json({ denials: [] }, 200);
+  }
 }
 
 function json(data, status, extra) {
