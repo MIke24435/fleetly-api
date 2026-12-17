@@ -486,7 +486,9 @@ async function authorizeGet(request, env, deps, url, mount) {
   const client = query.client_id ? await getClient(shared.db, query.client_id) : null;
   const problem = authorizeDecision(query, client, origin);
   if (problem) {
-    await recordDenial(shared, denialFromQuery(problem.error, problem.parameter, query));
+    await recordDenial(shared, Object.assign(denialFromQuery(problem.error, problem.parameter, query), {
+      registered: !!client,
+    }));
     if (problem.safe) return redirectError(query.redirect_uri, issuer, query.state, problem.error, problem.description);
     return htmlInvalid(problem.publicText || problem.description, query.redirect_uri);
   }
@@ -554,6 +556,8 @@ async function authorizePost(request, env, deps, url, mount) {
       parameter: issuerFor(url.origin, mount) !== session.issuer ? "session" : mismatch,
       clientId: session.client_id,
       redirectUri: session.redirect_uri,
+      registered: true,
+      stateLength: String(query.state || "").length,
     });
     return htmlExpired();
   }
@@ -1170,8 +1174,10 @@ function scopeOk(scope) {
   return grantedScope(scope) !== "";
 }
 
+const STATE_MAX = 4096;
+
 function cleanState(state) {
-  if (typeof state !== "string" || state.length < 1 || state.length > 512) return "";
+  if (typeof state !== "string" || state.length < 1 || state.length > STATE_MAX) return "";
   if (/[\u0000-\u001f\u007f]/.test(state)) return "";
   return state;
 }
@@ -1408,13 +1414,15 @@ const DENIAL_PARAMETERS = new Set([
 ]);
 
 function denialFromQuery(error, parameter, query) {
-  return {
+  const fields = {
     step: "authorize",
     error,
     parameter,
     clientId: query && query.client_id,
     redirectUri: query && query.redirect_uri,
   };
+  if (parameter === "state") fields.stateLength = String(query && query.state || "").length;
+  return fields;
 }
 
 function denialLabel(value, allowed) {
@@ -1422,8 +1430,20 @@ function denialLabel(value, allowed) {
   return allowed.has(text) ? text : "request";
 }
 
-function clientPrefix(clientId) {
-  const value = String(clientId || "").replace(/[^A-Za-z0-9_-]/g, "");
+function denialError(spec) {
+  const base = denialLabel(spec.error, DENIAL_ERRORS);
+  if (denialLabel(spec.parameter, DENIAL_PARAMETERS) !== "state") return base;
+  const n = spec.stateLength;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 1000000) return base;
+  return base + "(len=" + n + ")";
+}
+
+function clientPrefix(clientId, registered) {
+  const raw = String(clientId || "");
+  // A license key pasted into client_id must not leave its first characters here.
+  if (!raw.startsWith("flc_") && !registered) return "unknown";
+  const value = raw.replace(/[^A-Za-z0-9_-]/g, "");
+  if (!value) return "unknown";
   return value.slice(0, CLIENT_PREFIX_LEN);
 }
 
@@ -1463,9 +1483,9 @@ async function recordDenial(shared, fields) {
   const spec = fields || {};
   const row = {
     step: denialLabel(spec.step, DENIAL_STEPS),
-    error: denialLabel(spec.error, DENIAL_ERRORS),
+    error: denialError(spec),
     parameter: denialLabel(spec.parameter, DENIAL_PARAMETERS),
-    client_prefix: clientPrefix(spec.clientId),
+    client_prefix: clientPrefix(spec.clientId, spec.registered),
     redirect_host: redirectHostOnly(spec.redirectUri),
   };
   const createdAt = spec.now || new Date().toISOString();
