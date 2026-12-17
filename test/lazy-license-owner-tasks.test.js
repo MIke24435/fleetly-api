@@ -383,7 +383,7 @@ describe("owner key task work", { concurrency: false }, () => {
     assert.match(implied.text, /connection_id/);
     const mine = await mcp(env, OWNER, "usage", { action: "mine", name: "Claude" });
     assert.equal(mine.isError, false, mine.text);
-    assert.match(mine.text, /Claude 12%/);
+    assert.match(mine.text, /Claude: 12%/);
     const mineList = await mcp(env, OWNER, "tasks", { action: "list", name: "Claude" });
     assert.match(mineList.text, /1 task for Claude/);
 
@@ -694,7 +694,7 @@ describe("owner key task work", { concurrency: false }, () => {
     const unknown = await mcp(env, OWNER, "tasks", { action: "frobnicate" });
     assert.equal(unknown.isError, true, unknown.text);
     assert.match(unknown.text, /Unknown action/);
-    assert.match(unknown.text, /list, results, queue, claim, complete, archive, unarchive, rebalance, note/);
+    assert.match(unknown.text, /list, results, queue, claim, complete,\s+archive, unarchive, rebalance, note/);
     assert.doesNotMatch(unknown.text, /does not include tasks/);
   });
 });

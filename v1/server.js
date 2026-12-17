@@ -12,7 +12,8 @@ import { ulid } from "./ulid.js";
 import { blobsFromR2, blobsFromS3, encryptingBlobs } from "./blobs.js";
 import { kvFromBinding, readOpenCounts, formatOpenSummary, deleteOpenCounts } from "./counts.js";
 import { versionFor, formatToolText, STABLE_VERSION } from "./version.js";
-import { normalizeCall, publicArgs, toolDefinitions } from "./mcp.js";
+import { normalizeCall, publicArgs, toolDefinitions, SERVER_INSTRUCTIONS } from "./mcp.js";
+import { plainReply } from "./reply.js";
 import {
   SiloError,
   runTool,
@@ -220,9 +221,9 @@ export class LicenseSilo {
           ok: true,
           text: formatToolText({
             summary,
-            link: null,
             version: ctx.version,
             elapsedMs: 0,
+            read: true,
           }),
           placeholder: true,
         });
@@ -232,9 +233,9 @@ export class LicenseSilo {
         ok: true,
         text: formatToolText({
           summary: result.summary,
-          link: result.link,
           version: ctx.version,
           elapsedMs: result.elapsedMs,
+          read: result.read,
         }),
         data: result.data,
         elapsedMs: result.elapsedMs,
@@ -465,6 +466,7 @@ async function handleMcp(request, env, execCtx, shared, auth) {
       protocolVersion: "2025-06-18",
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: "fleetly", version },
+      instructions: SERVER_INSTRUCTIONS,
     });
   }
   if (message.method === "tools/list") {
@@ -1175,7 +1177,6 @@ async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
   steps.total = Math.round(performance.now() - started);
   logRevokeTiming("connection", steps, true);
   const timing = await adminTimingHeader(request, shared, steps);
-  const link = String((env && env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com").replace(/\/$/, "") + "/app/tasks";
   const pending = scheduleAfter(execCtx, async () => {
     const deferred = {};
     const auditStarted = performance.now();
@@ -1228,10 +1229,10 @@ async function fastDeactivate(request, env, execCtx, shared, auth, id, args) {
   if (pending) await pending;
   return rpc(id, {
     content: [{ type: "text", text: formatToolText({
-      summary: "Deactivated " + revoked.vendor + ".",
-      link,
+      summary: plainReply("Deactivated", ["Deactivated " + revoked.vendor + "."]),
       version,
       elapsedMs: steps.total,
+      read: false,
     }) }],
     isError: false,
   }, null, 200, { timing });
