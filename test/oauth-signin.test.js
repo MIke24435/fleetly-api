@@ -1445,7 +1445,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.ok(verifierRow);
     assert.equal(verifierRow.redirect_host, "chatgpt.com");
     assert.equal(verifierRow.client_prefix, clientId.slice(0, 8));
-    const packedRow = body.denials.find(row => row.client_prefix === "FL-LEAK9");
+    const packedRow = body.denials.find(row => row.parameter === "client_id" && row.client_prefix === "unknown" && row.redirect_host === "");
     assert.ok(packedRow);
     assert.equal(packedRow.redirect_host, "");
     assert.equal(packedRow.parameter, "client_id");
@@ -1487,7 +1487,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
 
     const stored = JSON.stringify(await shared.db.all(`SELECT * FROM oauth_denials`));
     const blob = lines.join("\n") + stored + JSON.stringify(body);
-    for (const secret of [secretCode, secretVerifier, leakedKey, "secret-password", clientId, "ZZZZZ", "evil.example/steal"]) {
+    for (const secret of [secretCode, secretVerifier, leakedKey, "FL-LEAK9", "secret-password", clientId, "ZZZZZ", "evil.example/steal"]) {
       assert.equal(blob.includes(secret), false, secret);
     }
     assert.equal(blob.includes("oauth_denied"), true);
@@ -1562,6 +1562,84 @@ describe("oauth sign-in", { concurrency: false }, () => {
     assert.equal(lines.some(line => line.includes("oauth_denied")), true);
     assert.equal(lines.some(line => line.includes("oauth_denial_log_failed")), true);
     assert.equal(lines.join("\n").includes("no such table"), false);
+  });
+
+  it("accepts a long Google state, rejects a longer one, and masks other client ids", async () => {
+    const { env, shared } = await makeEnv();
+    await registerLicense(env);
+    const redirect = "https://oauth-redirect.googleusercontent.com/r/gemini-long-state";
+    const created = await dcr(env, redirect, { client_name: "Google" });
+    const clientId = created.body.client_id;
+    const state = "G".repeat(2000);
+    const pageUrl = authorizeUrl({ clientId, redirect, state });
+    const page = await worker.fetch(new Request(pageUrl), env);
+    const html = await page.text();
+    assert.equal(page.status, 200);
+    const action = html.match(/<form method="post" action="([^"]+)"/);
+    assert.ok(action);
+    assert.equal(new URL(decodeHtml(action[1]), ORIGIN).searchParams.get("state"), state);
+    const stored = await shared.db.all(`SELECT state FROM oauth_sessions`);
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].state, state);
+    const posted = await worker.fetch(new Request(pageUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: "__Host-fleetly_oauth=" + cookieValue(page),
+      },
+      body: new URLSearchParams({ csrf: csrfValue(html), license_key: KEY }),
+    }), env);
+    assert.equal(posted.status, 200);
+    const target = await postedTarget(posted);
+    assert.equal(target.searchParams.get("state"), state);
+    assert.equal(target.searchParams.get("state").length, 2000);
+    assert.equal(target.origin + target.pathname, redirect);
+
+    const tooLong = "STATEMARKER" + "x".repeat(5000 - "STATEMARKER".length);
+    const lines = [];
+    const original = console.log;
+    console.log = (...args) => {
+      lines.push(args.map(String).join(" "));
+      original.apply(console, args);
+    };
+    let rejected;
+    let controlled;
+    let masked;
+    try {
+      rejected = await worker.fetch(new Request(authorizeUrl({
+        clientId, redirect, state: tooLong,
+      })), env);
+      controlled = await worker.fetch(new Request(authorizeUrl({
+        clientId, redirect, state: "ab\u0001c",
+      })), env);
+      masked = await worker.fetch(new Request(authorizeUrl({
+        clientId: "FL-SECRET-KEY99", redirect, state: "short",
+      })), env);
+    } finally {
+      console.log = original;
+    }
+    assert.equal(rejected.status, 303);
+    assert.equal(new URL(rejected.headers.get("location")).searchParams.get("error"), "invalid_request");
+    assert.equal(controlled.status, 303);
+    assert.equal(masked.status, 400);
+    const diag = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { "x-admin-key": ADMIN_KEY },
+    }), env);
+    const denials = (await diag.json()).denials;
+    const longRow = denials.find(row => row.error === "invalid_request(len=5000)");
+    assert.ok(longRow);
+    assert.equal(longRow.parameter, "state");
+    assert.equal(longRow.client_prefix, clientId.slice(0, 8));
+    const controlRow = denials.find(row => row.error === "invalid_request(len=4)");
+    assert.ok(controlRow);
+    assert.equal(controlRow.parameter, "state");
+    const maskedRow = denials.find(row => row.client_prefix === "unknown" && row.parameter === "client_id");
+    assert.ok(maskedRow);
+    const blob = lines.join("\n") + JSON.stringify(denials);
+    assert.equal(blob.includes(tooLong), false);
+    assert.equal(blob.includes("STATEMARKER"), false);
+    assert.equal(blob.includes("FL-SECRET"), false);
+    assert.equal(blob.includes("\u0001"), false);
   });
 });
 
