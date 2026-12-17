@@ -64,6 +64,7 @@ function authorizeUrl(spec) {
     resource: spec.resource == null ? ORIGIN + "/mcp" : spec.resource,
   });
   if (spec.drop) for (const key of spec.drop) params.delete(key);
+  if (spec.extra) for (const [key, value] of Object.entries(spec.extra)) params.set(key, value);
   return (spec.origin || ORIGIN) + (spec.mount || "") + "/oauth/authorize?" + params.toString();
 }
 
@@ -164,7 +165,9 @@ describe("oauth sign-in", { concurrency: false }, () => {
     const names = db.prepare(
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'oauth_%' ORDER BY name`,
     ).all().map(row => row.name);
-    assert.deepEqual(names, ["oauth_budget", "oauth_clients", "oauth_codes", "oauth_refresh", "oauth_sessions"]);
+    assert.deepEqual(names, [
+      "oauth_budget", "oauth_clients", "oauth_codes", "oauth_denials", "oauth_refresh", "oauth_sessions",
+    ]);
   });
 
   it("answers every well-known path a client probes, with the issuer that URL implies", async () => {
@@ -182,6 +185,9 @@ describe("oauth sign-in", { concurrency: false }, () => {
       assert.deepEqual(body.authorization_servers, [ORIGIN]);
       assert.deepEqual(body.bearer_methods_supported, ["header"]);
       assert.deepEqual(body.scopes_supported, ["mcp", "offline_access"]);
+      assert.equal(body.resource_policy_uri, "https://fleetlybots.com/privacy/");
+      assert.equal(body.resource_tos_uri, "https://fleetlybots.com/terms/");
+      assert.equal(body.resource_documentation, "https://fleetlybots.com/limits/");
       assert.equal(res.headers.get("access-control-allow-origin"), "*");
     }
     const originPaths = [
@@ -203,6 +209,9 @@ describe("oauth sign-in", { concurrency: false }, () => {
       assert.deepEqual(body.token_endpoint_auth_methods_supported, ["none"]);
       assert.deepEqual(body.scopes_supported, ["mcp", "offline_access"]);
       assert.equal(body.authorization_response_iss_parameter_supported, true);
+      assert.equal(body.op_policy_uri, "https://fleetlybots.com/privacy/");
+      assert.equal(body.op_tos_uri, "https://fleetlybots.com/terms/");
+      assert.equal(body.service_documentation, "https://fleetlybots.com/limits/");
     }
     const pathPaths = [
       "/.well-known/oauth-authorization-server/mcp",
@@ -218,6 +227,9 @@ describe("oauth sign-in", { concurrency: false }, () => {
       assert.equal(body.authorization_endpoint, ORIGIN + "/mcp/oauth/authorize");
       assert.equal(body.token_endpoint, ORIGIN + "/mcp/oauth/token");
       assert.equal(body.registration_endpoint, ORIGIN + "/mcp/oauth/register");
+      assert.equal(body.op_policy_uri, "https://fleetlybots.com/privacy/");
+      assert.equal(body.op_tos_uri, "https://fleetlybots.com/terms/");
+      assert.equal(body.service_documentation, "https://fleetlybots.com/limits/");
       assert.deepEqual(body.code_challenge_methods_supported, ["S256"]);
     }
     const head = await worker.fetch(new Request(ORIGIN + "/.well-known/oauth-authorization-server", { method: "HEAD" }), env);
@@ -360,6 +372,8 @@ describe("oauth sign-in", { concurrency: false }, () => {
     const posted = await registerGemini("client_secret_post", geminiUris);
     assert.equal(posted.status, 201);
     assert.equal(posted.body.client_name, "Google");
+    assert.equal(posted.body.policy_uri, "https://fleetlybots.com/privacy/");
+    assert.equal(posted.body.tos_uri, "https://fleetlybots.com/terms/");
     assert.equal(posted.body.token_endpoint_auth_method, "none");
     assert.equal(posted.body.client_secret, undefined);
     assert.equal(JSON.stringify(posted.body).includes("client_secret"), false);
@@ -370,8 +384,8 @@ describe("oauth sign-in", { concurrency: false }, () => {
       redirect: production,
       key: KEY,
     });
-    assert.equal(signed.posted.status, 303, signed.html.slice(0, 240));
-    const location = new URL(signed.posted.headers.get("location"));
+    assert.equal(signed.posted.status, 200);
+    const location = await postedTarget(signed.posted);
     assert.equal(location.origin + location.pathname, production);
     assert.ok(location.searchParams.get("code"));
     const withSecret = await worker.fetch(new Request(ORIGIN + "/oauth/token", {
@@ -402,8 +416,8 @@ describe("oauth sign-in", { concurrency: false }, () => {
       key: KEY,
       state: "gemini-basic",
     });
-    assert.equal(basicSign.posted.status, 303);
-    const basicLocation = new URL(basicSign.posted.headers.get("location"));
+    assert.equal(basicSign.posted.status, 200);
+    const basicLocation = await postedTarget(basicSign.posted);
     assert.equal(basicLocation.origin + basicLocation.pathname, production);
     const code = basicLocation.searchParams.get("code");
     const mismatched = await worker.fetch(new Request(ORIGIN + "/oauth/token", {
@@ -466,6 +480,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
     ]));
     assert.equal(eleven.status, 400);
     assert.equal(eleven.body.error, "invalid_redirect_uri");
+    assert.match(eleven.body.error_description, /10/);
     const badHost = geminiUris.slice();
     badHost[5] = "https://evil.example/callback";
     const rejected = await registerGemini("client_secret_basic", badHost);
@@ -504,13 +519,14 @@ describe("oauth sign-in", { concurrency: false }, () => {
     const plainToken = await exchange(env, Object.assign({ posted: plain.posted }, spec, { redirect: CHATGPT }));
     assert.equal(plainToken.body.scope, "mcp");
     assert.equal((await mcp(env, plainToken.body.access_token)).status, 200);
-    const refused = await worker.fetch(new Request(authorizeUrl({
+    const openid = await worker.fetch(new Request(authorizeUrl({
       clientId: spec.clientId,
       redirect: CHATGPT,
       scope: "openid",
     })), env);
-    assert.equal(refused.status, 303);
-    assert.equal(new URL(refused.headers.get("location")).searchParams.get("error"), "invalid_scope");
+    assert.equal(openid.status, 200);
+    assert.equal(openid.headers.get("location"), null);
+    assert.match(await openid.text(), /license-key/);
     const challenge = await worker.fetch(new Request(ORIGIN + "/mcp", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1210,7 +1226,303 @@ describe("oauth sign-in", { concurrency: false }, () => {
     const cols = await shared.db.all(`PRAGMA table_info(licenses)`);
     assert.equal(cols.some(col => col.name === "oauth_epoch"), true);
   });
+
+  it("grants mcp for unknown scopes and accepts the origin as the resource", async () => {
+    const { env, shared } = await makeEnv();
+    await registerLicense(env);
+    const created = await dcr(env, CHATGPT, {
+      client_name: "Google",
+      scope: "openid email profile",
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.client_name, "Google");
+    assert.equal(created.body.scope, "mcp");
+    assert.equal(created.body.policy_uri, "https://fleetlybots.com/privacy/");
+    assert.equal(created.body.tos_uri, "https://fleetlybots.com/terms/");
+    const googleScope = "openid email profile offline_access https://www.googleapis.com/auth/userinfo.email";
+    const spec = {
+      clientId: created.body.client_id,
+      redirect: CHATGPT,
+      scope: googleScope,
+      resource: ORIGIN,
+      extra: {
+        prompt: "consent",
+        access_type: "offline",
+        include_granted_scopes: "true",
+        login_hint: "person@gmail.com",
+        nonce: "nonce-1",
+      },
+    };
+    const signed = await signIn(env, spec);
+    assert.equal(signed.page.status, 200);
+    assert.equal(signed.posted.status, 303);
+    const token = await exchange(env, Object.assign({ posted: signed.posted }, spec, { resource: ORIGIN }));
+    assert.equal(token.status, 200);
+    assert.equal(token.body.scope, "mcp offline_access");
+    assert.equal(token.body.id_token, undefined);
+    assert.deepEqual(Object.keys(token.body).sort(), [
+      "access_token", "expires_in", "refresh_token", "scope", "token_type",
+    ]);
+    const stored = await shared.db.all(`SELECT scope FROM api_keys WHERE kind = 'oauth'`);
+    assert.equal(stored[0].scope, "mcp offline_access");
+    assert.equal((await mcp(env, token.body.access_token)).status, 200);
+
+    const ignored = await signIn(env, {
+      clientId: spec.clientId,
+      redirect: CHATGPT,
+      scope: "profile email",
+      extra: { access_type: "offline" },
+    });
+    const narrow = await exchange(env, {
+      posted: ignored.posted,
+      clientId: spec.clientId,
+      redirect: CHATGPT,
+    });
+    assert.equal(narrow.status, 200);
+    assert.equal(narrow.body.scope, "mcp");
+    assert.equal(narrow.body.id_token, undefined);
+
+    for (const resource of ["", ORIGIN + "/", ORIGIN + "/mcp", ORIGIN + "/mcp/"]) {
+      const page = await worker.fetch(new Request(authorizeUrl({
+        clientId: spec.clientId,
+        redirect: CHATGPT,
+        resource,
+        drop: resource === "" ? ["resource"] : [],
+      })), env);
+      assert.equal(page.status, 200, resource || "(omitted)");
+      assert.match(await page.text(), /license-key/);
+    }
+    const foreign = await worker.fetch(new Request(authorizeUrl({
+      clientId: spec.clientId,
+      redirect: CHATGPT,
+      resource: "https://evil.example/mcp",
+    })), env);
+    assert.equal(foreign.status, 303);
+    assert.equal(new URL(foreign.headers.get("location")).searchParams.get("error"), "invalid_target");
+    const plain = await worker.fetch(new Request(authorizeUrl({
+      clientId: spec.clientId,
+      redirect: CHATGPT,
+      method: "plain",
+    })), env);
+    assert.equal(plain.status, 303);
+    assert.equal(new URL(plain.headers.get("location")).searchParams.get("error"), "invalid_request");
+    const mismatch = await signIn(env, {
+      clientId: spec.clientId,
+      redirect: "https://evil.example/callback",
+    });
+    assert.equal(mismatch.page.status, 400);
+    assert.equal(mismatch.page.headers.get("location"), null);
+  });
+
+  it("returns a meta refresh for a Google relay and keeps other redirects on 303", async () => {
+    const { env } = await makeEnv();
+    await registerLicense(env);
+    const relays = [
+      "https://oauth-redirect.googleusercontent.com/r/gemini-fleetly",
+      "https://oauth-redirect-sandbox.googleusercontent.com/a/gemini-fleetly",
+      "https://oauth-redirect-test.googleusercontent.com/r/gemini-fleetly",
+    ];
+    for (const redirect of relays) {
+      const created = await dcr(env, redirect, { client_name: "Google" });
+      const form = await worker.fetch(new Request(authorizeUrl({
+        clientId: created.body.client_id,
+        redirect,
+      })), env);
+      const formHtml = await form.text();
+      const csrf = csrfValue(formHtml);
+      const cookie = cookieValue(form);
+      const posted = await worker.fetch(new Request(authorizeUrl({
+        clientId: created.body.client_id,
+        redirect,
+      }), {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie: "__Host-fleetly_oauth=" + cookie,
+        },
+        body: new URLSearchParams({ csrf, license_key: KEY }),
+      }), env);
+      const html = await posted.text();
+      assert.equal(posted.status, 200, redirect);
+      assert.equal(posted.headers.get("location"), null);
+      assert.match(posted.headers.get("set-cookie") || "", /Max-Age=0/);
+      assert.equal(posted.headers.get("content-security-policy"), form.headers.get("content-security-policy"));
+      assert.match(posted.headers.get("content-security-policy") || "", /form-action 'self'/);
+      assert.equal((posted.headers.get("content-security-policy") || "").includes("script-src"), false);
+      assert.equal(html.includes("<script"), false);
+      assert.equal(html.includes(KEY), false);
+      const meta = html.match(/http-equiv="refresh" content="0;url=([^"]+)"/);
+      const link = html.match(/<a href="([^"]+)">Continue<\/a>/);
+      assert.ok(meta, html.slice(0, 400));
+      assert.ok(link);
+      assert.equal(decodeHtml(meta[1]), decodeHtml(link[1]));
+      const target = new URL(decodeHtml(meta[1]));
+      assert.equal(target.origin + target.pathname, redirect);
+      assert.ok(target.searchParams.get("code"));
+      assert.equal(target.searchParams.get("state"), "state-1");
+      const token = await exchange(env, {
+        location: target,
+        redirect,
+        clientId: created.body.client_id,
+      });
+      assert.equal(token.status, 200, redirect);
+      assert.equal(token.body.scope, "mcp");
+    }
+    const chat = await dcr(env, CHATGPT);
+    const chatSign = await signIn(env, { clientId: chat.body.client_id, redirect: CHATGPT });
+    assert.equal(chatSign.posted.status, 303);
+    assert.equal(chatSign.posted.headers.get("location").startsWith(CHATGPT), true);
+  });
+
+  it("records authorize and token rejections without secrets for the owner", async () => {
+    const { env, shared } = await makeEnv();
+    await registerLicense(env);
+    const created = await dcr(env, CHATGPT, { client_name: "Google" });
+    const clientId = created.body.client_id;
+    const secretCode = "super-secret-auth-code-0123456789abcdef";
+    const secretVerifier = "super-secret-verifier-0123456789abcdefghi";
+    const leakedKey = "FL-LEAK9-ZZZZZ";
+    const lines = [];
+    const original = console.log;
+    console.log = (...args) => {
+      lines.push(args.map(String).join(" "));
+      original.apply(console, args);
+    };
+    let denied;
+    let tokenDenied;
+    try {
+      denied = await worker.fetch(new Request(authorizeUrl({
+        clientId,
+        redirect: CHATGPT,
+        state: "state-" + secretCode,
+        resource: "https://evil.example/steal?code=" + secretCode + "&code_verifier=" + secretVerifier + "&key=" + leakedKey,
+        extra: { login_hint: leakedKey, code: secretCode, code_verifier: secretVerifier },
+      })), env);
+      tokenDenied = await worker.fetch(new Request(ORIGIN + "/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: secretCode,
+          redirect_uri: CHATGPT,
+          client_id: clientId,
+          code_verifier: secretVerifier,
+          license_key: leakedKey,
+          client_secret: secretVerifier,
+        }),
+      }), env);
+      const packed = "https://user:secret-password@evil.example/callback?code=" + secretCode;
+      await worker.fetch(new Request(authorizeUrl({
+        clientId: leakedKey,
+        redirect: packed,
+        state: secretVerifier,
+      })), env);
+    } finally {
+      console.log = original;
+    }
+    assert.equal(denied.status, 303);
+    assert.equal(new URL(denied.headers.get("location")).searchParams.get("error"), "invalid_target");
+    assert.equal(tokenDenied.status, 400);
+
+    const owner = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { authorization: "Bearer " + KEY },
+    }), env);
+    const body = await owner.json();
+    assert.equal(owner.status, 200);
+    assert.ok(body.denials.length >= 2);
+    assert.ok(body.denials.length <= 50);
+    const resourceRow = body.denials.find(row => row.parameter === "resource" && row.error === "invalid_target");
+    assert.ok(resourceRow);
+    assert.equal(resourceRow.step, "authorize");
+    assert.equal(resourceRow.redirect_host, "chatgpt.com");
+    assert.equal(resourceRow.client_prefix, clientId.slice(0, 8));
+    assert.equal(resourceRow.client_prefix.length, 8);
+    const verifierRow = body.denials.find(row => row.parameter === "code_verifier" && row.step === "token");
+    assert.ok(verifierRow);
+    assert.equal(verifierRow.redirect_host, "chatgpt.com");
+    assert.equal(verifierRow.client_prefix, clientId.slice(0, 8));
+    const packedRow = body.denials.find(row => row.client_prefix === "FL-LEAK9");
+    assert.ok(packedRow);
+    assert.equal(packedRow.redirect_host, "");
+    assert.equal(packedRow.parameter, "client_id");
+
+    const headerOwner = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { "x-fleetly-key": KEY },
+    }), env);
+    assert.equal(headerOwner.status, 200);
+    const anonymous = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics"), env);
+    assert.equal(anonymous.status, 401);
+    const admin = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { "x-admin-key": ADMIN_KEY },
+    }), env);
+    assert.equal(admin.status, 401);
+    const onboard = await tool(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    const connection = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { authorization: "Bearer " + connectionKey },
+    }), env);
+    assert.equal(connection.status, 403);
+    const access = (await exchange(env, Object.assign({
+      posted: (await signIn(env, { clientId, redirect: CHATGPT })).posted,
+    }, { clientId, redirect: CHATGPT }))).body.access_token;
+    const oauthToken = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { authorization: "Bearer " + access },
+    }), env);
+    assert.equal(oauthToken.status, 403);
+
+    const stored = JSON.stringify(await shared.db.all(`SELECT * FROM oauth_denials`));
+    const blob = lines.join("\n") + stored + JSON.stringify(body);
+    for (const secret of [secretCode, secretVerifier, leakedKey, "secret-password", clientId, "ZZZZZ", "evil.example/steal"]) {
+      assert.equal(blob.includes(secret), false, secret);
+    }
+    assert.equal(blob.includes("oauth_denied"), true);
+
+    const recent = new Date().toISOString();
+    for (let i = 0; i < 60; i++) {
+      await shared.db.run(
+        `INSERT INTO oauth_denials (
+          id, created_at, step, client_prefix, error, parameter, redirect_host
+        ) VALUES (?, ?, 'token', 'flc_more', 'invalid_grant', 'code', 'chatgpt.com')`,
+        ["cap-" + i, recent],
+      );
+    }
+    const capped = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { authorization: "Bearer " + KEY },
+    }), env);
+    assert.equal((await capped.json()).denials.length, 50);
+
+    const stale = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    await shared.db.run(
+      `INSERT INTO oauth_denials (
+        id, created_at, step, client_prefix, error, parameter, redirect_host
+      ) VALUES ('old-denial', ?, 'authorize', 'flc_old', 'invalid_request', 'state', 'chatgpt.com')`,
+      [stale],
+    );
+    const fresh = await worker.fetch(new Request(ORIGIN + "/oauth/diagnostics", {
+      headers: { authorization: "Bearer " + KEY },
+    }), env);
+    const kept = await fresh.json();
+    assert.equal(kept.denials.some(row => row.client_prefix === "flc_old"), false);
+  });
 });
+
+function decodeHtml(value) {
+  return String(value)
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+async function postedTarget(posted) {
+  const location = posted.headers.get("location");
+  if (location) return new URL(location);
+  const html = await posted.text();
+  const meta = html.match(/http-equiv="refresh" content="0;url=([^"]+)"/);
+  assert.ok(meta, html.slice(0, 500));
+  return new URL(decodeHtml(meta[1]));
+}
 
 async function refresh(env, refreshToken, clientId) {
   const res = await worker.fetch(new Request(ORIGIN + "/oauth/token", {
