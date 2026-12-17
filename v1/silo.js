@@ -9,6 +9,7 @@ import { sha256Hex, hmacHex, encryptBytes, decryptBytes, contentAad, bytesToB64,
 import { buildMetric } from "./metrics.js";
 import { writeOpenCounts } from "./counts.js";
 import { utf8 } from "./backup.js";
+import { plainReply, quotaLine, QUOTA_LEGEND, rosterLines, taskLegend, taskRowLine, wrapPlain } from "./reply.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -128,7 +129,36 @@ const TOOL_ACTIONS = {
 function unknownToolAction(tool) {
   const actions = TOOL_ACTIONS[tool] || [];
   const label = tool === "tasks" ? "Unknown action" : "Unknown " + tool + " action";
-  return label + ". Valid actions: " + actions.join(", ") + ".";
+  return label + ".\nValid actions: " + actions.join(", ") + ".";
+}
+
+function spoken(view, lines, extra) {
+  const opts = extra || {};
+  return {
+    summary: plainReply(view, lines, { summary: opts.summary || "" }),
+    link: null,
+    read: !!opts.read,
+    data: opts.data,
+    task: opts.task,
+    write: opts.write,
+  };
+}
+
+function taskLines(rows, titleOf) {
+  const lines = rows.map(row => taskRowLine({
+    status: row.status,
+    taskNo: row.task_no,
+    title: titleOf ? titleOf(row) : row.request,
+    who: row.assigned_ai || "inbox",
+    from: taskSourceName(row),
+  }));
+  const legend = taskLegend(rows.map(row => row.status));
+  if (legend) lines.push(legend);
+  return lines;
+}
+
+function compareName(left, right) {
+  return String(left || "").localeCompare(String(right || ""), "en", { sensitivity: "base" });
 }
 
 export function featuresFor(tool, action, args) {
@@ -187,6 +217,7 @@ export async function runTool(ctx, tool, action, args) {
     link: result.link || null,
     data: result.data || {},
     elapsedMs,
+    read: !!result.read,
   };
 }
 
@@ -204,22 +235,26 @@ async function perform(ctx, tool, action, args) {
   if (tool === "reports") return performReports(ctx, action, args);
   if (tool === "maintenance" && action === "show") return health(ctx);
   if (tool === "setup" && action === "show") {
-    return {
-      summary: "Send your Fleetly key as Authorization: Bearer, or as the X-Fleetly-Key header. The hosted server keeps each license in its own store. Notion template setup stays on the onboarding form.",
-      link: queueLink(ctx),
-    };
+    return spoken("Setup", [
+      "Send your Fleetly key as Authorization: Bearer.",
+      "Or send it as the X-Fleetly-Key header.",
+      "Each license stays in its own store.",
+    ], { read: true });
   }
   if (tool === "help" && action === "show") {
-    return {
-      summary: "Tools: tasks (list, results, queue, claim, complete, archive, unarchive, rebalance, note), fleet (roster, onboard, deactivate, update, rotate), usage (board, mine, log), reports (save, load, style), setup, maintenance, help, kb. A connection key from onboard is shown once; rotate issues a new one. Old trigger phrases such as \"my tasks\", \"Agent\", \"quota board\", and \"health check\" are aliases. An owner key claims and completes for one AI when connection_id or that AI's name is passed. One active AI is the default for claim and complete. Listing that AI's tasks, or usage.mine, needs connection_id or the AI's name. Pass task_no as a number or #N.",
-      link: queueLink(ctx),
-    };
+    return spoken("Help", [
+      "1. quota board · how full each AI is now",
+      "2. my tasks · see what is open right now",
+      "3. onboard · add an AI to the fleet",
+      "4. roster · see which AIs are connected",
+      "5. help · show these commands again",
+    ], { read: true });
   }
   if (tool === "kb" && action === "show") {
-    return {
-      summary: "Hosted knowledge-base search is not in the license silo yet. Search still works at GET /api/kb/search on the license API.",
-      link: queueLink(ctx),
-    };
+    return spoken("Search", [
+      "Search is not in this chat yet.",
+      "Use GET /api/kb/search on the license API.",
+    ], { read: true });
   }
   throw new SiloError("unknown_action", "Unknown action.");
 }
@@ -263,20 +298,14 @@ async function listTasks(ctx, args) {
   for (const row of rows) row.request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
   const who = vendor || "the fleet";
   const summary = rows.length
-    ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who + ".\n"
-      + rows.map(row => "#" + row.task_no + " " + row.status + " " + (row.assigned_ai || "unassigned") + " — " + clip(row.request, 80)).join("\n")
-    : "0 tasks for " + who + ".";
-  return {
+    ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who
+    : "0 tasks for " + who;
+  return spoken("My Tasks", rows.length ? taskLines(rows) : ["Nothing is open."], {
     summary,
-    link: rows.length === 1 ? taskLink(ctx, rows[0].task_no) : queueLink(ctx),
+    read: true,
     data: { tasks: rows.map(publicTask) },
-    write: ctx.actor.kind === "connection" ? {
-      stage: "list",
-      status: "open",
-      task_category: "ops",
-      vendor: ctx.actor.vendor,
-    } : null,
-  };
+    write: null,
+  });
 }
 
 async function resultTasks(ctx) {
@@ -295,14 +324,15 @@ async function resultTasks(ctx) {
     row.request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
   }
   const summary = rows.length
-    ? rows.length + " done task" + (rows.length === 1 ? "" : "s") + ".\n"
-      + rows.map(row => "#" + row.task_no + " " + (row.assigned_ai || "") + " — " + clip(row.result_md || row.request, 80)).join("\n")
-    : "0 done tasks.";
-  return {
+    ? rows.length + " done task" + (rows.length === 1 ? "" : "s")
+    : "0 done tasks";
+  return spoken("Results", rows.length
+    ? taskLines(rows, row => row.result_md || row.request)
+    : ["Nothing finished yet."], {
     summary,
-    link: rows.length ? taskLink(ctx, rows[0].task_no) : queueLink(ctx),
+    read: true,
     data: { tasks: rows.map(row => ({ task_no: row.task_no, assigned_ai: row.assigned_ai, summary: clip(row.result_md || "", 180) })) },
-  };
+  });
 }
 
 async function queueTask(ctx, args) {
@@ -322,11 +352,9 @@ async function queueTask(ctx, args) {
       [hash],
     );
     if (existing[0]) {
-      return {
-        summary: "Task " + existing[0].task_no + " is already open.",
-        link: taskLink(ctx, existing[0].task_no),
+      return spoken("Queued", ["Task " + existing[0].task_no + " is already open."], {
         data: { task_no: existing[0].task_no, id: existing[0].id, deduped: true },
-      };
+      });
     }
   }
   const now = ctx.now();
@@ -379,26 +407,26 @@ async function queueTask(ctx, args) {
       const children = childPrepared.map(row => commitTask(ctx, row));
       return { parent, children };
     });
-    return {
-      summary: "Queued panel task " + created.parent.task_no + " for " + assignees.join(", ") + ".",
-      link: taskLink(ctx, created.parent.task_no),
+    return spoken("Queued", [
+      "Queued panel task " + created.parent.task_no + " for " + assignees.join(", ") + ".",
+    ], {
       data: { task_no: created.parent.task_no, id: created.parent.id, assignees },
       task: created.parent,
       write: { stage: "queue", status, task_category: category, vendor: assignees[0] || "" },
-    };
+    });
   }
 
   const assignment = await ownerAssignment(ctx, args.assigned_ai || args.ai || args.vendor || null);
   const prepared = await prepareTask(ctx, Object.assign({}, base, assignment));
   const task = commitTask(ctx, prepared);
   await addEntry(ctx, task, "request", request);
-  return {
-    summary: "Queued task " + task.task_no + (task.assigned_ai ? " for " + task.assigned_ai : "") + ".",
-    link: taskLink(ctx, task.task_no),
+  return spoken("Queued", [
+    "Queued task " + task.task_no + (task.assigned_ai ? " for " + task.assigned_ai : "") + ".",
+  ], {
     data: { task_no: task.task_no, id: task.id, status: task.status },
     task,
     write: { stage: "queue", status: task.status, task_category: category, vendor: task.assigned_ai || "" },
-  };
+  });
 }
 
 async function listConnectionTasks(ctx) {
@@ -421,12 +449,11 @@ async function listConnectionTasks(ctx) {
   bumpChecks(ctx, rows.length === 0);
   const who = vendor || "the fleet";
   const summary = rows.length
-    ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who + ".\n"
-      + rows.map(connectionTaskLine).join("\n")
-    : "0 tasks for " + who + ".";
-  return {
+    ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who
+    : "0 tasks for " + who;
+  return spoken("My Tasks", rows.length ? taskLines(rows) : ["Nothing is open."], {
     summary,
-    link: rows.length === 1 ? taskLink(ctx, rows[0].task_no) : queueLink(ctx),
+    read: true,
     data: {
       tasks: rows.map(row => {
         const task = publicTask(row);
@@ -441,13 +468,7 @@ async function listConnectionTasks(ctx) {
       task_category: "ops",
       vendor: ctx.actor.vendor,
     },
-  };
-}
-
-function connectionTaskLine(row) {
-  const from = taskSourceName(row);
-  return "#" + row.task_no + " " + row.status + " " + (row.assigned_ai || "unassigned")
-    + (from ? " from " + from : "") + " — " + clip(row.request, 80);
+  });
 }
 
 function taskSourceName(row) {
@@ -764,11 +785,9 @@ async function queueTaskFromConnection(ctx, args) {
     [hash, ctx.actor.connection_id],
   );
   if (existing[0]) {
-    return {
-      summary: "Task " + existing[0].task_no + " is already open.",
-      link: taskLink(ctx, existing[0].task_no),
+    return spoken("Queued", ["Task " + existing[0].task_no + " is already open."], {
       data: { task_no: existing[0].task_no, id: existing[0].id, deduped: true },
-    };
+    });
   }
   if (connectionOpenTasks(ctx) >= CONNECTION_OPEN_CAP) {
     throw new SiloError("open_cap", "A connection can have " + CONNECTION_OPEN_CAP + " open tasks.");
@@ -828,13 +847,13 @@ async function queueTaskFromConnection(ctx, args) {
     throw err;
   }
   const stored = reload(ctx, task.id);
-  return {
-    summary: "Queued task " + stored.task_no + (stored.assigned_ai ? " for " + stored.assigned_ai : "") + ".",
-    link: taskLink(ctx, stored.task_no),
+  return spoken("Queued", [
+    "Queued task " + stored.task_no + (stored.assigned_ai ? " for " + stored.assigned_ai : "") + ".",
+  ], {
     data: { task_no: stored.task_no, id: stored.id, status: stored.status },
     task: stored,
     write: { stage: "queue", status: stored.status, task_category: category, vendor: stored.assigned_ai || "" },
-  };
+  });
 }
 
 async function claimTask(ctx, args) {
@@ -885,15 +904,13 @@ async function claimTask(ctx, args) {
   const data = { task_no: updated.task_no, status: "working" };
   if (from) data.from_ai = from;
   const summary = acting.on_behalf
-    ? "Claimed task " + updated.task_no + " on behalf of " + acting.vendor + " (" + acting.id + ")."
+    ? "Claimed task " + updated.task_no + " on behalf of " + acting.vendor + "."
     : "Claimed task " + updated.task_no + (from ? " from " + from : "") + ".";
-  return {
-    summary,
-    link: taskLink(ctx, updated.task_no),
+  return spoken("Claimed", [summary], {
     data,
     task: updated,
     write: { stage: "claim", status: "working", task_category: updated.category, vendor: acting.vendor },
-  };
+  });
 }
 
 async function notClaimableMessage(ctx, task) {
@@ -937,7 +954,7 @@ async function assignedElsewhereMessage(ctx, task) {
 async function claimedByOtherMessage(ctx, task) {
   const who = await claimerPhrase(ctx, task.claimed_by_connection);
   const named = who ? ": " + who : "";
-  return "Another connection claimed that task" + named + ". That AI can complete it, or the owner can complete it on that AI's behalf.";
+  return "Another connection claimed that task" + named + ". That AI can complete it. The owner can complete it on that AI's behalf.";
 }
 
 async function completeTask(ctx, args) {
@@ -996,10 +1013,8 @@ async function completeTask(ctx, args) {
       work_ms: task.work_ms,
     });
   });
-  const behalf = acting && acting.on_behalf ? " on behalf of " + acting.vendor + " (" + acting.id + ")" : "";
-  return {
-    summary: "Completed task " + updated.task_no + behalf + ".",
-    link: taskLink(ctx, updated.task_no),
+  const behalf = acting && acting.on_behalf ? " on behalf of " + acting.vendor + "." : "";
+  return spoken("Completed", ["Completed task " + updated.task_no + behalf + "."], {
     data: { task_no: updated.task_no, status: "done", result_r2_key: updated.result_r2_key || null },
     task: updated,
     write: {
@@ -1010,7 +1025,7 @@ async function completeTask(ctx, args) {
       queue_ms: queueMs,
       work_ms: patch.work_ms,
     },
-  };
+  });
 }
 
 function setArchived(ctx, args, archive) {
@@ -1025,13 +1040,13 @@ function setArchived(ctx, args, archive) {
     ? { status, status_before_archive: task.status }
     : { status, status_before_archive: null });
   const updated = reload(ctx, task.id);
-  return {
-    summary: (archive ? "Archived task " : "Restored task ") + updated.task_no + ".",
-    link: taskLink(ctx, updated.task_no),
+  return spoken(archive ? "Archived" : "Restored", [
+    (archive ? "Archived task " : "Restored task ") + updated.task_no + ".",
+  ], {
     data: { task_no: updated.task_no, status },
     task: updated,
     write: { stage: archive ? "archive" : "unarchive", status, task_category: updated.category, vendor: updated.assigned_ai || "" },
-  };
+  });
 }
 
 async function rebalance(ctx) {
@@ -1072,16 +1087,14 @@ async function rebalance(ctx) {
     });
     moves.push({ task_no: task.task_no, from: from.vendor, to: target.vendor, why: exhaustedReason(ctx, from) });
   }
-  const summary = moves.length
-    ? "Moved " + moves.length + " task" + (moves.length === 1 ? "" : "s") + ".\n"
-      + moves.map(move => "#" + move.task_no + " " + move.from + " → " + move.to + " (" + move.why + ")").join("\n")
-    : "Nothing to move.";
-  return {
-    summary,
-    link: queueLink(ctx),
+  const lines = moves.length
+    ? ["Moved " + moves.length + " task" + (moves.length === 1 ? "" : "s") + "."]
+      .concat(moves.map(move => move.task_no + ". " + move.from + " → " + move.to + " (" + move.why + ")"))
+    : ["Nothing to move."];
+  return spoken("Rebalance", lines, {
     data: { moves },
     write: { stage: "rebalance", status: moves.length ? "inbox" : "unchanged", task_category: "ops" },
-  };
+  });
 }
 
 async function noteTask(ctx, args) {
@@ -1115,13 +1128,11 @@ async function noteTask(ctx, args) {
   }
   if (Object.keys(patch).length) updateRow(ctx.sql, "tasks", task.id, patch);
   const updated = reload(ctx, task.id);
-  return {
-    summary,
-    link: taskLink(ctx, updated.task_no),
+  return spoken("Noted", [summary], {
     data: { task_no: updated.task_no, round: updated.round, status: updated.status },
     task: updated,
     write: { stage: "note", status: updated.status, task_category: updated.category, vendor: updated.assigned_ai || "" },
-  };
+  });
 }
 
 async function presentConnection(ctx, row) {
@@ -1139,13 +1150,24 @@ async function performFleet(ctx, action, args) {
     const stored = ctx.sql.all(`SELECT id, vendor, plan, account_label, connect_method, wakeable, capability_tags, status FROM connections ORDER BY status, vendor`);
     const rows = [];
     for (const row of stored) rows.push(await presentConnection(ctx, row));
-    const summary = rows.length
-      ? rows.map(row => (row.vendor || "AI") + " | " + (row.plan || "—") + " | " + row.status
-        + " | " + (row.wakeable ? "wakeable" : "poll")
-        + (row.account_label ? " | " + row.account_label : "")
-        + " | " + row.id).join("\n")
-      : "No AIs onboarded.";
-    return { summary, link: queueLink(ctx), data: { connections: rows } };
+    rows.sort((a, b) => compareName(a.vendor, b.vendor) || String(a.id).localeCompare(String(b.id)));
+    const lines = [];
+    for (const row of rows) {
+      lines.push(...rosterLines({
+        vendor: row.vendor || "AI",
+        plan: row.plan || "unset",
+        status: row.status,
+        wake: row.wakeable ? "wake" : "poll",
+        id: row.id,
+        label: row.account_label || "",
+      }));
+    }
+    const summary = rows.length === 1 ? "1 AI" : rows.length + " AIs";
+    return spoken("Roster", lines.length ? lines : ["No AIs onboarded."], {
+      summary: rows.length ? summary : "",
+      read: true,
+      data: { connections: rows },
+    });
   }
   if (action === "onboard") return onboard(ctx, args);
   if (action === "rotate") return rotateConnection(ctx, args);
@@ -1207,12 +1229,14 @@ async function onboard(ctx, args) {
     status: "active",
     created_at: now,
   });
-  return {
-    summary: "Onboarded " + vendor + ". Connection key (shown once, store it now): " + rawKey,
-    link: queueLink(ctx),
+  return spoken("Onboard", [
+    "Onboarded " + vendor + ".",
+    "Key shown once. Store it now.",
+    rawKey,
+  ], {
     data: { connection_id: id, vendor, issued_key: rawKey },
     write: { stage: "onboard", status: "active", task_category: "ops", vendor, plan: row.plan || ctx.license.plan_tier },
-  };
+  });
 }
 
 async function rotateConnection(ctx, args) {
@@ -1230,12 +1254,14 @@ async function rotateConnection(ctx, args) {
     status: "active",
     created_at: now,
   });
-  return {
-    summary: "Rotated " + row.vendor + ". Connection key (shown once, store it now): " + rawKey,
-    link: queueLink(ctx),
+  return spoken("Rotated", [
+    "Rotated " + row.vendor + ".",
+    "Key shown once. Store it now.",
+    rawKey,
+  ], {
     data: { connection_id: row.id, vendor: row.vendor, issued_key: rawKey },
     write: { stage: "rotate", status: "active", task_category: "ops", vendor: row.vendor },
-  };
+  });
 }
 
 async function setConnectionActive(ctx, args, active) {
@@ -1243,12 +1269,12 @@ async function setConnectionActive(ctx, args, active) {
   const status = active ? "active" : "inactive";
   updateRow(ctx.sql, "connections", row.id, { status });
   await ctx.shared.setConnectionStatus(ctx.license.id, row.id, status);
-  return {
-    summary: (active ? "Reactivated " : "Deactivated ") + row.vendor + ".",
-    link: queueLink(ctx),
+  return spoken(active ? "Updated" : "Deactivated", [
+    (active ? "Reactivated " : "Deactivated ") + row.vendor + ".",
+  ], {
     data: { connection_id: row.id, status },
     write: { stage: active ? "activate" : "deactivate", status, task_category: "ops", vendor: row.vendor },
-  };
+  });
 }
 
 async function updateConnection(ctx, args) {
@@ -1288,12 +1314,10 @@ async function updateConnection(ctx, args) {
     created_at: updated.created_at,
   });
   if (updated.status !== "active") await ctx.shared.setConnectionStatus(ctx.license.id, updated.id, updated.status);
-  return {
-    summary: "Updated " + updated.vendor + ".",
-    link: queueLink(ctx),
+  return spoken("Updated", ["Updated " + updated.vendor + "."], {
     data: { connection_id: updated.id, vendor: updated.vendor, status: updated.status },
     write: { stage: "update", status: updated.status, task_category: "ops", vendor: updated.vendor, plan: updated.plan || ctx.license.plan_tier },
-  };
+  });
 }
 
 async function performUsage(ctx, action, args) {
@@ -1308,18 +1332,27 @@ async function performUsage(ctx, action, args) {
 
 function usageBoard(ctx) {
   requireOwner(ctx);
-  const connections = ctx.sql.all(`SELECT * FROM connections WHERE status = 'active' ORDER BY vendor`);
-  const lines = ["AI | % used | As of | Burn | Runway | "];
-  const rows = connections.map(row => {
+  const connections = ctx.sql.all(`SELECT * FROM connections WHERE status = 'active'`);
+  connections.sort((a, b) => compareName(a.vendor, b.vendor) || String(a.id).localeCompare(String(b.id)));
+  const rows = [];
+  const lines = [];
+  for (const row of connections) {
     const view = usageView(ctx, row);
-    lines.push([row.vendor, view.pctLabel, view.asOfLabel, view.burnLabel, view.runwayLabel, view.dot].join(" | "));
-    return Object.assign({ ai: row.vendor }, view);
-  });
-  return {
-    summary: rows.length ? lines.join("\n") : "No active AIs.",
-    link: queueLink(ctx),
+    lines.push(quotaLine({
+      name: row.vendor,
+      pct: view.pct_used,
+      asOf: view.as_of,
+      stale: view.stale || view.pct_used == null,
+    }));
+    rows.push(Object.assign({ ai: row.vendor }, view));
+  }
+  if (lines.length) lines.push(QUOTA_LEGEND);
+  const summary = rows.length === 1 ? "1 active" : rows.length + " active";
+  return spoken("Quota Board", lines.length ? lines : ["No active AIs."], {
+    summary: rows.length ? summary : "",
+    read: true,
     data: { rows },
-  };
+  });
 }
 
 async function usageMine(ctx, args) {
@@ -1332,11 +1365,17 @@ async function usageMine(ctx, args) {
     : null;
   if (!row) throw new SiloError("not_found", "Pass connection_id, or use the AI's connection key.");
   const view = usageView(ctx, row);
-  return {
-    summary: row.vendor + " " + view.pctLabel + " as of " + view.asOfLabel + (view.resets_at ? ", resets " + view.resets_at : "") + " " + view.dot,
-    link: queueLink(ctx),
+  const lines = [quotaLine({
+    name: row.vendor,
+    pct: view.pct_used,
+    asOf: view.as_of,
+    stale: view.stale || view.pct_used == null,
+  })];
+  if (view.resets_at) lines.push("Resets " + view.resets_at);
+  return spoken("My Usage", lines, {
+    read: true,
     data: Object.assign({ ai: row.vendor }, view),
-  };
+  });
 }
 
 async function usageLog(ctx, args) {
@@ -1368,9 +1407,7 @@ async function usageLog(ctx, args) {
     source,
     as_of: now,
   });
-  return {
-    summary: "Logged " + row.vendor + " at " + pct + "%.",
-    link: queueLink(ctx),
+  return spoken("Logged", ["Logged " + row.vendor + " at " + pct + "%."], {
     data: { ai: row.vendor, pct_used: pct, as_of: now },
     write: {
       stage: "usage",
@@ -1380,7 +1417,7 @@ async function usageLog(ctx, args) {
       plan: row.plan || ctx.license.plan_tier,
       usage_pct: pct,
     },
-  };
+  });
 }
 
 function performReports(ctx, action, args) {
@@ -1435,12 +1472,10 @@ async function saveReport(ctx, args) {
       });
     }
   }
-  return {
-    summary: "Saved " + name + ".",
-    link: queueLink(ctx),
+  return spoken("Saved", ["Saved " + name + "."], {
     data: { name },
     write: { stage: "save", status: "saved", task_category: "ops" },
-  };
+  });
 }
 
 async function loadReport(ctx, args) {
@@ -1457,11 +1492,14 @@ async function loadReport(ctx, args) {
   rows[0].spec_md = await openText(ctx, "saved_reports:" + rows[0].id + ":spec_md", rows[0].spec_md);
   if (rows[0].style) rows[0].style = await openText(ctx, "saved_reports:" + rows[0].id + ":style", rows[0].style);
   const style = rows[0].style || await readReportStyle(ctx);
-  return {
-    summary: rows[0].name + "\n" + clip(rows[0].spec_md, 500) + "\nStyle: " + clip(style, 180),
-    link: queueLink(ctx),
+  return spoken("Report", [
+    rows[0].name,
+    ...wrapPlain(clip(rows[0].spec_md, 500)),
+    ...wrapPlain("Style: " + clip(style, 180)),
+  ], {
+    read: true,
     data: { name: rows[0].name, spec_md: rows[0].spec_md, style, updated_at: rows[0].updated_at },
-  };
+  });
 }
 
 async function readReportStyle(ctx) {
@@ -1474,15 +1512,13 @@ async function reportStyle(ctx, args) {
   if (args.style) {
     const plain = clip(args.style, 1000);
     setSetting(ctx.sql, "report_style", await sealText(ctx, "settings:report_style", plain));
-    return {
-      summary: "Report style saved.",
-      link: queueLink(ctx),
+    return spoken("Style", ["Report style saved."], {
       data: { style: plain },
       write: { stage: "style", status: "saved", task_category: "ops" },
-    };
+    });
   }
   const style = await readReportStyle(ctx);
-  return { summary: style, link: queueLink(ctx), data: { style } };
+  return spoken("Style", wrapPlain(style), { read: true, data: { style } });
 }
 
 function health(ctx) {
@@ -1491,17 +1527,18 @@ function health(ctx) {
   const counts = ctx.sql.all(`SELECT status, COUNT(*) AS n FROM tasks GROUP BY status`);
   const connections = ctx.sql.all(`SELECT COUNT(*) AS n FROM connections`);
   const parts = counts.map(row => row.status + " " + row.n);
-  return {
-    summary: "Health check: schema v" + (version[0] ? version[0].version : 0)
-      + ", " + (parts.length ? parts.join(", ") : "no tasks")
-      + ", " + Number(connections[0].n) + " connections. The Notion coordinator check is unchanged.",
-    link: queueLink(ctx),
+  return spoken("Health", [
+    "schema v" + (version[0] ? version[0].version : 0),
+    parts.length ? parts.join(", ") : "no tasks",
+    Number(connections[0].n) + " connections",
+  ], {
+    read: true,
     data: {
       schema_version: version[0] ? Number(version[0].version) : 0,
       tasks: counts,
       connections: Number(connections[0].n),
     },
-  };
+  });
 }
 
 export function fireScheduled(sql, taskId, nowIso) {
@@ -1640,15 +1677,21 @@ function pruneQueueAttempts(ctx) {
 }
 
 export async function describeTask(ctx, taskNo) {
-  if (taskNo == null || taskNo === "") return "Task list placeholder.";
+  if (taskNo == null || taskNo === "") {
+    return plainReply("My Tasks", ["Nothing is open."], { summary: "0 tasks" });
+  }
   const rows = ctx.sql.all(
     `SELECT id, task_no, status, assigned_ai, request FROM tasks WHERE task_no = ?`,
     [Number(taskNo)],
   );
-  if (!rows[0]) return "Task page placeholder.";
+  if (!rows[0]) return plainReply("My Tasks", ["That task is not here."]);
   const request = await openText(ctx, "tasks:" + rows[0].id + ":request", rows[0].request);
-  return "Task " + rows[0].task_no + " (" + rows[0].status + ") " + (rows[0].assigned_ai || "")
-    + " — " + String(request || "").slice(0, 80);
+  return plainReply("My Tasks", [taskRowLine({
+    status: rows[0].status,
+    taskNo: rows[0].task_no,
+    title: request,
+    who: rows[0].assigned_ai || "inbox",
+  })]);
 }
 
 async function emit(ctx, write) {
@@ -2139,18 +2182,6 @@ export async function persistSideEffects(ctx, result, elapsedMs = 0) {
   await syncOpenCounts(ctx);
   if (result.task) await syncCron(ctx, result.task);
   await emit(ctx, Object.assign({}, result.write, { tool_latency_ms: elapsedMs }));
-}
-
-function taskLink(ctx, taskNo) {
-  return baseUrl(ctx) + "/app/t/" + taskNo;
-}
-
-function queueLink(ctx) {
-  return baseUrl(ctx) + "/app/tasks";
-}
-
-function baseUrl(ctx) {
-  return String(ctx.publicBase || "https://mcp.fleetlybots.com").replace(/\/$/, "");
 }
 
 function requiredText(value, code, message) {

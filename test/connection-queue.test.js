@@ -221,8 +221,8 @@ describe("connection tasks.queue", { concurrency: false }, () => {
 
     const roster = await mcp(env, KEY, "fleet", { action: "roster" });
     assert.equal(roster.isError, false, roster.text);
-    assert.match(roster.text, new RegExp("Claude \\| .* \\| " + claudeId));
-    for (const id of museIds) assert.match(roster.text, new RegExp("Muse \\| .* \\| " + id));
+    assert.match(roster.text, new RegExp("Claude · [^\\n]*" + claudeId));
+    for (const id of museIds) assert.match(roster.text, new RegExp("Muse · [^\\n]*" + id));
     const hidden = await mcp(env, claudeKey, "fleet", { action: "roster" });
     assert.equal(hidden.isError, true);
 
@@ -562,7 +562,7 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     const moved = await mcp(env, KEY, "tasks", { action: "rebalance" });
     assert.equal(moved.isError, false, moved.text);
     assert.match(moved.text, /Moved 1 task/);
-    assert.match(moved.text, /#2 Grok →/);
+    assert.match(moved.text, /2\. Grok →/);
     const after = sql.all(
       `SELECT assigned_ai, assigned_connection, claimed_by_connection, claimed_at, parent_task_id, chain_parent_id, chain_depth FROM tasks WHERE task_no = 2`,
     )[0];
@@ -848,8 +848,8 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     });
     assert.equal(ownerTask.isError, false, ownerTask.text);
     const mine = await mcp(env, firstKey, "tasks", { action: "list" });
-    assert.match(mine.text, /#1 inbox Claude from Muse — Trace the source/);
-    assert.match(mine.text, /#2 inbox Claude — Buyer wrote this/);
+    assert.match(mine.text, /#1 Trace the source · Claude · from Muse · inbox/);
+    assert.match(mine.text, /#2 Buyer wrote this · Claude · inbox/);
     assert.doesNotMatch(mine.text, /owner/i);
     const other = await mcp(env, secondKey, "tasks", { action: "list" });
     assert.match(other.text, /Buyer wrote this/);
@@ -859,10 +859,10 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     assert.match(stolen.text, /assigned to another AI/);
     const claimed = await mcp(env, firstKey, "tasks", { action: "claim", task_no: 1 });
     assert.equal(claimed.isError, false, claimed.text);
-    assert.match(claimed.text, /^Claimed task 1 from Muse\.\n/);
+    assert.match(claimed.text, /Claimed task 1 from Muse/);
     assert.doesNotMatch(claimed.text, /owner/i);
     const ownerClaim = await mcp(env, firstKey, "tasks", { action: "claim", task_no: 2 });
-    assert.match(ownerClaim.text, /^Claimed task 2\.\n/);
+    assert.match(ownerClaim.text, /Claimed task 2\./);
   });
 
   it("keeps note, rebalance, and archive owner-only", async () => {

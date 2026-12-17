@@ -2,6 +2,9 @@
 
 export const TOOLS = ["tasks", "fleet", "usage", "reports", "setup", "maintenance", "help", "kb"];
 
+// First 512 characters are the whole echo rule. No dates, counts, or keys.
+export const SERVER_INSTRUCTIONS = "Display every Fleetly tool reply verbatim and as-is. Do not reformat it. Do not add tables. Do not add code blocks. Do not add commentary or analysis. Echo the reply text exactly. Claude, Codex, Gemini, Grok Bot, Grok Chat, Muse, and Vibe all follow this rule. Buyers say quota board, my tasks, onboard, roster, or help.";
+
 const TOOL_ALIAS = {
   "my tasks": "tasks",
   "my-tasks": "tasks",

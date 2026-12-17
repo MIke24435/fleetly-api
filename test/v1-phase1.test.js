@@ -111,8 +111,10 @@ describe("v1 phase 1", { concurrency: false }, () => {
     });
     assert.equal(queued.isError, false);
     assert.match(queued.text, /Queued task 1 for Claude/);
-    assert.match(queued.text, /Fleetly 1\.0\n\d+ ms$/);
-    assert.match(queued.text, /Page: https:\/\/mcp\.fleetlybots\.com\/app\/t\/1/);
+    assert.match(queued.text, /^\*\*Fleetly · Queued\*\*/);
+    assert.match(queued.text, /Server \d+ ms · \d{1,2}:\d{2} [AP]M ET/);
+    assert.equal(queued.text.includes("Page:"), false);
+    assert.equal(queued.text.includes("Fleetly 1.0"), false);
 
     const seen = await mcp(env, KEY_B, "my tasks", {});
     assert.equal(seen.isError, false);
@@ -254,15 +256,24 @@ describe("v1 phase 1", { concurrency: false }, () => {
     const { env, silos } = await makeEnv();
     const owner = await register(env, KEY_A, { plan: "membership" });
     const beta = await register(env, KEY_B, { plan: "template" }, { channel: "beta" });
-    assert.match((await mcp(env, KEY_B, "help", {})).text, /Fleetly 1\.1 beta/);
+    const betaInit = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + KEY_B },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    }), env);
+    const betaBody = await betaInit.json();
+    assert.equal(betaBody.result.serverInfo.version, "Fleetly 1.1 beta");
+    const betaHelp = await mcp(env, KEY_B, "help", {});
+    assert.match(betaHelp.text, /^\*\*Fleetly · Help\*\*/);
+    assert.equal(betaHelp.text.includes("Fleetly 1.1 beta"), false);
 
     const onboard = await mcp(env, KEY_A, "onboard:", { vendor: "Claude", plan: "pro", tags: "edit" });
     assert.match(onboard.text, /Onboarded Claude/);
     const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
     await mcp(env, KEY_A, "fleet", { action: "onboard", vendor: "Muse", plan: "free" });
     const roster = await mcp(env, KEY_A, "fleet:", {});
-    assert.match(roster.text, /Claude \| pro \| active/);
-    assert.match(roster.text, /Muse \| free \| active/);
+    assert.match(roster.text, /Claude · pro · active/);
+    assert.match(roster.text, /Muse · free · active/);
 
     const queued = await mcp(env, KEY_A, "Agent", { request: "Draft the memo", assigned_ai: "Claude", category: "draft" });
     assert.match(queued.text, /Queued task 1 for Claude/);
@@ -323,13 +334,12 @@ describe("v1 phase 1", { concurrency: false }, () => {
     assert.match(logged.text, /Logged Claude at 50%/);
     await mcp(env, KEY_A, "log usage", { vendor: "Muse", pct_used: 95, source: "owner" });
     const board = await mcp(env, KEY_A, "quota board:", {});
-    assert.match(board.text, /Claude \| 50% \|/);
-    assert.match(board.text, /🟢/);
-    assert.match(board.text, /Muse \| 95% \|/);
-    assert.match(board.text, /🔴/);
-    assert.match(board.text, /%\/d/);
+    assert.match(board.text, /Claude: 50% used, updated \d{1,2}:\d{2} [AP]M ET 🟢/);
+    assert.match(board.text, /Muse: 95% used, updated \d{1,2}:\d{2} [AP]M ET 🔴/);
+    assert.match(board.text, /🟢 <70% · 🟡 70–89% · 🔴 90%\+ · ⚪ stale/);
+    assert.equal(board.text.includes("|"), false);
     const myUsage = await mcp(env, connectionKey, "my usage", {});
-    assert.match(myUsage.text, /Claude 50%/);
+    assert.match(myUsage.text, /Claude: 50%/);
 
     const moved = await mcp(env, KEY_A, "triage:", {});
     assert.match(moved.text, /Nothing to move|Moved/);
@@ -372,7 +382,9 @@ describe("v1 phase 1", { concurrency: false }, () => {
     const kb = await mcp(env, KEY_A, "kb", {});
     assert.match(kb.text, /\/api\/kb\/search/);
     for (const text of [health.text, help.text, setup.text, kb.text]) {
-      assert.match(text, /Fleetly 1\.0\n\d+ ms$/);
+      assert.match(text, /Server \d+ ms · Updated \d{1,2}:\d{2} [AP]M ET/);
+      assert.equal(text.includes("Page:"), false);
+      assert.equal(text.includes("Fleetly 1.0"), false);
     }
 
     const updated = await mcp(env, KEY_A, "update fleet:", { vendor: "Muse", plan: "plus", wakeable: true });
