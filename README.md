@@ -52,9 +52,11 @@ access token. `POST /api/v1/oauth/token` still swaps a key for a 14-day
 token. Tool arguments do not select the license.
 
 OAuth clients, sign-in sessions, authorization codes, and refresh tokens
-are in `FLEETLY_DB` (`v1/migrations/0001_oauth_sign_in.sql`). The worker
-creates those tables if they are missing. That file is not a migration for
-the update-send database.
+are in `FLEETLY_DB` (`v1/migrations/0001_oauth_sign_in.sql`). Authorize and
+token rejections are in `v1/migrations/0003_oauth_denials.sql` on that same
+database. The worker creates those tables if they are missing. Neither file
+is a migration for the update-send database. `GET /oauth/diagnostics` reads
+the rejection log and accepts only an `x-admin-key` operator.
 
 Each license is one Durable Object (`LicenseSilo`) with its own SQLite
 database. The class is a wrangler export, reached as `ctx.exports.LicenseSilo`,

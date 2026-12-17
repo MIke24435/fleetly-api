@@ -32,6 +32,13 @@ const GOOGLE_REDIRECT_HOSTS = new Set([
   "oauth-redirect-test.googleusercontent.com",
 ]);
 
+const POLICY_URI = "https://fleetlybots.com/privacy/";
+const TOS_URI = "https://fleetlybots.com/terms/";
+const DOCS_URI = "https://fleetlybots.com/limits/";
+const DENIAL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DENIAL_CAP = 200;
+const CLIENT_PREFIX_LEN = 8;
+
 export const OAUTH_MIGRATION_SQL = `-- OAuth 2.1 sign-in for MCP clients. Apply to FLEETLY_DB only.
 -- This is not a migration for the update-send database (binding DB).
 -- The worker also creates these tables when the first sign-in request runs.
@@ -108,7 +115,28 @@ CREATE INDEX IF NOT EXISTS idx_oauth_refresh_family ON oauth_refresh(family_id);
 CREATE INDEX IF NOT EXISTS idx_oauth_refresh_access ON oauth_refresh(access_key_hash);
 `;
 
+// Applied on its own. Prod D1 already ran 0001, so editing that file does
+// not create this table. recordDenial creates it when the table is missing.
+export const OAUTH_DENIALS_SQL = `-- Authorize and token rejections only. Apply to FLEETLY_DB only.
+-- A client id prefix, an error code, a parameter name, and a redirect host.
+-- No keys, codes, verifiers, or URLs.
+-- The worker deletes rows older than seven days and keeps at most 200.
+
+CREATE TABLE IF NOT EXISTS oauth_denials (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  step TEXT NOT NULL,
+  client_prefix TEXT NOT NULL,
+  error TEXT NOT NULL,
+  parameter TEXT NOT NULL,
+  redirect_host TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_denials_created ON oauth_denials(created_at);
+`;
+
 const migrated = new WeakSet();
+const denialReady = new WeakSet();
 
 export function migrationStatements(sql = OAUTH_MIGRATION_SQL) {
   const out = [];
@@ -181,6 +209,7 @@ export async function purgeOauthResidue(db, nowIso) {
     `DELETE FROM oauth_refresh WHERE expires_at <= ? OR rotated_at IS NOT NULL`,
     [now],
   );
+  await purgeDenials(db, now);
 }
 
 async function purgeStaleOauthClients(db, nowIso) {
@@ -258,7 +287,8 @@ function classify(path) {
     mount = "/mcp";
     rest = rest.slice("/mcp".length);
   }
-  if (rest === "/oauth/authorize" || rest === "/oauth/token" || rest === "/oauth/register" || rest === "/oauth/revoke") {
+  if (rest === "/oauth/authorize" || rest === "/oauth/token" || rest === "/oauth/register"
+    || rest === "/oauth/revoke" || rest === "/oauth/diagnostics") {
     return { type: "oauth", name: rest.slice("/oauth/".length), mount };
   }
   if (rest.startsWith("/oauth/") || (mount && path.startsWith("/mcp/oauth/"))) {
@@ -274,6 +304,9 @@ function resourceMetadata(origin) {
     bearer_methods_supported: ["header"],
     scopes_supported: ["mcp", "offline_access"],
     resource_name: "Fleetly",
+    resource_policy_uri: POLICY_URI,
+    resource_tos_uri: TOS_URI,
+    resource_documentation: DOCS_URI,
   };
 }
 
@@ -293,6 +326,9 @@ function asMetadata(origin, mount) {
     token_endpoint_auth_methods_supported: ["none"],
     scopes_supported: ["mcp", "offline_access"],
     authorization_response_iss_parameter_supported: true,
+    op_policy_uri: POLICY_URI,
+    op_tos_uri: TOS_URI,
+    service_documentation: DOCS_URI,
   };
 }
 
@@ -323,7 +359,9 @@ async function routeOauth(request, env, deps, url, kind) {
   if (kind.name === "token" && method === "POST") return token(request, env, deps, url);
   if (kind.name === "register" && method === "POST") return registerClient(request, env, deps);
   if (kind.name === "revoke" && method === "POST") return revokeToken(request, env, deps);
-  const allow = kind.name === "authorize" ? "GET, POST, OPTIONS" : "POST, OPTIONS";
+  if (kind.name === "diagnostics" && method === "GET") return oauthDiagnostics(request, env, deps);
+  const allow = kind.name === "authorize" ? "GET, POST, OPTIONS"
+    : kind.name === "diagnostics" ? "GET, OPTIONS" : "POST, OPTIONS";
   return oauthError("method", "Method not allowed.", 405, { Allow: allow });
 }
 
@@ -383,8 +421,14 @@ async function registerClient(request, env, deps) {
   }
   const registeredScope = grantedScope(params.scope);
   if (!registeredScope) return oauthError("invalid_client_metadata", "Scopes are mcp and offline_access.");
-  const uris = redirectList(params.redirect_uris);
-  if (!uris) return oauthError("invalid_redirect_uri", "One or more redirect URLs are not allowed.");
+  const listed = redirectList(params.redirect_uris);
+  if (!listed.uris) {
+    const description = listed.error === "too_many"
+      ? "A client can register at most 10 redirect URLs."
+      : "One or more redirect URLs are not allowed.";
+    return oauthError("invalid_redirect_uri", description);
+  }
+  const uris = listed.uris;
   const hash = await ipHash(request);
   await purgeStaleOauthClients(shared.db, now);
   const globalCount = countOf(await shared.db.all(`SELECT COUNT(*) AS n FROM oauth_clients`));
@@ -421,20 +465,28 @@ async function registerClient(request, env, deps) {
     response_types: ["code"],
     token_endpoint_auth_method: "none",
     scope: registeredScope,
+    policy_uri: POLICY_URI,
+    tos_uri: TOS_URI,
   }, 201);
 }
 
 async function authorizeGet(request, env, deps, url, mount) {
-  if (!(await allow(env, "oauth-session:" + clientIp(request)))) return htmlRate();
+  const query = readAuthorizeQuery(url);
+  if (!(await allow(env, "oauth-session:" + clientIp(request)))) {
+    await recordDenial(await denialShared(env, deps), denialFromQuery("temporarily_unavailable", "rate", query));
+    return htmlRate();
+  }
   const shared = await needShared(env, deps);
-  if (!shared) return htmlUnavailable();
+  if (!shared) {
+    await recordDenial(null, denialFromQuery("temporarily_unavailable", "database", query));
+    return htmlUnavailable();
+  }
   const origin = url.origin;
   const issuer = issuerFor(origin, mount);
-  const query = readAuthorizeQuery(url);
   const client = query.client_id ? await getClient(shared.db, query.client_id) : null;
   const problem = authorizeDecision(query, client, origin);
   if (problem) {
-    deny("authorize", problem.error);
+    await recordDenial(shared, denialFromQuery(problem.error, problem.parameter, query));
     if (problem.safe) return redirectError(query.redirect_uri, issuer, query.state, problem.error, problem.description);
     return htmlInvalid(problem.publicText || problem.description, query.redirect_uri);
   }
@@ -465,27 +517,67 @@ async function authorizeGet(request, env, deps, url, mount) {
 
 async function authorizePost(request, env, deps, url, mount) {
   const ip = clientIp(request);
-  if (!(await allow(env, "oauth-login:" + ip))) return htmlRate();
+  const query = readAuthorizeQuery(url);
+  if (!(await allow(env, "oauth-login:" + ip))) {
+    await recordDenial(await denialShared(env, deps), denialFromQuery("temporarily_unavailable", "rate", query));
+    return htmlRate();
+  }
   const shared = await needShared(env, deps);
-  if (!shared) return htmlUnavailable();
+  if (!shared) {
+    await recordDenial(null, denialFromQuery("temporarily_unavailable", "database", query));
+    return htmlUnavailable();
+  }
   const parsed = await readParams(request);
-  if (parsed.error === "too_large") return htmlInvalid("That sign-in request was too large.");
-  if (parsed.error) return htmlExpired();
+  if (parsed.error) {
+    await recordDenial(shared, denialFromQuery("invalid_request", "body", query));
+    if (parsed.error === "too_large") return htmlInvalid("That sign-in request was too large.");
+    return htmlExpired();
+  }
   const form = parsed.params;
   const cookie = readCookie(request, COOKIE);
   const csrf = String(form.csrf || "");
-  if (!cookie || !csrf || !timedEqual(cookie, csrf)) return htmlExpired();
+  if (!cookie || !csrf || !timedEqual(cookie, csrf)) {
+    await recordDenial(shared, denialFromQuery("access_denied", "csrf", query));
+    return htmlExpired();
+  }
   const now = new Date().toISOString();
   const session = await sessionByCsrf(shared.db, cookie);
-  if (!session || session.expires_at <= now) return htmlExpired();
-  const query = readAuthorizeQuery(url);
-  if (issuerFor(url.origin, mount) !== session.issuer || !sessionMatches(query, session, url.origin)) {
+  if (!session || session.expires_at <= now) {
+    await recordDenial(shared, denialFromQuery("access_denied", "session", query));
+    return htmlExpired();
+  }
+  const mismatch = sessionMismatch(query, session, url.origin);
+  if (issuerFor(url.origin, mount) !== session.issuer || mismatch) {
+    await recordDenial(shared, {
+      step: "authorize",
+      error: "access_denied",
+      parameter: issuerFor(url.origin, mount) !== session.issuer ? "session" : mismatch,
+      clientId: session.client_id,
+      redirectUri: session.redirect_uri,
+    });
     return htmlExpired();
   }
   const client = await getClient(shared.db, session.client_id);
-  if (!client || !registeredRedirect(client, session.redirect_uri)) return htmlExpired();
+  if (!client || !registeredRedirect(client, session.redirect_uri)) {
+    await recordDenial(shared, {
+      step: "authorize",
+      error: "invalid_request",
+      parameter: client ? "redirect_uri" : "client_id",
+      clientId: session.client_id,
+      redirectUri: session.redirect_uri,
+    });
+    return htmlExpired();
+  }
   const licenseKey = String(form.license_key || "").trim();
+  const sessionDenial = (error, parameter) => recordDenial(shared, {
+    step: "authorize",
+    error,
+    parameter,
+    clientId: session.client_id,
+    redirectUri: session.redirect_uri,
+  });
   if (!licenseKey || licenseKey.length > 200) {
+    await sessionDenial("invalid_request", "license_key");
     return signInPage({
       status: 400,
       clientName: client.client_name,
@@ -495,16 +587,22 @@ async function authorizePost(request, env, deps, url, mount) {
       error: "Enter the license key from your Fleetly purchase email.",
     });
   }
-  if (!(await allow(env, "oauth-login-key:" + await sha256Hex(licenseKey)))) return htmlRate();
+  if (!(await allow(env, "oauth-login-key:" + await sha256Hex(licenseKey)))) {
+    await sessionDenial("temporarily_unavailable", "rate");
+    return htmlRate();
+  }
   let auth;
   try {
     auth = await deps.resolveCredential(shared, licenseKey, deps.loadLicense, env);
   } catch (err) {
-    if (err && err.code === "unavailable") return htmlUnavailable();
+    if (err && err.code === "unavailable") {
+      await sessionDenial("temporarily_unavailable", "database");
+      return htmlUnavailable();
+    }
     throw err;
   }
   if (!auth || auth.kind !== "license_key") {
-    deny("authorize", "key");
+    await sessionDenial("access_denied", "license_key");
     return signInPage({
       status: 400,
       clientName: client.client_name,
@@ -515,7 +613,7 @@ async function authorizePost(request, env, deps, url, mount) {
     });
   }
   if (await shared.countOauth(auth.license_id, now) >= OAUTH_ACTIVE_CAP) {
-    deny("authorize", "cap");
+    await sessionDenial("access_denied", "license");
     return html(429, "Too many connections", `
       <h1>This license already has 10 connections</h1>
       <p>Rotating your license key disconnects every connected app. Rotate the key, or wait for a connection to expire, then start again from the app.</p>`);
@@ -531,7 +629,10 @@ async function authorizePost(request, env, deps, url, mount) {
     `DELETE FROM oauth_sessions WHERE csrf_hash = ? AND expires_at > ?`,
     [csrfHash, now],
   );
-  if (Number(consumed.changes || 0) !== 1) return htmlExpired();
+  if (Number(consumed.changes || 0) !== 1) {
+    await sessionDenial("access_denied", "session");
+    return htmlExpired();
+  }
   const code = newSecret();
   const expires = new Date(Date.now() + CODE_TTL_MS).toISOString();
   await shared.db.run(
@@ -553,28 +654,52 @@ async function authorizePost(request, env, deps, url, mount) {
   target.searchParams.set("code", code);
   target.searchParams.set("state", session.state);
   target.searchParams.set("iss", session.issuer);
+  // Chrome can cancel the 303 that follows this form post under form-action.
+  // A 200 page finishes the submission on this origin, then a meta refresh
+  // and a Continue link send the browser to the Google relay. The policy
+  // string is the same one the sign-in page already sent for that host.
+  if (googleRelayHost(session.redirect_uri)) return googleForward(target);
   return redirect(target, true);
 }
 
 async function token(request, env, deps, url) {
   const shared = await needShared(env, deps);
-  if (!shared) return unavailable();
+  if (!shared) {
+    await recordDenial(null, { step: "token", error: "temporarily_unavailable", parameter: "database" });
+    return unavailable();
+  }
   const now = new Date().toISOString();
   const address = rateLimitAddress(clientIp(request));
   if (!(await allowRaised(env, shared.db, "token-ip:" + address, capsOf(env).tokenIpHour, now))) {
+    await recordDenial(shared, { step: "token", error: "temporarily_unavailable", parameter: "rate", now });
     return rateLimited();
   }
   const parsed = await readParams(request);
-  if (parsed.error) return oauthError("invalid_request", "The token request could not be read.");
+  if (parsed.error) {
+    await recordDenial(shared, { step: "token", error: "invalid_request", parameter: "body", now });
+    return oauthError("invalid_request", "The token request could not be read.");
+  }
   // A public client may still send client_secret_post or client_secret_basic.
   // The secret is not a credential. PKCE, the client id, and the redirect are.
   const authed = publicClientAuth(request, parsed.params);
-  if (authed.error) return invalidClient();
+  if (authed.error) {
+    return tokenDenial(shared, {
+      error: "invalid_client",
+      parameter: "authorization",
+      clientId: String((parsed.params && parsed.params.client_id) || ""),
+      now,
+    }, "Unknown client.");
+  }
   const params = authed.params;
   const grant = String(params.grant_type || "").trim();
   if (grant === "authorization_code") return codeGrant(shared, env, params, url.origin, now);
   if (grant === "refresh_token") return refreshGrant(shared, env, params, url.origin, now);
-  return oauthError("unsupported_grant_type", "Supported grants are authorization_code and refresh_token.");
+  return tokenDenial(shared, {
+    error: "unsupported_grant_type",
+    parameter: "grant_type",
+    clientId: String(params.client_id || ""),
+    now,
+  }, "Supported grants are authorization_code and refresh_token.");
 }
 
 async function codeGrant(shared, env, params, origin, now) {
@@ -582,37 +707,60 @@ async function codeGrant(shared, env, params, origin, now) {
   const code = String(params.code || "").trim();
   const redirectUri = String(params.redirect_uri || "");
   const verifier = String(params.code_verifier || "");
+  const base = { clientId, redirectUri, now };
   if (!clientId || !code || !redirectUri || !verifier) {
-    return oauthError("invalid_request", "code, redirect_uri, client_id, and code_verifier are required.");
+    const parameter = !clientId ? "client_id" : !redirectUri ? "redirect_uri" : !code ? "code" : "code_verifier";
+    return tokenDenial(shared, Object.assign({ error: "invalid_request", parameter }, base),
+      "code, redirect_uri, client_id, and code_verifier are required.");
   }
-  if (!(await allow(env, "oauth-token:" + clientId.slice(0, 80) + ":code"))) return rateLimited();
+  if (!(await allow(env, "oauth-token:" + clientId.slice(0, 80) + ":code"))) {
+    return tokenDenial(shared, Object.assign({ error: "temporarily_unavailable", parameter: "rate" }, base),
+      "Too many attempts. Wait a minute and try again.", 429);
+  }
   const client = await getClient(shared.db, clientId);
-  if (!client || !client.grants.includes("authorization_code")) return invalidClient();
-  if (!validVerifier(verifier)) return oauthError("invalid_grant", "PKCE verification failed.");
+  if (!client || !client.grants.includes("authorization_code")) {
+    return tokenDenial(shared, Object.assign({ error: "invalid_client", parameter: "client_id" }, base), "Unknown client.");
+  }
+  if (!validVerifier(verifier)) {
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "code_verifier" }, base),
+      "PKCE verification failed.");
+  }
   const hash = await sha256Hex(code);
   const row = await codeRow(shared.db, hash);
   if (!row || row.client_id !== clientId || row.redirect_uri !== redirectUri) {
-    return oauthError("invalid_grant", "The authorization code is not valid.");
+    const parameter = row && row.client_id !== clientId ? "client_id"
+      : row && row.redirect_uri !== redirectUri ? "redirect_uri" : "code";
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter }, base),
+      "The authorization code is not valid.");
   }
-  if (!redirectAllowed(row.redirect_uri)) return oauthError("invalid_grant", "The authorization code is not valid.");
+  if (!redirectAllowed(row.redirect_uri)) {
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "redirect_uri" }, base),
+      "The authorization code is not valid.");
+  }
   if (params.resource != null && String(params.resource).trim() !== "") {
     const resource = canonicalResource(origin, params.resource);
-    if (!resource || resource !== row.resource) return oauthError("invalid_target", "The resource is not this Fleetly server.");
+    if (!resource || resource !== row.resource) {
+      return tokenDenial(shared, Object.assign({ error: "invalid_target", parameter: "resource" }, base),
+        "The resource is not this Fleetly server.");
+    }
   }
   const challenge = await s256(verifier);
   if (!timedEqual(challenge, row.code_challenge)) {
-    deny("token", "pkce");
-    return oauthError("invalid_grant", "PKCE verification failed.");
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "code_verifier" }, base),
+      "PKCE verification failed.");
   }
   if (row.used_at || row.expires_at <= now) {
     if (row.used_at) await revokeIssued(shared, row);
-    return oauthError("invalid_grant", "The authorization code is not valid.");
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "code" }, base),
+      "The authorization code is not valid.");
   }
   if (!(await epochCurrent(shared, row.license_id, row.key_epoch))) {
-    return oauthError("invalid_grant", "The authorization code is not valid.");
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "code" }, base),
+      "The authorization code is not valid.");
   }
   if (await shared.countOauth(row.license_id, now) >= OAUTH_ACTIVE_CAP) {
-    return oauthError("access_denied", "This license already has the maximum number of connected apps.", 403);
+    return tokenDenial(shared, Object.assign({ error: "access_denied", parameter: "license" }, base),
+      "This license already has the maximum number of connected apps.", 403);
   }
   const familyId = ulid();
   const pending = await prepareTokens(row.license_id, client, familyId, now, row.scope);
@@ -625,8 +773,8 @@ async function codeGrant(shared, env, params, origin, now) {
   if (Number(claimed.changes || 0) !== 1) {
     const again = await codeRow(shared.db, hash);
     if (again && again.used_at) await revokeIssued(shared, again);
-    deny("token", "reuse");
-    return oauthError("invalid_grant", "The authorization code is not valid.");
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "code" }, base),
+      "The authorization code is not valid.");
   }
   await storeTokens(shared, pending);
   return tokenResponse(pending);
@@ -635,34 +783,56 @@ async function codeGrant(shared, env, params, origin, now) {
 async function refreshGrant(shared, env, params, origin, now) {
   const clientId = String(params.client_id || "").trim();
   const refresh = String(params.refresh_token || "").trim();
-  if (!clientId || !refresh) return oauthError("invalid_request", "client_id and refresh_token are required.");
+  const base = { clientId, now };
+  if (!clientId || !refresh) {
+    return tokenDenial(shared, Object.assign({
+      error: "invalid_request",
+      parameter: clientId ? "refresh_token" : "client_id",
+    }, base), "client_id and refresh_token are required.");
+  }
   const client = await getClient(shared.db, clientId);
-  if (!client || !client.grants.includes("refresh_token")) return invalidClient();
+  if (!client || !client.grants.includes("refresh_token")) {
+    return tokenDenial(shared, Object.assign({ error: "invalid_client", parameter: "client_id" }, base), "Unknown client.");
+  }
   if (params.resource != null && String(params.resource).trim() !== "") {
     if (!canonicalResource(origin, params.resource)) {
-      return oauthError("invalid_target", "The resource is not this Fleetly server.");
+      return tokenDenial(shared, Object.assign({ error: "invalid_target", parameter: "resource" }, base),
+        "The resource is not this Fleetly server.");
     }
   }
   const hash = await sha256Hex(refresh);
   const row = await refreshRow(shared.db, hash);
   const family = row && row.client_id === clientId ? row.family_id : "unknown";
-  if (!(await allow(env, "oauth-token:" + clientId.slice(0, 80) + ":" + family))) return rateLimited();
-  if (!row || row.client_id !== clientId) return oauthError("invalid_grant", "The refresh token is not valid.");
+  if (!(await allow(env, "oauth-token:" + clientId.slice(0, 80) + ":" + family))) {
+    return tokenDenial(shared, Object.assign({ error: "temporarily_unavailable", parameter: "rate" }, base),
+      "Too many attempts. Wait a minute and try again.", 429);
+  }
+  if (!row || row.client_id !== clientId) {
+    return tokenDenial(shared, Object.assign({
+      error: "invalid_grant",
+      parameter: row ? "client_id" : "refresh_token",
+    }, base), "The refresh token is not valid.");
+  }
   if (row.rotated_at) {
     await revokeFamily(shared, row.family_id);
-    deny("token", "refresh_reuse");
-    return oauthError("invalid_grant", "The refresh token is no longer valid.");
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "refresh_token" }, base),
+      "The refresh token is no longer valid.");
   }
-  if (row.expires_at <= now) return oauthError("invalid_grant", "The refresh token has expired.");
+  if (row.expires_at <= now) {
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "refresh_token" }, base),
+      "The refresh token has expired.");
+  }
   if (!(await epochCurrent(shared, row.license_id, row.key_epoch))) {
     await revokeFamily(shared, row.family_id);
-    return oauthError("invalid_grant", "The refresh token is not valid.");
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "refresh_token" }, base),
+      "The refresh token is not valid.");
   }
   const existing = await shared.getAuth(row.access_key_hash);
   const replacing = !!(existing && existing.kind === "oauth" && existing.key_status === "active"
     && (!existing.expires_at || existing.expires_at > now));
   if (await shared.countOauth(row.license_id, now) >= OAUTH_ACTIVE_CAP && !replacing) {
-    return oauthError("access_denied", "This license already has the maximum number of connected apps.", 403);
+    return tokenDenial(shared, Object.assign({ error: "access_denied", parameter: "license" }, base),
+      "This license already has the maximum number of connected apps.", 403);
   }
   const pending = await prepareTokens(row.license_id, client, row.family_id, now, row.scope);
   const claimed = await shared.db.run(
@@ -672,8 +842,8 @@ async function refreshGrant(shared, env, params, origin, now) {
   if (Number(claimed.changes || 0) !== 1) {
     const again = await refreshRow(shared.db, hash);
     if (again && again.rotated_at) await revokeFamily(shared, again.family_id);
-    deny("token", "refresh_reuse");
-    return oauthError("invalid_grant", "The refresh token is not valid.");
+    return tokenDenial(shared, Object.assign({ error: "invalid_grant", parameter: "refresh_token" }, base),
+      "The refresh token is not valid.");
   }
   if (replacing) await retireOauthKey(shared, row.access_key_hash);
   await storeTokens(shared, pending);
@@ -873,49 +1043,49 @@ function registeredRedirect(client, redirectUri) {
 function authorizeDecision(query, client, origin) {
   const safe = !!(client && registeredRedirect(client, query.redirect_uri));
   if (!query.client_id || !client) {
-    return { error: "invalid_request", description: "Unknown client.", publicText: "This connection link isn't valid. Start again from the app.", safe: false };
+    return { error: "invalid_request", parameter: "client_id", description: "Unknown client.", publicText: "This connection link isn't valid. Start again from the app.", safe: false };
   }
   if (!safe) {
     return {
       error: "invalid_request",
+      parameter: "redirect_uri",
       description: "The redirect URL doesn't match this app.",
       publicText: "This app's return address isn't one Fleetly allows, so nothing was sent back.",
       safe: false,
     };
   }
   if (query.response_mode && query.response_mode !== "query") {
-    return { error: "invalid_request", description: "Only query response mode is supported.", safe: true };
+    return { error: "invalid_request", parameter: "response_mode", description: "Only query response mode is supported.", safe: true };
   }
   if (query.response_type !== "code") {
-    return { error: "unsupported_response_type", description: "Only the authorization code response is supported.", safe: true };
+    return { error: "unsupported_response_type", parameter: "response_type", description: "Only the authorization code response is supported.", safe: true };
   }
   if (!validChallenge(query.code_challenge, query.code_challenge_method)) {
-    return { error: "invalid_request", description: "PKCE S256 is required.", safe: true };
+    return { error: "invalid_request", parameter: "code_challenge", description: "PKCE S256 is required.", safe: true };
   }
   if (!cleanState(query.state)) {
-    return { error: "invalid_request", description: "A state value is required.", safe: true };
+    return { error: "invalid_request", parameter: "state", description: "A state value is required.", safe: true };
   }
   if (!scopeOk(query.scope)) {
-    return { error: "invalid_scope", description: "Scopes are mcp and offline_access.", safe: true };
+    return { error: "invalid_scope", parameter: "scope", description: "Scopes are mcp and offline_access.", safe: true };
   }
   if (!canonicalResource(origin, query.resource)) {
-    return { error: "invalid_target", description: "The resource is not this Fleetly server.", safe: true };
+    return { error: "invalid_target", parameter: "resource", description: "The resource is not this Fleetly server.", safe: true };
   }
   return null;
 }
 
-function sessionMatches(query, session, origin) {
-  const scope = grantedScope(query.scope);
+function sessionMismatch(query, session, origin) {
+  if (query.client_id !== session.client_id) return "client_id";
+  if (query.redirect_uri !== session.redirect_uri) return "redirect_uri";
+  if (query.state !== session.state) return "state";
+  if (query.code_challenge !== session.code_challenge || query.code_challenge_method !== "S256") return "code_challenge";
+  if (query.response_type !== "code") return "response_type";
+  if (query.response_mode && query.response_mode !== "query") return "response_mode";
+  if (grantedScope(query.scope) !== session.scope) return "scope";
   const resource = canonicalResource(origin, query.resource || session.resource);
-  return query.client_id === session.client_id
-    && query.redirect_uri === session.redirect_uri
-    && query.state === session.state
-    && query.code_challenge === session.code_challenge
-    && query.code_challenge_method === "S256"
-    && query.response_type === "code"
-    && (!query.response_mode || query.response_mode === "query")
-    && scope === session.scope
-    && resource === session.resource;
+  if (!resource || resource !== session.resource) return "resource";
+  return "";
 }
 
 async function sessionByCsrf(db, csrf) {
@@ -934,6 +1104,9 @@ async function refreshRow(db, hash) {
 }
 
 function readAuthorizeQuery(url) {
+  // prompt, access_type, include_granted_scopes, login_hint, and nonce are
+  // ignored. They must not change which scope is granted or which resource
+  // the code is bound to. PKCE S256 and the exact redirect URI still apply.
   const q = url.searchParams;
   return {
     client_id: q.get("client_id") || "",
@@ -953,6 +1126,7 @@ function canonicalResource(origin, resource) {
   if (resource == null || String(resource).trim() === "") return canonical;
   const value = String(resource).trim();
   if (value === canonical || value === canonical + "/") return canonical;
+  if (value === origin || value === origin + "/") return canonical;
   return "";
 }
 
@@ -970,26 +1144,26 @@ function grantsOf(value) {
 }
 
 function redirectList(value) {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 10) return null;
+  if (!Array.isArray(value) || value.length < 1) return { uris: null, error: "invalid" };
+  if (value.length > 10) return { uris: null, error: "too_many" };
   const uris = [];
   for (const item of value) {
-    if (typeof item !== "string" || !redirectAllowed(item)) return null;
+    if (typeof item !== "string" || !redirectAllowed(item)) return { uris: null, error: "invalid" };
     if (!uris.includes(item)) uris.push(item);
   }
-  return uris.length ? uris : null;
+  return uris.length ? { uris, error: "" } : { uris: null, error: "invalid" };
 }
 
 function grantedScope(scope) {
-  if (scope == null || String(scope).trim() === "") return "mcp";
-  const requested = String(scope).trim().split(/\s+/);
-  const seen = new Set();
+  // Unknown scopes (openid, email, profile, a Google scope) are ignored.
+  // They never add a grant. The token is always mcp, plus offline_access
+  // when the client asked for that exact scope.
+  const requested = String(scope == null ? "" : scope).trim().split(/\s+/);
+  let offline = false;
   for (const part of requested) {
-    if (part !== "mcp" && part !== "offline_access") return "";
-    seen.add(part);
+    if (part === "offline_access") offline = true;
   }
-  const ordered = ["mcp"];
-  if (seen.has("offline_access")) ordered.push("offline_access");
-  return ordered.join(" ");
+  return offline ? "mcp offline_access" : "mcp";
 }
 
 function scopeOk(scope) {
@@ -1196,8 +1370,189 @@ function readCookie(request, name) {
   return "";
 }
 
-function deny(step, reason) {
-  console.log(JSON.stringify({ event: "oauth_denied", step, reason }));
+const DENIAL_STEPS = new Set(["authorize", "token"]);
+const DENIAL_ERRORS = new Set([
+  "invalid_request",
+  "invalid_client",
+  "invalid_grant",
+  "unauthorized_client",
+  "unsupported_grant_type",
+  "unsupported_response_type",
+  "invalid_scope",
+  "access_denied",
+  "invalid_target",
+  "temporarily_unavailable",
+  "server_error",
+]);
+const DENIAL_PARAMETERS = new Set([
+  "client_id",
+  "redirect_uri",
+  "response_type",
+  "response_mode",
+  "code_challenge",
+  "state",
+  "scope",
+  "resource",
+  "body",
+  "csrf",
+  "session",
+  "license_key",
+  "rate",
+  "database",
+  "grant_type",
+  "code",
+  "code_verifier",
+  "refresh_token",
+  "authorization",
+  "license",
+]);
+
+function denialFromQuery(error, parameter, query) {
+  return {
+    step: "authorize",
+    error,
+    parameter,
+    clientId: query && query.client_id,
+    redirectUri: query && query.redirect_uri,
+  };
+}
+
+function denialLabel(value, allowed) {
+  const text = String(value || "");
+  return allowed.has(text) ? text : "request";
+}
+
+function clientPrefix(clientId) {
+  const value = String(clientId || "").replace(/[^A-Za-z0-9_-]/g, "");
+  return value.slice(0, CLIENT_PREFIX_LEN);
+}
+
+function redirectHostOnly(value) {
+  try {
+    const url = new URL(String(value || ""));
+    if (url.username || url.password) return "";
+    if (url.protocol !== "https:" && url.protocol !== "http:") return "";
+    const host = url.hostname;
+    if (!host || host.length > 253) return "";
+    return host;
+  } catch (e) {
+    return "";
+  }
+}
+
+async function denialShared(env, deps) {
+  try { return await needShared(env, deps); } catch (err) { return null; }
+}
+
+function denialLogFailed() {
+  console.log(JSON.stringify({ event: "oauth_denial_log_failed" }));
+}
+
+async function ensureDenials(db) {
+  if (!db || denialReady.has(db)) return true;
+  try {
+    for (const statement of migrationStatements(OAUTH_DENIALS_SQL)) await db.run(statement);
+    denialReady.add(db);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+async function recordDenial(shared, fields) {
+  const spec = fields || {};
+  const row = {
+    step: denialLabel(spec.step, DENIAL_STEPS),
+    error: denialLabel(spec.error, DENIAL_ERRORS),
+    parameter: denialLabel(spec.parameter, DENIAL_PARAMETERS),
+    client_prefix: clientPrefix(spec.clientId),
+    redirect_host: redirectHostOnly(spec.redirectUri),
+  };
+  const createdAt = spec.now || new Date().toISOString();
+  console.log(JSON.stringify({
+    event: "oauth_denied",
+    step: row.step,
+    error: row.error,
+    parameter: row.parameter,
+    client_prefix: row.client_prefix,
+    redirect_host: row.redirect_host,
+  }));
+  const db = shared && shared.db;
+  if (!db) return;
+  try {
+    if (!(await ensureDenials(db))) {
+      denialLogFailed();
+      return;
+    }
+    await db.run(
+      `INSERT INTO oauth_denials (
+        id, created_at, step, client_prefix, error, parameter, redirect_host
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [ulid(), createdAt, row.step, row.client_prefix, row.error, row.parameter, row.redirect_host],
+    );
+    await purgeDenials(db, createdAt);
+  } catch (err) {
+    denialLogFailed();
+  }
+}
+
+async function purgeDenials(db, nowIso) {
+  if (!db) return;
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs)) return;
+  try {
+    if (!(await ensureDenials(db))) {
+      denialLogFailed();
+      return;
+    }
+    const cutoff = new Date(nowMs - DENIAL_TTL_MS).toISOString();
+    await db.run(`DELETE FROM oauth_denials WHERE created_at <= ?`, [cutoff]);
+    await db.run(
+      `DELETE FROM oauth_denials WHERE id NOT IN (
+        SELECT id FROM oauth_denials ORDER BY created_at DESC, id DESC LIMIT ?
+      )`,
+      [DENIAL_CAP],
+    );
+  } catch (err) {
+    denialLogFailed();
+  }
+}
+
+async function tokenDenial(shared, fields, description, status) {
+  await recordDenial(shared, Object.assign({ step: "token" }, fields || {}));
+  if (fields && fields.error === "invalid_client") return invalidClient();
+  return oauthError(fields && fields.error, description, status);
+}
+
+function unauthorizedOperator() {
+  return json({ ok: false, error: "unauthorized" }, 401);
+}
+
+async function oauthDiagnostics(request, env, deps) {
+  if (!(await allow(env, "oauth-diagnostics:" + clientIp(request)))) return rateLimited();
+  const shared = await needShared(env, deps);
+  if (!shared || typeof shared.getOperator !== "function") return unavailable();
+  // Same gate as /api/v1/admin: the x-admin-key header, checked as an active
+  // operator. A license key, connection key, or OAuth token is not an operator.
+  const presented = request.headers.get("x-admin-key") || "";
+  if (!presented) return unauthorizedOperator();
+  const operator = await shared.getOperator(await sha256Hex(presented));
+  if (!operator || operator.status !== "active") return unauthorizedOperator();
+  const now = new Date().toISOString();
+  try {
+    if (!(await ensureDenials(shared.db))) return json({ denials: [] }, 200);
+    await purgeDenials(shared.db, now);
+    const rows = await shared.db.all(
+      `SELECT created_at, step, client_prefix, error, parameter, redirect_host
+         FROM oauth_denials
+        ORDER BY created_at DESC, id DESC
+        LIMIT 50`,
+    );
+    return json({ denials: rows }, 200);
+  } catch (err) {
+    denialLogFailed();
+    return json({ denials: [] }, 200);
+  }
 }
 
 function json(data, status, extra) {
@@ -1254,6 +1609,21 @@ function redirect(target, clearCookie) {
   };
   if (clearCookie) headers["Set-Cookie"] = cookieHeader("", 0);
   return new Response(null, { status: 303, headers });
+}
+
+function googleRelayHost(redirectUri) {
+  try { return GOOGLE_REDIRECT_HOSTS.has(new URL(redirectUri).hostname); } catch (e) { return false; }
+}
+
+function googleForward(target) {
+  const href = target.toString();
+  let origin = "";
+  try { origin = target.origin; } catch (e) { origin = ""; }
+  const main = `
+    <h1>Returning to Google</h1>
+    <p>Fleetly is sending you back to finish connecting.</p>
+    <p><a href="${escapeHtml(href)}">Continue</a></p>`;
+  return html(200, "Returning to Google", main, cookieHeader("", 0), origin, href);
 }
 
 function redirectError(redirectUri, issuer, state, error, description) {
@@ -1338,7 +1708,7 @@ function htmlUnavailable() {
     <p>Try again in a minute.</p>`);
 }
 
-function html(status, title, main, cookie, formOrigin) {
+function html(status, title, main, cookie, formOrigin, refreshUrl) {
   const headers = {
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store",
@@ -1349,12 +1719,16 @@ function html(status, title, main, cookie, formOrigin) {
     "Content-Security-Policy": contentSecurityPolicy(formOrigin),
   };
   if (cookie) headers["Set-Cookie"] = cookie;
+  const refresh = refreshUrl
+    ? `<meta http-equiv="refresh" content="0;url=${escapeHtml(refreshUrl)}">`
+    : "";
   const page = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+${refresh}
 <title>${escapeHtml(title)}</title>
 <style>
 body{margin:0;background:#f4f1ea;color:#11130f;font-family:Georgia,"Iowan Old Style",Palatino,serif}
