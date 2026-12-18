@@ -689,6 +689,14 @@ export async function provisionLicenseKey(shared, env, key, found, options) {
   const existing = await shared.getAuth(keyHash);
   if (existing) {
     await rememberLicensePointer(env, existing.license_id, key);
+    if (found && found.record && found.record.source === "no_card_trial" && typeof shared.stampSignupIdentity === "function") {
+      await shared.stampSignupIdentity(existing.license_id, {
+        email: found.record.email || null,
+        canonical_email: found.record.canonical_email || null,
+        signup_ip_hash: found.record.signup_ip_hash || null,
+        signup_ua_hash: found.record.signup_ua_hash || null,
+      });
+    }
     return { row: existing, created: false };
   }
   const now = new Date().toISOString();
@@ -722,6 +730,11 @@ export async function provisionLicenseKey(shared, env, key, found, options) {
       stripe_price_id: billing.stripe_price_id,
       legacy_plan: billing.legacy_plan,
       trial_notice_sent: billing.trial_notice_sent,
+      email: found.record && found.record.source === "no_card_trial" ? (found.record.email || null) : null,
+      canonical_email: found.record && found.record.source === "no_card_trial" ? (found.record.canonical_email || null) : null,
+      signup_ip_hash: found.record && found.record.source === "no_card_trial" ? (found.record.signup_ip_hash || null) : null,
+      signup_ua_hash: found.record && found.record.source === "no_card_trial" ? (found.record.signup_ua_hash || null) : null,
+      abuse_flag: found.record && found.record.source === "no_card_trial" ? (found.record.abuse_flag || null) : null,
     });
     await shared.insertKey({
       key_hash: keyHash,

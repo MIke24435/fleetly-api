@@ -338,3 +338,5 @@ export async function adminAuthorized(provided, secret) {
   if (!secret) return false;
   return secretsMatch(provided || "", secret);
 }
+
+export { canonicalizeEmail } from "./v1/signup-abuse.js";
