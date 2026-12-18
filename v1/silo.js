@@ -10,6 +10,7 @@ import { buildMetric } from "./metrics.js";
 import { writeOpenCounts } from "./counts.js";
 import { utf8 } from "./backup.js";
 import { formatEt, plainReply, quotaLine, QUOTA_LEGEND, rosterLines, taskLegend, taskRowLine, wrapPlain } from "./reply.js";
+import { issuePingToken } from "./ping.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -110,7 +111,7 @@ export function makeConnectionKey() {
 }
 
 const TASK_ACTIONS = ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note", "get"];
-const FLEET_ACTIONS = ["roster", "onboard", "deactivate", "update", "rotate"];
+const FLEET_ACTIONS = ["roster", "onboard", "deactivate", "update", "rotate", "ping_url"];
 const USAGE_ACTIONS = ["board", "mine", "log"];
 const REPORT_ACTIONS = ["save", "load", "style"];
 const SHOW_ACTIONS = ["show"];
@@ -184,6 +185,7 @@ export function featuresFor(tool, action, args) {
     "fleet.roster": "fleet.roster",
     "fleet.onboard": "fleet.onboard",
     "fleet.rotate": "fleet.rotate",
+    "fleet.ping_url": "fleet.ping_url",
     "fleet.deactivate": "fleet.deactivate",
     "fleet.update": "fleet.update",
     "usage.board": "usage.board",
@@ -1345,6 +1347,7 @@ async function presentConnection(ctx, row) {
 }
 
 async function performFleet(ctx, action, args) {
+  if (action === "ping_url") return issueConnectionPing(ctx, args);
   requireOwner(ctx);
   if (action === "roster") {
     const stored = ctx.sql.all(`SELECT id, vendor, plan, account_label, connect_method, wakeable, webhook_url, capability_tags, status FROM connections ORDER BY vendor, id`);
@@ -1380,6 +1383,57 @@ async function performFleet(ctx, action, args) {
   if (action === "deactivate") return setConnectionActive(ctx, args, false);
   if (action === "update") return updateConnection(ctx, args);
   throw new SiloError("unknown_action", unknownToolAction("fleet"));
+}
+
+async function issueConnectionPing(ctx, args) {
+  let row;
+  if (ctx.actor && ctx.actor.kind === "connection") {
+    row = ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [ctx.actor.connection_id])[0];
+    if (!row || row.status !== "active") throw new SiloError("not_found", "No AI with that name.");
+    const requested = args.connection_id || args.vendor || args.ai || args.name;
+    if (requested) {
+      const text = String(requested).trim();
+      const same = text === row.id || text.toLowerCase() === String(row.vendor || "").toLowerCase();
+      if (!same) throw new SiloError("forbidden", "A connection can only change its own ping URL.");
+    }
+  } else {
+    requireOwner(ctx);
+    row = requireConnection(ctx, args);
+    if (row.status !== "active") throw new SiloError("inactive", "That AI is not active.");
+  }
+  let outcome;
+  try {
+    outcome = await issuePingToken(ctx.shared, {
+      licenseId: ctx.license.id,
+      connectionId: row.id,
+      rotate: args.rotate === true,
+      revoke: args.revoke === true,
+      publicBase: ctx.publicBase,
+    });
+  } catch (err) {
+    if (err && err.code === "bad_ping") throw new SiloError("bad_ping", "Pass rotate or revoke, not both.");
+    throw new SiloError("not_found", "No AI with that name.");
+  }
+  if (outcome.revoked) {
+    return spoken("Updated", ["Ping URL revoked for " + (row.vendor || "AI") + "."], {
+      data: { connection_id: row.id, revoked: true },
+      write: { stage: "ping_url", status: "revoked", task_category: "ops", vendor: row.vendor || "" },
+    });
+  }
+  if (outcome.exists) {
+    return spoken("Setup", ["Ping URL already exists.", "Rotate it to replace the old one."], {
+      read: true,
+      data: { connection_id: row.id, exists: true },
+    });
+  }
+  return spoken("Setup", [
+    (outcome.rotated ? "Rotated ping URL for " : "Ping URL for ") + (row.vendor || "AI") + ".",
+    "Shown once. Store it now.",
+    outcome.ping_url,
+  ], {
+    data: { connection_id: row.id },
+    write: { stage: "ping_url", status: "active", task_category: "ops", vendor: row.vendor || "" },
+  });
 }
 
 async function onboard(ctx, args) {
@@ -2328,6 +2382,24 @@ function nextTaskNo(sql) {
   return Number(rows[0].n);
 }
 
+// Inbox and working tasks this connection can claim or already holds.
+// Name match covers owner-queued rows that store the vendor and no id.
+export function countClaimableTasks(sql, connectionId) {
+  const id = String(connectionId || "");
+  const conn = sql.all(`SELECT id, vendor, status FROM connections WHERE id = ?`, [id])[0];
+  if (!conn || conn.status !== "active") return 0;
+  const rows = sql.all(
+    `SELECT COUNT(*) AS n FROM tasks
+     WHERE status IN ('inbox', 'working')
+       AND (
+         assigned_connection = ?
+         OR (assigned_connection IS NULL AND lower(assigned_ai) = lower(?))
+       )`,
+    [id, conn.vendor || ""],
+  );
+  return Number(rows[0] && rows[0].n || 0);
+}
+
 function publicTask(row) {
   return {
     task_no: row.task_no,
@@ -2469,5 +2541,397 @@ function decodeB64(value) {
     return out;
   } catch (e) {
     return null;
+  }
+}
+
+const IMPORT_MAX = 100;
+const IMPORT_TEXT_MAX = 200000;
+const IMPORT_REF_MAX = 500;
+
+function failImport(code, message, status, conflicts, planned) {
+  const err = new SiloError(code, message || code);
+  err.httpStatus = status || 400;
+  err.conflicts = conflicts || [];
+  if (planned) err.planned = planned;
+  return err;
+}
+
+function positiveInt(value) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0 || value > 1000000000) return null;
+  return value;
+}
+
+function boundedText(value, max, code) {
+  if (value == null) return "";
+  const text = String(value);
+  if (text.length > max) throw failImport(code, "Text is too large.");
+  return text;
+}
+
+function parseImportDate(value) {
+  if (value == null || value === "") return null;
+  if (typeof value !== "string") throw failImport("bad_date", "Invalid date.");
+  const text = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)?$/.test(text)) {
+    throw failImport("bad_date", "Invalid date.");
+  }
+  const ms = Date.parse(text);
+  if (!Number.isFinite(ms)) throw failImport("bad_date", "Invalid date.");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text + "T00:00:00.000Z";
+  return new Date(ms).toISOString();
+}
+
+function importStatus(value) {
+  if (value == null || value === "") return "inbox";
+  const text = String(value).trim().toLowerCase();
+  if (text === "inbox" || text === "working" || text === "done" || text === "archived") return text;
+  throw failImport("bad_status", "Status must be inbox, working, done, or archived.");
+}
+
+function uniqueSorted(nums) {
+  return [...new Set(nums)].sort((a, b) => a - b);
+}
+
+async function importAssignment(ctx, raw) {
+  const connectionId = raw.connection_id == null ? "" : String(raw.connection_id).trim();
+  const name = raw.assigned_ai == null ? "" : String(raw.assigned_ai).trim();
+  if (connectionId) {
+    const resolved = await resolveAssignee(ctx, connectionId);
+    if (resolved.assignee) {
+      return { assigned_ai: clip(resolved.assignee.vendor, 80), assigned_connection: resolved.assignee.id };
+    }
+  }
+  if (name) {
+    const resolved = await resolveAssignee(ctx, name);
+    if (resolved.assignee) {
+      return { assigned_ai: clip(resolved.assignee.vendor, 80), assigned_connection: resolved.assignee.id };
+    }
+    return { assigned_ai: clip(name, 80), assigned_connection: null };
+  }
+  return { assigned_ai: null, assigned_connection: null };
+}
+
+async function loadExistingTasks(ctx) {
+  const rows = ctx.sql.all(`SELECT * FROM tasks`);
+  for (const row of rows) {
+    row.task_no = Number(row.task_no);
+    row.external_plain = null;
+    if (row.external_ref) {
+      row.external_plain = await openMaybe(ctx, "tasks:" + row.id + ":external_ref", row.external_ref);
+    }
+  }
+  return rows;
+}
+
+async function readStoredResult(ctx, row) {
+  if (!row) return null;
+  if (row.result_r2_key) {
+    if (!ctx.blobs) throw new SiloError("blobs_unconfigured", "Blob storage is not configured.");
+    const bytes = await ctx.blobs.get(row.result_r2_key);
+    return bytes ? new TextDecoder().decode(bytes) : null;
+  }
+  if (!row.result_md) return null;
+  return openText(ctx, "tasks:" + row.id + ":result_md", row.result_md);
+}
+
+async function writeResultFields(ctx, id, plain, staged) {
+  const stored = await storeResult(ctx, { id }, plain);
+  if (stored.result_r2_key) staged.push(stored.result_r2_key);
+  const sealed = await sealText(ctx, "tasks:" + id + ":result_md", stored.result_md);
+  const opened = await openText(ctx, "tasks:" + id + ":result_md", sealed);
+  if (opened !== stored.result_md) throw failImport("fold_unverified", "Folded result did not verify.");
+  if (stored.result_r2_key) {
+    const bytes = await ctx.blobs.get(stored.result_r2_key);
+    const got = bytes ? new TextDecoder().decode(bytes) : "";
+    if (got !== plain) throw failImport("fold_unverified", "Folded result did not verify.");
+  } else if (opened !== plain) {
+    throw failImport("fold_unverified", "Folded result did not verify.");
+  }
+  return { result_md: sealed, result_r2_key: stored.result_r2_key, result_len: stored.result_len };
+}
+
+async function materializeImport(ctx, task, staged) {
+  const id = ulid(Date.parse(task.created_at) || Date.now());
+  const result = task.result_md
+    ? await writeResultFields(ctx, id, task.result_md, staged)
+    : { result_md: null, result_r2_key: null, result_len: null };
+  const cols = tableColumns(ctx.sql, "tasks");
+  const row = {
+    id,
+    task_no: task.task_no,
+    request: await sealText(ctx, "tasks:" + id + ":request", task.request),
+    prompt: await sealText(ctx, "tasks:" + id + ":prompt", task.prompt),
+    external_ref: task.external_ref
+      ? await sealText(ctx, "tasks:" + id + ":external_ref", task.external_ref)
+      : null,
+    status: task.status,
+    assigned_ai: task.assigned_ai,
+    assigned_connection: task.assigned_connection,
+    category: task.category != null && String(task.category).trim() ? normalizeCategory(task.category) : null,
+    created_at: task.created_at,
+    requested_at: task.created_at,
+    completed_at: task.completed_at,
+    mode: "single",
+    round: 1,
+    channel: ctx.license.channel,
+    request_hash: await lookupHash(ctx, task.request),
+    prompt_len: task.prompt.length,
+    result_md: result.result_md,
+    result_r2_key: result.result_r2_key,
+    result_len: result.result_len,
+    routing_reason: "import",
+    expanded_by: "import",
+    needs_approval: 0,
+    approved_at: task.created_at,
+    retain_until: addDaysIso(task.created_at, Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS)),
+  };
+  if (cols.has("updated_at") && task.updated_at) row.updated_at = task.updated_at;
+  if (cols.has("priority") && task.priority != null && String(task.priority).trim()) {
+    row.priority = clip(String(task.priority), 40);
+  }
+  if (cols.has("project") && task.project != null && String(task.project).trim()) {
+    row.project = clip(String(task.project), 120);
+  }
+  return row;
+}
+
+async function discardBlobs(ctx, keys) {
+  if (!ctx.blobs) return;
+  for (const key of keys) {
+    if (!key) continue;
+    try { await ctx.blobs.delete(key); } catch (e) { /* the row write owns the failure */ }
+  }
+}
+
+// Operator bulk import. Encryption uses this license's data key and each new
+// row's ULID. Renumber changes only task_no. Nothing here sends mail or metrics.
+export async function importLicenseTasks(ctx, body) {
+  assertWritable(ctx);
+  const source = body || {};
+  if (source.dry_run != null && typeof source.dry_run !== "boolean") {
+    throw failImport("bad_dry_run", "dry_run must be a boolean.");
+  }
+  if (source.batch_id != null && typeof source.batch_id !== "string") {
+    throw failImport("bad_batch", "batch_id must be a string.");
+  }
+  if (source.batch_id && source.batch_id.length > 200) throw failImport("bad_batch", "batch_id is too long.");
+  const dryRun = source.dry_run === true;
+  const batchId = source.batch_id ? source.batch_id : null;
+  const tasks = source.tasks == null ? [] : source.tasks;
+  const renumberIn = source.renumber == null ? [] : source.renumber;
+  const foldIn = source.fold == null ? [] : source.fold;
+  if (!Array.isArray(tasks) || !Array.isArray(renumberIn) || !Array.isArray(foldIn)) {
+    throw failImport("bad_body", "tasks, renumber, and fold must be arrays.");
+  }
+  if (tasks.length > IMPORT_MAX || renumberIn.length > IMPORT_MAX || foldIn.length > IMPORT_MAX) {
+    throw failImport("too_many_tasks", "At most 100 tasks, renumbers, or folds per call.");
+  }
+
+  const parsed = [];
+  for (const raw of tasks) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw failImport("bad_task", "Each task must be an object.");
+    const taskNo = positiveInt(raw.task_no);
+    if (!taskNo) throw failImport("bad_task_no", "task_no must be a positive integer.");
+    const prompt = boundedText(raw.prompt, IMPORT_TEXT_MAX, "prompt_too_large");
+    const requestIn = boundedText(raw.request, IMPORT_TEXT_MAX, "request_too_large");
+    const result = boundedText(raw.result_md, IMPORT_TEXT_MAX, "result_too_large");
+    const request = requestIn.trim() ? requestIn : (prompt.trim() ? prompt.slice(0, 8000) : "");
+    const promptText = prompt.trim() ? prompt : request;
+    if (!String(request).trim()) throw failImport("request_required", "A request or prompt is required.");
+    let external = raw.external_ref == null || raw.external_ref === "" ? null : String(raw.external_ref).trim();
+    if (external && external.length > IMPORT_REF_MAX) throw failImport("bad_external_ref", "external_ref is too long.");
+    const assignment = await importAssignment(ctx, raw);
+    parsed.push({
+      task_no: taskNo,
+      status: importStatus(raw.status),
+      request,
+      prompt: promptText,
+      result_md: result,
+      external_ref: external,
+      created_at: parseImportDate(raw.created_at) || ctx.now(),
+      updated_at: parseImportDate(raw.updated_at),
+      completed_at: parseImportDate(raw.completed_at),
+      category: raw.category,
+      priority: raw.priority,
+      project: raw.project,
+      assigned_ai: assignment.assigned_ai,
+      assigned_connection: assignment.assigned_connection,
+    });
+  }
+
+  const renumbers = renumberIn.map(raw => {
+    if (!raw || typeof raw !== "object") throw failImport("bad_renumber", "Renumber entries must be objects.");
+    const from = positiveInt(raw.from_task_no);
+    const to = positiveInt(raw.to_task_no);
+    if (!from || !to) throw failImport("bad_renumber", "Renumber task numbers must be positive integers.");
+    return { from, to };
+  });
+  const folds = foldIn.map(raw => {
+    if (!raw || typeof raw !== "object") throw failImport("bad_fold", "Fold entries must be objects.");
+    const from = positiveInt(raw.from_task_no);
+    const into = positiveInt(raw.into_task_no);
+    if (!from || !into) throw failImport("bad_fold", "Fold task numbers must be positive integers.");
+    return { from, into };
+  });
+
+  const existing = await loadExistingTasks(ctx);
+  const byNo = new Map();
+  const byRef = new Map();
+  const dupNos = [];
+  for (const row of existing) {
+    if (byNo.has(row.task_no)) dupNos.push(row.task_no);
+    else byNo.set(row.task_no, row);
+    if (row.external_plain && !byRef.has(row.external_plain)) byRef.set(row.external_plain, row);
+  }
+  if (dupNos.length) throw failImport("task_no_conflict", "Task number already taken.", 409, uniqueSorted(dupNos));
+
+  const seenRef = new Set();
+  const inserts = [];
+  const skips = [];
+  for (const task of parsed) {
+    if (task.external_ref && (byRef.has(task.external_ref) || seenRef.has(task.external_ref))) {
+      skips.push(task);
+      seenRef.add(task.external_ref);
+      continue;
+    }
+    if (task.external_ref) seenRef.add(task.external_ref);
+    inserts.push(task);
+  }
+
+  const renumberById = new Map();
+  const seenFrom = new Set();
+  for (const move of renumbers) {
+    if (move.from === move.to) throw failImport("bad_renumber", "Renumber from and to must differ.");
+    const row = byNo.get(move.from);
+    if (!row) throw failImport("bad_renumber", "Renumber source was not found.");
+    if (seenFrom.has(row.id)) throw failImport("bad_renumber", "A task was renumbered twice.");
+    seenFrom.add(row.id);
+    renumberById.set(row.id, move.to);
+  }
+  const foldById = new Map();
+  for (const fold of folds) {
+    if (fold.from === fold.into) throw failImport("bad_fold", "Fold source and target must differ.");
+    const row = byNo.get(fold.from);
+    if (!row) throw failImport("bad_fold", "Fold source was not found.");
+    if (renumberById.has(row.id) || foldById.has(row.id)) {
+      throw failImport("bad_fold", "A task cannot be renumbered and folded.");
+    }
+    foldById.set(row.id, fold.into);
+  }
+
+  const finalExisting = new Map();
+  const conflicts = [];
+  for (const row of existing) {
+    if (foldById.has(row.id)) continue;
+    const nextNo = renumberById.has(row.id) ? renumberById.get(row.id) : row.task_no;
+    if (finalExisting.has(nextNo)) conflicts.push(nextNo);
+    else finalExisting.set(nextNo, row.id);
+  }
+  const insertNos = new Set();
+  for (const task of inserts) {
+    if (finalExisting.has(task.task_no) || insertNos.has(task.task_no)) conflicts.push(task.task_no);
+    else insertNos.add(task.task_no);
+  }
+  const planned = {
+    insert: inserts.length,
+    skip: skips.length,
+    renumber: renumbers.length,
+    fold: folds.length,
+  };
+  const uniqueConflicts = uniqueSorted(conflicts);
+  if (uniqueConflicts.length) {
+    throw failImport("task_no_conflict", "Task number already taken.", 409, uniqueConflicts, planned);
+  }
+
+  const foldPlans = [];
+  for (const [fromId, intoNo] of foldById) {
+    const from = existing.find(row => row.id === fromId);
+    const insert = inserts.find(task => task.task_no === intoNo) || null;
+    const intoId = insert ? null : (finalExisting.get(intoNo) || null);
+    if (!insert && !intoId) throw failImport("fold_target_missing", "Fold target was not found.", 400, [], planned);
+    const intoExisting = intoId ? existing.find(row => row.id === intoId) : null;
+    const intoHas = insert
+      ? !!String(insert.result_md || "").length
+      : !!(intoExisting && (intoExisting.result_md || intoExisting.result_r2_key));
+    const fromHas = !!(from && (from.result_md || from.result_r2_key));
+    if (!intoHas && !fromHas) throw failImport("fold_result_missing", "Fold target has no result.", 400, [], planned);
+    foldPlans.push({ from, intoNo, intoId, move: !intoHas && fromHas });
+  }
+
+  if (dryRun) {
+    return { ok: true, dry_run: true, batch_id: batchId, planned, conflicts: [] };
+  }
+
+  const staged = [];
+  let committed = false;
+  try {
+    const preparedInserts = [];
+    for (const task of inserts) preparedInserts.push(await materializeImport(ctx, task, staged));
+    const moves = [];
+    for (const fold of foldPlans) {
+      if (!fold.move) continue;
+      const prepared = preparedInserts.find(row => row.task_no === fold.intoNo);
+      const targetId = fold.intoId || (prepared && prepared.id);
+      const plain = await readStoredResult(ctx, fold.from);
+      if (!plain || !targetId) throw failImport("fold_result_missing", "Fold target has no result.");
+      const applied = await writeResultFields(ctx, targetId, plain, staged);
+      if (fold.intoId) moves.push({ id: targetId, fields: applied });
+      else if (prepared) {
+        prepared.result_md = applied.result_md;
+        prepared.result_r2_key = applied.result_r2_key;
+        prepared.result_len = applied.result_len;
+      }
+    }
+    const removed = [];
+    ctx.sql.transaction(() => {
+      for (const [id, to] of renumberById) {
+        ctx.sql.run(`UPDATE tasks SET task_no = ? WHERE id = ?`, [to, id]);
+      }
+      for (const move of moves) updateRow(ctx.sql, "tasks", move.id, move.fields);
+      for (const row of preparedInserts) insertRow(ctx.sql, "tasks", row);
+      for (const fold of foldPlans) {
+        const prepared = preparedInserts.find(row => row.task_no === fold.intoNo);
+        const intoId = fold.intoId || (prepared && prepared.id);
+        const into = ctx.sql.all(
+          `SELECT id, result_md, result_r2_key FROM tasks WHERE id = ?`,
+          [intoId],
+        )[0];
+        if (!into || (!into.result_md && !into.result_r2_key)) {
+          throw failImport("fold_unverified", "Folded result did not verify.");
+        }
+        removed.push({ id: fold.from.id, blob: fold.from.result_r2_key || null });
+        ctx.sql.run(`DELETE FROM entries WHERE task_id = ?`, [fold.from.id]);
+        ctx.sql.run(`DELETE FROM notes WHERE task_id = ?`, [fold.from.id]);
+        ctx.sql.run(`DELETE FROM attachments WHERE task_id = ?`, [fold.from.id]);
+        ctx.sql.run(`DELETE FROM tasks WHERE id = ?`, [fold.from.id]);
+      }
+    });
+    committed = true;
+    await discardBlobs(ctx, removed.map(item => item.blob));
+    if (ctx.shared && typeof ctx.shared.upsertCron === "function") {
+      for (const item of removed) {
+        await ctx.shared.upsertCron({
+          license_id: ctx.license.id,
+          task_id: item.id,
+          status: "archived",
+          next_run_at: null,
+        });
+      }
+    }
+    await syncOpenCounts(ctx);
+    return {
+      ok: true,
+      dry_run: false,
+      batch_id: batchId,
+      inserted: inserts.length,
+      skipped: skips.length,
+      renumbered: renumbers.length,
+      folded: folds.length,
+      planned,
+      conflicts: [],
+    };
+  } catch (err) {
+    if (!committed) await discardBlobs(ctx, staged);
+    throw err;
   }
 }

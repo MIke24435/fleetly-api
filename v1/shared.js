@@ -5,7 +5,7 @@ import { METRIC_FIELDS } from "./metrics.js";
 import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 
-export const SHARED_VERSION = 4;
+export const SHARED_VERSION = 5;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -15,7 +15,7 @@ const TEMPLATE_FEATURES = [
   "tasks.list", "tasks.results", "tasks.queue", "tasks.claim", "tasks.complete",
   "tasks.archive", "tasks.unarchive", "tasks.rebalance", "tasks.note",
   "tasks.mode.single",
-  "fleet.roster", "fleet.onboard", "fleet.deactivate", "fleet.update",
+  "fleet.roster", "fleet.onboard", "fleet.deactivate", "fleet.update", "fleet.ping_url",
   "usage.board", "usage.mine", "usage.log",
   "reports.save", "reports.load", "reports.style",
   "setup", "maintenance", "help", "kb",
@@ -102,9 +102,16 @@ export async function migrateShared(db, auditKey) {
       connect_method TEXT,
       wakeable INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      ping_token_hash TEXT
     )`,
     `CREATE INDEX IF NOT EXISTS idx_connections_license ON connections(license_id)`,
+    `CREATE TABLE IF NOT EXISTS ping_rate (
+      bucket TEXT PRIMARY KEY,
+      hits INTEGER NOT NULL,
+      window_start TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_ping_rate_window ON ping_rate(window_start)`,
     `CREATE TABLE IF NOT EXISTS ai_catalog (
       id TEXT PRIMARY KEY,
       vendor TEXT NOT NULL,
@@ -177,14 +184,16 @@ export async function migrateShared(db, auditKey) {
     `ALTER TABLE admin_audit ADD COLUMN seq INTEGER`,
     `ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`,
+    `ALTER TABLE connections ADD COLUMN ping_token_hash TEXT`,
   ]) {
     try {
       await db.run(extra);
     } catch (e) {
-      // A locked database must not be stamped as version 4 with the column missing.
+      // A locked database must not be stamped current with the column missing.
       if (!/duplicate column/i.test(String(e && (e.message || e)))) throw e;
     }
   }
+  await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_connections_ping_token ON connections(ping_token_hash)`);
   for (const row of featureInserts("template", TEMPLATE_FEATURES)) {
     await db.run(row.sql, row.params);
   }
@@ -620,6 +629,62 @@ export function createShared(db, options) {
 
     async clearWrappedKey(licenseId) {
       await db.run(`UPDATE licenses SET wrapped_data_key = NULL WHERE id = ?`, [licenseId]);
+    },
+
+    async getLicense(licenseId) {
+      const rows = await db.all(
+        `SELECT id, plan_tier, channel, internal, wrapped_data_key, dek_version, status, shred_state
+         FROM licenses WHERE id = ?`,
+        [licenseId],
+      );
+      return rows[0] || null;
+    },
+
+    async pingHashFor(licenseId, connectionId) {
+      const rows = await db.all(
+        `SELECT id, ping_token_hash, status FROM connections WHERE id = ? AND license_id = ?`,
+        [connectionId, licenseId],
+      );
+      return rows[0] || null;
+    },
+
+    async connectionsByVendor(licenseId, vendor) {
+      return db.all(
+        `SELECT id, vendor, status FROM connections WHERE license_id = ? AND lower(vendor) = lower(?)`,
+        [licenseId, vendor],
+      );
+    },
+
+    async setPingToken(licenseId, connectionId, hash) {
+      const result = await db.run(
+        `UPDATE connections SET ping_token_hash = ? WHERE id = ? AND license_id = ?`,
+        [hash, connectionId, licenseId],
+      );
+      return Number(result.changes || 0);
+    },
+
+    async connectionByPingHash(hash) {
+      const rows = await db.all(
+        `SELECT c.id, c.license_id, c.vendor, c.status AS connection_status,
+                l.status AS license_status, l.plan_tier, l.channel, l.internal,
+                l.wrapped_data_key, l.dek_version
+         FROM connections c
+         JOIN licenses l ON l.id = c.license_id
+         WHERE c.ping_token_hash = ?`,
+        [hash],
+      );
+      return rows[0] || null;
+    },
+
+    async bumpPingRate(bucket, windowStart, cutoff) {
+      await db.run(`DELETE FROM ping_rate WHERE window_start < ?`, [cutoff]);
+      await db.run(
+        `INSERT INTO ping_rate (bucket, hits, window_start) VALUES (?, 1, ?)
+         ON CONFLICT(bucket) DO UPDATE SET hits = hits + 1`,
+        [bucket, windowStart],
+      );
+      const rows = await db.all(`SELECT hits FROM ping_rate WHERE bucket = ?`, [bucket]);
+      return Number(rows[0] && rows[0].hits || 0);
     },
 
     async featureEnabled(planTier, featureKey) {
