@@ -11,6 +11,7 @@ import { writeOpenCounts } from "./counts.js";
 import { utf8 } from "./backup.js";
 import { formatEt, plainReply, quotaLine, QUOTA_LEGEND, rosterLines, taskLegend, taskRowLine, wrapPlain } from "./reply.js";
 import { issuePingToken } from "./ping.js";
+import { monthStartIso, PLAN_CAPS, slotUpgradeMessage, taskUpgradeMessage } from "./plans.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -32,7 +33,7 @@ const CONNECTION_OPEN_CAP = 50;
 const CONNECTION_CHAIN_MAX = 3;
 const CONNECTION_QUEUE_FIELDS = new Set(["action", "request", "prompt", "assigned_ai", "category", "type"]);
 const VENDOR_ENUM = new Set(["claude", "chatgpt", "muse", "grok", "grok-bot"]);
-const PLAN_ENUM = new Set(["template", "membership", "free", "pro", "plus"]);
+const PLAN_ENUM = new Set(["template", "membership", "free", "pro", "plus", "premium", "ultra"]);
 
 function metricToken(value, allowed) {
   const text = String(value || "").trim().toLowerCase().replace(/\s+/g, "-");
@@ -42,6 +43,49 @@ function metricToken(value, allowed) {
 
 export function metricVendor(value) { return metricToken(value, VENDOR_ENUM); }
 export function metricPlan(value) { return metricToken(value, PLAN_ENUM); }
+
+async function enforcedCap(ctx, featureKey) {
+  const tier = String(ctx.license && ctx.license.plan_tier || "").trim().toLowerCase();
+  const caps = PLAN_CAPS[tier];
+  if (!caps) return { tier, enforced: false, limit: null };
+  const fallback = featureKey === "ai.slots" ? caps.aiSlots : caps.tasksMonth;
+  let limit = fallback;
+  if (ctx.shared && typeof ctx.shared.featureLimitOrNull === "function") {
+    const stored = await ctx.shared.featureLimitOrNull(tier, featureKey);
+    if (stored !== undefined) limit = stored;
+  }
+  return { tier, enforced: true, limit };
+}
+
+function activeSlotCount(ctx) {
+  const rows = ctx.sql.all(`SELECT COUNT(*) AS n FROM connections WHERE status = 'active'`);
+  return Number(rows[0] && rows[0].n || 0);
+}
+
+function monthlyTaskCount(ctx) {
+  const start = monthStartIso(ctx.now());
+  const rows = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM tasks WHERE parent_task_id IS NULL AND created_at >= ?`,
+    [start],
+  );
+  return Number(rows[0] && rows[0].n || 0);
+}
+
+async function assertAiSlotAvailable(ctx) {
+  const cap = await enforcedCap(ctx, "ai.slots");
+  if (!cap.enforced || cap.limit == null) return;
+  if (activeSlotCount(ctx) >= cap.limit) {
+    throw new SiloError("upgrade_required", slotUpgradeMessage(cap.tier, cap.limit));
+  }
+}
+
+async function assertMonthlyTaskCap(ctx) {
+  const cap = await enforcedCap(ctx, "tasks.month");
+  if (!cap.enforced || cap.limit == null) return;
+  if (monthlyTaskCount(ctx) >= cap.limit) {
+    throw new SiloError("upgrade_required", taskUpgradeMessage(cap.tier, cap.limit));
+  }
+}
 
 function dekVersion(ctx) {
   return Number(ctx.license && ctx.license.dek_version || 1);
@@ -548,6 +592,7 @@ async function queueTask(ctx, args) {
       });
     }
   }
+  await assertMonthlyTaskCap(ctx);
   const now = ctx.now();
   const scheduled = args.next_run_at && String(args.next_run_at) > now;
   const needsApproval = !!args.needs_approval;
@@ -981,6 +1026,7 @@ async function queueTaskFromConnection(ctx, args) {
       data: { task_no: existing[0].task_no, id: existing[0].id, deduped: true },
     });
   }
+  await assertMonthlyTaskCap(ctx);
   if (connectionOpenTasks(ctx) >= CONNECTION_OPEN_CAP) {
     throw new SiloError("open_cap", "A connection can have " + CONNECTION_OPEN_CAP + " open tasks.");
   }
@@ -1437,6 +1483,7 @@ async function issueConnectionPing(ctx, args) {
 }
 
 async function onboard(ctx, args) {
+  await assertAiSlotAvailable(ctx);
   const vendor = clip(requiredText(args.vendor || args.ai || args.name, "vendor_required", "Name the AI to onboard."), 80);
   const now = ctx.now();
   const id = ulid(Date.parse(now));
@@ -1526,6 +1573,7 @@ async function rotateConnection(ctx, args) {
 
 async function setConnectionActive(ctx, args, active) {
   const row = requireConnection(ctx, args);
+  if (active && row.status !== "active") await assertAiSlotAvailable(ctx);
   const status = active ? "active" : "inactive";
   updateRow(ctx.sql, "connections", row.id, { status });
   await ctx.shared.setConnectionStatus(ctx.license.id, row.id, status);
@@ -1561,6 +1609,7 @@ async function updateConnection(ctx, args) {
     patch.schedule_json = await sealText(ctx, "connections:" + row.id + ":schedule_json", JSON.stringify(args.schedule));
   }
   if (args.status === "active" || args.status === "inactive") patch.status = args.status;
+  if (patch.status === "active" && row.status !== "active") await assertAiSlotAvailable(ctx);
   updateRow(ctx.sql, "connections", row.id, patch);
   const updated = ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [row.id])[0];
   await ctx.shared.upsertConnection({

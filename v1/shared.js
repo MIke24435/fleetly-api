@@ -4,8 +4,9 @@
 import { METRIC_FIELDS } from "./metrics.js";
 import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
+import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 5;
+export const SHARED_VERSION = 6;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -80,7 +81,15 @@ export async function migrateShared(db, auditKey) {
       wrapped_data_key TEXT,
       kek_version INTEGER NOT NULL DEFAULT 1,
       dek_version INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      trial_started_at TEXT,
+      trial_ends_at TEXT,
+      plan_status TEXT,
+      downgraded_at TEXT,
+      paid_tier TEXT,
+      stripe_price_id TEXT,
+      legacy_plan TEXT,
+      trial_notice_sent TEXT
     )`,
     `CREATE TABLE IF NOT EXISTS api_keys (
       key_hash TEXT PRIMARY KEY,
@@ -178,6 +187,14 @@ export async function migrateShared(db, auditKey) {
     `ALTER TABLE plan_features ADD COLUMN limit_value INTEGER`,
     `ALTER TABLE licenses ADD COLUMN shred_state TEXT`,
     `ALTER TABLE licenses ADD COLUMN ended_at TEXT`,
+    `ALTER TABLE licenses ADD COLUMN trial_started_at TEXT`,
+    `ALTER TABLE licenses ADD COLUMN trial_ends_at TEXT`,
+    `ALTER TABLE licenses ADD COLUMN plan_status TEXT`,
+    `ALTER TABLE licenses ADD COLUMN downgraded_at TEXT`,
+    `ALTER TABLE licenses ADD COLUMN paid_tier TEXT`,
+    `ALTER TABLE licenses ADD COLUMN stripe_price_id TEXT`,
+    `ALTER TABLE licenses ADD COLUMN legacy_plan TEXT`,
+    `ALTER TABLE licenses ADD COLUMN trial_notice_sent TEXT`,
     `ALTER TABLE licenses ADD COLUMN current_key_hash TEXT`,
     `ALTER TABLE licenses ADD COLUMN revoke_epoch INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE licenses ADD COLUMN oauth_epoch INTEGER NOT NULL DEFAULT 0`,
@@ -206,6 +223,24 @@ export async function migrateShared(db, auditKey) {
        VALUES ('retention.days', ?, 1, 90)`,
       [plan],
     );
+  }
+  for (const [tier, caps] of Object.entries(PLAN_CAPS)) {
+    const features = tier === "free" ? TEMPLATE_FEATURES : MEMBERSHIP_FEATURES;
+    for (const row of featureInserts(tier, features)) {
+      await db.run(row.sql, row.params);
+    }
+    const limits = [
+      ["retention.days", caps.retentionDays],
+      ["ai.slots", caps.aiSlots],
+      ["tasks.month", caps.tasksMonth],
+    ];
+    for (const [feature, limit] of limits) {
+      await db.run(
+        `INSERT OR IGNORE INTO plan_features (feature_key, plan_tier, enabled, limit_value)
+         VALUES (?, ?, 1, ?)`,
+        [feature, tier, limit == null ? null : limit],
+      );
+    }
   }
   for (const [id, vendor, method, check, wakeable] of AI_CATALOG) {
     await db.run(
@@ -371,7 +406,9 @@ export function createShared(db, options) {
                 l.notify_prefs_json, l.status AS license_status, l.internal,
                 l.wrapped_data_key, l.kek_version, l.dek_version,
                 k.expires_at, k.scope, l.ended_at, l.current_key_hash, l.revoke_epoch,
-                l.oauth_epoch
+                l.oauth_epoch, l.plan_status, l.trial_started_at, l.trial_ends_at,
+                l.downgraded_at, l.paid_tier, l.stripe_price_id, l.legacy_plan,
+                l.trial_notice_sent
          FROM api_keys k
          JOIN licenses l ON l.id = k.license_id
          WHERE k.key_hash = ?`,
@@ -384,13 +421,48 @@ export function createShared(db, options) {
       await db.run(
         `INSERT INTO licenses (
           id, plan_tier, updates_until, channel, addons_json, notify_prefs_json,
-          status, internal, wrapped_data_key, kek_version, dek_version, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          status, internal, wrapped_data_key, kek_version, dek_version, created_at,
+          trial_started_at, trial_ends_at, plan_status, downgraded_at, paid_tier,
+          stripe_price_id, legacy_plan, trial_notice_sent
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           row.id, row.plan_tier, row.updates_until || null, row.channel,
           row.addons_json || "{}", row.notify_prefs_json || "{}",
           row.status, row.internal ? 1 : 0, row.wrapped_data_key || null,
           row.kek_version || 1, row.dek_version || 1, row.created_at,
+          row.trial_started_at || null, row.trial_ends_at || null, row.plan_status || null,
+          row.downgraded_at || null, row.paid_tier || null, row.stripe_price_id || null,
+          row.legacy_plan || null, row.trial_notice_sent || null,
+        ],
+      );
+    },
+
+    // Billing columns and the effective plan_tier. Never touches licenses.status.
+    async syncBilling(licenseId, billing) {
+      const snap = billing || {};
+      await db.run(
+        `UPDATE licenses SET
+          plan_tier = ?,
+          plan_status = ?,
+          trial_started_at = ?,
+          trial_ends_at = ?,
+          downgraded_at = ?,
+          paid_tier = ?,
+          stripe_price_id = ?,
+          legacy_plan = ?,
+          trial_notice_sent = ?
+         WHERE id = ?`,
+        [
+          snap.plan_tier,
+          snap.plan_status || null,
+          snap.trial_started_at || null,
+          snap.trial_ends_at || null,
+          snap.downgraded_at || null,
+          snap.paid_tier || null,
+          snap.stripe_price_id || null,
+          snap.legacy_plan || null,
+          snap.trial_notice_sent || null,
+          licenseId,
         ],
       );
     },
@@ -792,6 +864,17 @@ export function createShared(db, options) {
         [featureKey, planTier],
       );
       if (!rows[0] || Number(rows[0].enabled) !== 1 || rows[0].limit_value == null) return fallback;
+      return Number(rows[0].limit_value);
+    },
+
+    // undefined: no row. null: row exists and the limit is unlimited.
+    async featureLimitOrNull(planTier, featureKey) {
+      const rows = await db.all(
+        `SELECT enabled, limit_value FROM plan_features WHERE feature_key = ? AND plan_tier = ?`,
+        [featureKey, planTier],
+      );
+      if (!rows[0] || Number(rows[0].enabled) !== 1) return undefined;
+      if (rows[0].limit_value == null) return null;
       return Number(rows[0].limit_value);
     },
 

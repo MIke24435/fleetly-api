@@ -39,6 +39,14 @@ export function memoryLicenseKv() {
     },
     async put(key, value) { store.set(key, String(value)); },
     async delete(key) { store.delete(key); },
+    async list(options) {
+      const prefix = options && options.prefix || "";
+      const keys = [];
+      for (const name of store.keys()) {
+        if (!prefix || String(name).indexOf(prefix) === 0) keys.push({ name });
+      }
+      return { keys, list_complete: true };
+    },
   };
 }
 
