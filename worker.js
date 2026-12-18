@@ -86,6 +86,7 @@ import {
   billingSnapshot,
   downgradeToFree,
   dueTrialNotices,
+  effectiveTier,
   isLegacyRecord,
   isTierBilling,
   noticeSentMap,
@@ -3749,16 +3750,40 @@ const SIGNUP_PUBLIC = {
   ok: true,
   message: "Check your email for your Fleetly setup link and license key.",
 };
-const SIGNUP_SILENT_STATUS = new Set(["revoked", "refunded", "disputed"]);
+const SIGNUP_SILENT_STATUS = new Set(["revoked", "refunded", "disputed", "deactivated"]);
+
+function signupLiveTrial(record) {
+  if (!record || isLegacyRecord(record)) return false;
+  if (String(record.plan_status || "").toLowerCase() !== "trialing") return false;
+  const ends = Date.parse(record.trial_ends_at || "");
+  return Number.isFinite(ends) && Date.now() < ends;
+}
+
+function signupPlanLabel(record) {
+  if (isLegacyRecord(record)) {
+    const named = String(record.plan || record.plan_tier || record.legacy_plan || "Fleetly").trim();
+    return named ? named.charAt(0).toUpperCase() + named.slice(1) : "Fleetly";
+  }
+  const tier = effectiveTier(record, new Date());
+  if (tier === "ultra") return "Ultra";
+  if (tier === "premium") return "Premium";
+  if (tier === "free") return "Free";
+  return tier ? String(tier).charAt(0).toUpperCase() + String(tier).slice(1) : "Fleetly";
+}
 
 async function sendTrialEmail(env, email, key, record, created) {
   if (!env || !env.RESEND_API_KEY || !email) return { sent: false, reason: "no_api_key_or_email" };
   const base = ((env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com").replace(/\/$/, "");
-  const ends = escapeHtml(record.trial_ends_at || "");
   const safeKey = escapeHtml(key);
+  const liveTrial = created || signupLiveTrial(record);
+  const ends = liveTrial ? escapeHtml(String(record.trial_ends_at || "").slice(0, 10)) : "";
+  const detail = liveTrial
+    ? "Premium trial, no card. It runs until " + ends
+      + ". On day 31 the account becomes Free unless you subscribe. Tasks already filed stay put, and this key keeps working."
+    : "Your Fleetly plan is " + escapeHtml(signupPlanLabel(record))
+      + ". This key keeps working, and tasks already filed stay put.";
   const html = "<p>Your Fleetly license key is <strong>" + safeKey + "</strong>.</p>"
-    + "<p>Premium trial, no card. It runs until " + ends
-    + ". On day 31 the account becomes Free unless you subscribe. Tasks already filed stay put, and this key keeps working.</p>"
+    + "<p>" + detail + "</p>"
     + "<p>Connect an AI with <code>Authorization: Bearer " + safeKey + "</code> at "
     + escapeHtml(base + "/mcp") + ".</p>"
     + "<p><a href=\"https://fleetlybots.com/#pricing\">Premium and Ultra plans</a></p>";

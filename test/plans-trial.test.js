@@ -660,6 +660,54 @@ describe("free premium ultra trial", () => {
     assert.deepEqual(again.body, created.body);
     assert.equal(sent.length, 1);
     assert.equal(JSON.stringify(again.body).includes(created.key), false);
+    record.status = "deactivated";
+    await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
+    const deactivated = await signup(env, "revoked@example.com");
+    assert.equal(deactivated.status, 200);
+    assert.deepEqual(deactivated.body, created.body);
+    assert.equal(sent.length, 1);
+  });
+
+  it("resends setup email with the paid or legacy plan, not trial copy", async () => {
+    const { env } = await makeEnv();
+    const sent = [];
+    env.RESEND_API_KEY = "re_test";
+    env.fetch = async (url, init) => {
+      sent.push(String(init && init.body || ""));
+      return new Response("{}", { status: 200 });
+    };
+    const created = await signup(env, "plan-mail@example.com");
+    assert.match(sent[0], /Premium trial, no card/);
+    assert.match(sent[0], /On day 31/);
+    const record = await env.LICENSES.get("license:" + created.key, "json");
+    record.plan_status = "active";
+    record.paid_tier = "ultra";
+    record.plan = "ultra";
+    record.plan_tier = "ultra";
+    record.trial_ends_at = "";
+    await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
+    const paid = await signup(env, "plan-mail@example.com");
+    assert.deepEqual(paid.body, created.body);
+    assert.equal(sent.length, 2);
+    assert.match(sent[1], /Your Fleetly plan is Ultra/);
+    assert.match(sent[1], new RegExp(created.key));
+    assert.equal(/Premium trial/.test(sent[1]), false);
+    assert.equal(/day 31/.test(sent[1]), false);
+    assert.equal(/runs until/.test(sent[1]), false);
+
+    record.legacy_plan = "membership";
+    record.plan = "membership";
+    record.plan_tier = "membership";
+    record.plan_status = null;
+    record.paid_tier = null;
+    await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
+    const legacy = await signup(env, "plan-mail@example.com");
+    assert.deepEqual(legacy.body, created.body);
+    assert.equal(sent.length, 3);
+    assert.match(sent[2], /Your Fleetly plan is Membership/);
+    assert.equal(/Premium trial/.test(sent[2]), false);
+    assert.equal(/day 31/.test(sent[2]), false);
+    assert.equal(/runs until/.test(sent[2]), false);
   });
 
   it("hides Free history older than 30 days without deleting it", async () => {
