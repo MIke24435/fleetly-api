@@ -206,7 +206,7 @@ describe("connection tasks.queue", { concurrency: false }, () => {
     assert.match(inactive.text, /active connection id on this license/);
   });
 
-  it("assigns by display name, rejects ambiguous and unknown names, and lists ids on the roster", async () => {
+  it("assigns by display name and rejects ambiguous and unknown names", async () => {
     const { env, silos } = await makeEnv();
     const owner = await register(env, KEY);
     const other = await register(env, KEY_B);
@@ -221,8 +221,12 @@ describe("connection tasks.queue", { concurrency: false }, () => {
 
     const roster = await mcp(env, KEY, "fleet", { action: "roster" });
     assert.equal(roster.isError, false, roster.text);
-    assert.match(roster.text, new RegExp("Claude · [^\\n]*" + claudeId));
-    for (const id of museIds) assert.match(roster.text, new RegExp("Muse · [^\\n]*" + id));
+    assert.match(roster.text, /Claude · active/);
+    assert.match(roster.text, /Muse · active/);
+    assert.equal(roster.text.includes(claudeId), false);
+    for (const id of museIds) assert.equal(roster.text.includes(id), false);
+    assert.equal(roster.text.includes("unset"), false);
+    assert.equal(roster.text.includes("poll"), false);
     const hidden = await mcp(env, claudeKey, "fleet", { action: "roster" });
     assert.equal(hidden.isError, true);
 

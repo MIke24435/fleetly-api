@@ -79,6 +79,11 @@ const TASK_ACTIONS = {
   "rebalance": "rebalance",
   "triage": "rebalance",
   "note": "note",
+  "get": "get",
+  "read": "get",
+  "show": "get",
+  "view": "get",
+  "fetch": "get",
 };
 
 const FLEET_ACTIONS = {
@@ -190,30 +195,37 @@ function fields(names) {
   return properties;
 }
 
+// Byte-stable. No counts, clocks, or version text.
+const VERBATIM_CUE = "Display the server's pre-formatted reply verbatim, without reformatting it into a table or dropping the footer.";
+
+function withCue(description) {
+  return description + " " + VERBATIM_CUE;
+}
+
 export function toolDefinitions() {
   return [
     {
       name: "tasks",
-      description: "Queue, list, claim, complete, archive, rebalance, and note tasks. mode=single is supported; mode=panel fans a task out; relay is later.",
-      actions: ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note"],
+      description: withCue("Queue, list, get, claim, complete, archive, rebalance, and note tasks. mode=single is supported; mode=panel fans a task out; relay is later."),
+      actions: ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note", "get"],
       fields: ["task_no", "task", "id", "task_id", "connection_id", "ai", "name", "vendor", "result_md", "request", "assigned_ai"],
     },
     {
       name: "fleet",
-      description: "Roster, onboard, deactivate, update, and rotate connection keys. A new connection key is shown once.",
+      description: withCue("Roster, onboard, deactivate, update, and rotate connection keys. A new connection key is shown once."),
       actions: ["roster", "onboard", "deactivate", "update", "rotate"],
       fields: ["connection_id", "ai", "name", "vendor"],
     },
     {
       name: "usage",
-      description: "Quota board, this connection's usage, and a logged reading. A usage call with a percent and no action logs that reading.",
+      description: withCue("Quota board, this connection's usage, and a logged reading. A usage call with a percent and no action logs that reading."),
       actions: ["board", "mine", "log"],
       fields: ["pct_used", "pct", "percent", "usage_pct", "connection_id", "ai", "name", "vendor", "resets_at"],
     },
     { name: "reports", description: "Save a report, load it by name, or set the report style.", actions: ["save", "load", "style"], fields: ["name"] },
     { name: "setup", description: "How to connect a Fleetly key to this server.", actions: ["show"], fields: [] },
     { name: "maintenance", description: "Health check for this license's store.", actions: ["show"], fields: [] },
-    { name: "help", description: "Tool and alias index.", actions: ["show"], fields: [] },
+    { name: "help", description: withCue("Tool and alias index."), actions: ["show", "all"], fields: [] },
     { name: "kb", description: "Where knowledge-base search lives in this release.", actions: ["show"], fields: [] },
   ].map(tool => ({
     name: tool.name,
