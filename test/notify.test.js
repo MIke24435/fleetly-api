@@ -131,6 +131,14 @@ describe("task completion notifications", { concurrency: false }, () => {
       "https://[fe80::1]/hook",
       "https://[::ffff:127.0.0.1]/hook",
       "https://2130706433/hook",
+      "https://intranet/hook",
+      "https://[64:ff9b::127.0.0.1]/hook",
+      "https://[64:ff9b:1::1]/hook",
+      "https://[2002:7f00:0001::]/hook",
+      "https://198.18.0.1/hook",
+      "https://240.0.0.1/hook",
+      "https://mcp.fleetlybots.com/hook",
+      "https://fleetlybots.com/hook",
     ];
     for (const url of bad) {
       assert.throws(() => assertSafeWebhookUrl(url), NotifyError, url);
@@ -476,5 +484,186 @@ describe("task completion notifications", { concurrency: false }, () => {
       "SELECT status, error_code FROM notify_log WHERE task_no = 1",
     )[0];
     assert.equal(log.status, "failed");
+  });
+
+  it("skips deactivated requesters and inactive fallback AIs, and honors fallback none", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    const claudeKey = await onboard(env, "Claude");
+    const museKey = await onboard(env, "Muse");
+    const grokKey = await onboard(env, "Grok Bot");
+    const calls = captureFetch(env);
+
+    await mcp(env, KEY, "fleet", {
+      action: "set_notifications",
+      ai: "Muse",
+      notify_method: "webhook",
+      webhook_url: "https://hooks.example/muse",
+    });
+    await mcp(env, museKey, "tasks", {
+      action: "queue",
+      request: "Deactivated requester",
+      assigned_ai: "Grok Bot",
+    });
+    const deactivated = await mcp(env, KEY, "fleet", { action: "deactivate", vendor: "Muse" });
+    assert.equal(deactivated.isError, false, deactivated.text);
+    await finishAs(env, grokKey, 1, "No alert for inactive Muse");
+    await flushSilo(silos, created.license_id);
+    assert.equal(calls.some(call => call.url === "https://hooks.example/muse"), false, JSON.stringify(calls));
+    const skippedRequester = sqlOf(silos, created.license_id).all(
+      "SELECT status, error_code FROM notify_log WHERE task_no = 1",
+    )[0];
+    assert.equal(skippedRequester.status, "skipped");
+    assert.equal(skippedRequester.error_code, "requester_inactive");
+
+    await mcp(env, KEY, "fleet", {
+      action: "set_notifications",
+      ai: "Grok Bot",
+      notify_method: "webhook",
+      webhook_url: "https://hooks.example/grok-bot",
+    });
+    await mcp(env, KEY, "fleet", {
+      action: "set_notifications",
+      fallback_method: "ai",
+      fallback_ai: "Grok Bot",
+    });
+    const grokOff = await mcp(env, KEY, "fleet", { action: "deactivate", vendor: "Grok Bot" });
+    assert.equal(grokOff.isError, false, grokOff.text);
+    calls.length = 0;
+    await mcp(env, claudeKey, "tasks", {
+      action: "queue",
+      request: "Inactive fallback AI",
+      assigned_ai: "Muse",
+    }).catch(() => null);
+    const queued = await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Owner queued for Claude after Grok Bot off",
+      assigned_ai: "Claude",
+    });
+    assert.equal(queued.isError, false, queued.text);
+    await finishAs(env, claudeKey, 2, "Fallback AI inactive");
+    await flushSilo(silos, created.license_id);
+    assert.equal(calls.some(call => call.url === "https://hooks.example/grok-bot"), false, JSON.stringify(calls));
+    const skippedFallback = sqlOf(silos, created.license_id).all(
+      "SELECT status, error_code FROM notify_log WHERE task_no = 2",
+    )[0];
+    assert.equal(skippedFallback.status, "skipped");
+    assert.equal(skippedFallback.error_code, "fallback_ai_inactive");
+
+    const grokOn = await mcp(env, KEY, "fleet", { action: "update", vendor: "Grok Bot", status: "active" });
+    assert.equal(grokOn.isError, false, grokOn.text);
+    await mcp(env, KEY, "fleet", {
+      action: "set_notifications",
+      ai: "Grok Bot",
+      notify_method: "none",
+    });
+    calls.length = 0;
+    await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Fallback AI method none",
+      assigned_ai: "Claude",
+    });
+    await finishAs(env, claudeKey, 3, "Fallback none");
+    await flushSilo(silos, created.license_id);
+    assert.equal(calls.length, 0, JSON.stringify(calls));
+    const skippedNone = sqlOf(silos, created.license_id).all(
+      "SELECT status, error_code FROM notify_log WHERE task_no = 3",
+    )[0];
+    assert.equal(skippedNone.status, "skipped");
+  });
+
+  it("honors explicit none and custom email on Claude without firing fallback", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    const claudeKey = await onboard(env, "Claude");
+    const museKey = await onboard(env, "Muse");
+    await onboard(env, "Codex");
+    const calls = captureFetch(env);
+
+    await mcp(env, KEY, "fleet", {
+      action: "set_notifications",
+      ai: "Claude",
+      notify_method: "none",
+    });
+    await mcp(env, claudeKey, "tasks", {
+      action: "queue",
+      request: "Claude none",
+      assigned_ai: "Muse",
+    });
+    await finishAs(env, museKey, 1, "Claude suppressed");
+    await flushSilo(silos, created.license_id);
+    assert.equal(calls.length, 0, JSON.stringify(calls));
+
+    await mcp(env, KEY, "fleet", {
+      action: "set_notifications",
+      ai: "Claude",
+      notify_method: "email",
+      notify_email: "claude-inbox@example.com",
+    });
+    calls.length = 0;
+    await mcp(env, claudeKey, "tasks", {
+      action: "queue",
+      request: "Claude custom email",
+      assigned_ai: "Muse",
+    });
+    await finishAs(env, museKey, 2, "Claude emailed");
+    await flushSilo(silos, created.license_id);
+    const mail = calls.find(call => String(call.url).startsWith("https://api.resend.com/"));
+    assert.ok(mail, JSON.stringify(calls));
+    assert.deepEqual(JSON.parse(mail.body).to, ["claude-inbox@example.com"]);
+
+    await mcp(env, KEY, "fleet", {
+      action: "set_notifications",
+      ai: "Codex",
+      notify_method: "none",
+    });
+    const codexNone = await mcp(env, KEY, "fleet", { action: "notifications" });
+    assert.match(codexNone.text, /Codex · none/);
+  });
+
+  it("never returns unmasked webhook path or query tokens from notification reads", async () => {
+    const { env } = await makeEnv();
+    await register(env, KEY);
+    await onboard(env, "Muse");
+    const tokenUrl = "https://hooks.example/secret-path?token=leak-me-now";
+    const saved = await rest(env, KEY, "POST", {
+      ai: "Muse",
+      notify_method: "webhook",
+      webhook_url: tokenUrl,
+      fallback_method: "webhook",
+      fallback_webhook_url: "https://hooks.example/fallback-path?token=fallback-leak",
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    const savedDump = JSON.stringify(saved.body);
+    assert.equal(savedDump.includes("secret-path"), false, savedDump);
+    assert.equal(savedDump.includes("leak-me-now"), false, savedDump);
+    assert.equal(savedDump.includes("fallback-path"), false, savedDump);
+    assert.equal(savedDump.includes("fallback-leak"), false, savedDump);
+    assert.equal(savedDump.includes(tokenUrl), false, savedDump);
+    const muse = saved.body.data.connections.find(row => row.vendor === "Muse");
+    assert.equal(muse.webhook_configured, true);
+    assert.equal(muse.webhook_url, undefined);
+    assert.equal(muse.webhook_origin, "https://hooks.example");
+
+    const viewed = await rest(env, KEY, "GET");
+    assert.equal(viewed.status, 200);
+    const viewDump = JSON.stringify(viewed.body);
+    assert.equal(viewDump.includes("secret-path"), false, viewDump);
+    assert.equal(viewDump.includes("leak-me-now"), false, viewDump);
+    assert.equal(viewDump.includes("fallback-path"), false, viewDump);
+    assert.equal(viewDump.includes("fallback-leak"), false, viewDump);
+  });
+
+  it("rejects tightened SSRF webhook URLs", () => {
+    for (const url of [
+      "https://intranet/hook",
+      "https://[64:ff9b::127.0.0.1]/hook",
+      "https://[2002:7f00:0001::]/hook",
+      "https://198.18.0.1/hook",
+      "https://240.0.0.1/hook",
+      "https://mcp.fleetlybots.com/hook",
+    ]) {
+      assert.throws(() => assertSafeWebhookUrl(url), NotifyError, url);
+    }
   });
 });

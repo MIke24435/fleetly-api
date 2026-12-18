@@ -1859,6 +1859,14 @@ function publicFallbackView(prefs, ownerEmail) {
   };
 }
 
+function webhookOrigin(url) {
+  try {
+    return new URL(String(url || "")).origin;
+  } catch (e) {
+    return "";
+  }
+}
+
 function publicConnectionNotify(opened, ownerView) {
   const view = {
     connection_id: opened.id,
@@ -1868,7 +1876,7 @@ function publicConnectionNotify(opened, ownerView) {
     webhook_configured: !!opened.webhook_url,
     webhook_secret_set: !!opened.webhook_secret_set,
   };
-  if (ownerView && opened.webhook_url) view.webhook_url = opened.webhook_url;
+  if (ownerView && opened.webhook_url) view.webhook_origin = webhookOrigin(opened.webhook_url);
   return view;
 }
 
@@ -2074,6 +2082,7 @@ async function resolveFallbackTarget(ctx, prefs) {
       row = named[0] || null;
     }
     if (!row) return { skip: true, channel: "ai", error: "fallback_ai_missing" };
+    if (row.status !== "active") return { skip: true, channel: "ai", error: "fallback_ai_inactive" };
     return resolveAiTarget(ctx, row, true);
   }
   const email = prefs.fallback_email || ctx.ownerEmail || "";
@@ -2082,11 +2091,15 @@ async function resolveFallbackTarget(ctx, prefs) {
 }
 
 async function resolveAiTarget(ctx, row, fromFallback) {
+  if (!row || row.status !== "active") {
+    return { skip: true, channel: fromFallback ? "ai" : "none", error: fromFallback ? "fallback_ai_inactive" : "requester_inactive" };
+  }
   const opened = await openConnectionNotify(ctx, row);
   const method = opened.notify_method || "fallback";
   if (fromFallback) {
+    if (method === "none") return { skip: true, channel: "none" };
     if (method === "email" && opened.notify_email) return { channel: "email", email: opened.notify_email };
-    if (opened.webhook_url && method !== "email" && method !== "none") {
+    if (opened.webhook_url && method !== "email") {
       const secret = row.webhook_secret
         ? await openMaybe(ctx, "connections:" + row.id + ":webhook_secret", row.webhook_secret)
         : "";
@@ -2094,9 +2107,6 @@ async function resolveAiTarget(ctx, row, fromFallback) {
     }
     if (opened.notify_email) return { channel: "email", email: opened.notify_email };
     return { skip: true, channel: "ai", error: "fallback_ai_unconfigured" };
-  }
-  if (method === "fallback" || isNonTriggerableAi(opened.vendor)) {
-    return resolveFallbackTarget(ctx, await readFallbackPrefs(ctx));
   }
   if (method === "none") return { skip: true, channel: "none" };
   if (method === "email") {
@@ -2109,6 +2119,9 @@ async function resolveAiTarget(ctx, row, fromFallback) {
       ? await openMaybe(ctx, "connections:" + row.id + ":webhook_secret", row.webhook_secret)
       : "";
     return { channel: "webhook", url: opened.webhook_url, secret: secret || "" };
+  }
+  if (method === "fallback" || isNonTriggerableAi(opened.vendor)) {
+    return resolveFallbackTarget(ctx, await readFallbackPrefs(ctx));
   }
   return resolveFallbackTarget(ctx, await readFallbackPrefs(ctx));
 }

@@ -6,6 +6,7 @@ import { hmacHex } from "./crypto.js";
 export const NOTIFY_METHODS = new Set(["webhook", "email", "fallback", "none"]);
 export const FALLBACK_METHODS = new Set(["email", "webhook", "ai", "none"]);
 export const WEBHOOK_TIMEOUT_MS = 5000;
+export const EMAIL_TIMEOUT_MS = 8000;
 export const PREVIEW_MAX = 140;
 
 const NON_TRIGGERABLE = new Set([
@@ -117,7 +118,9 @@ function ipv4Blocked(parts) {
     || inRange([192, 0, 2, 0], 24)
     || inRange([198, 51, 100, 0], 24)
     || inRange([203, 0, 113, 0], 24)
+    || inRange([198, 18, 0, 0], 15)
     || inRange([224, 0, 0, 0], 4)
+    || inRange([240, 0, 0, 0], 4)
     || n === 0xffffffff;
 }
 
@@ -161,6 +164,13 @@ function ipv6Blocked(groups) {
   if ((groups[0] & 0xfe00) === 0xfc00) return true;
   if ((groups[0] & 0xffc0) === 0xfe80) return true;
   if ((groups[0] & 0xff00) === 0xff00) return true;
+  // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
+  if (groups[0] === 0x64 && groups[1] === 0xff9b) {
+    if (groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) return true;
+    if (groups[2] === 1) return true;
+  }
+  // 6to4 embeds an IPv4 address in 2002::/16.
+  if (groups[0] === 0x2002) return true;
   return false;
 }
 
@@ -172,6 +182,7 @@ function hostnameBlocked(hostname) {
   if (BLOCKED_HOSTS.has(host)) return true;
   if (host === "localhost" || host.endsWith(".localhost")) return true;
   if (host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan")) return true;
+  if (host === "fleetlybots.com" || host.endsWith(".fleetlybots.com")) return true;
   if (host.includes("%")) return true;
   if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) return true;
   const v4 = parseIpv4(host);
@@ -180,6 +191,7 @@ function hostnameBlocked(hostname) {
     const groups = expandIpv6(host);
     return ipv6Blocked(groups);
   }
+  if (!host.includes(".")) return true;
   if (host.split(".").some(label => !label || label.length > 63)) return true;
   return false;
 }
@@ -280,6 +292,9 @@ export async function sendNotifyEmail(env, to, subject, text) {
   }
   if (!env || !env.RESEND_API_KEY) return { ok: false, status: 0, error: "no_api_key" };
   const http = typeof env.fetch === "function" ? env.fetch : fetch;
+  const timeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+    ? AbortSignal.timeout(EMAIL_TIMEOUT_MS)
+    : undefined;
   const res = await http("https://api.resend.com/emails", {
     method: "POST",
     headers: {
@@ -292,6 +307,7 @@ export async function sendNotifyEmail(env, to, subject, text) {
       subject,
       text,
     }),
+    signal: timeout,
   });
   const status = res && res.status != null ? Number(res.status) : 0;
   if (!res || !res.ok) return { ok: false, status, error: "resend_" + status };
