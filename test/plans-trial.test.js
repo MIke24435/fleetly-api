@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 import worker, { runTrialMaintenance } from "../worker.js";
 import { ADMIN_KEY, makeEnv, sqlOf } from "../v1/harness.js";
 import { metricPlan } from "../v1/silo.js";
+import { runSweeps } from "../v1/server.js";
+import { classifyRefund } from "../licensing.js";
 import {
   effectiveTier,
   legacyTier,
@@ -33,7 +35,8 @@ async function signup(env, email, extra) {
     body: JSON.stringify(Object.assign({ email, name: "Trial User" }, extra && extra.body || {})),
   }), env);
   const body = await res.json();
-  return { status: res.status, body };
+  const key = await env.LICENSES.get("license-email:" + String(email || "").trim().toLowerCase());
+  return { status: res.status, body, key };
 }
 
 async function mcp(env, key, name, args) {
@@ -141,6 +144,18 @@ describe("free premium ultra trial", () => {
     assert.equal(metricPlan("premium"), "premium");
     assert.equal(metricPlan("ultra"), "ultra");
     assert.equal(metricPlan("membership"), "membership");
+    assert.deepEqual(classifyRefund(
+      { amount: 1100, amount_refunded: 1100, refunded: true },
+      { product: "premium" },
+    ), { action: "drop_paid_tier", product: "premium" });
+    assert.deepEqual(classifyRefund(
+      { amount: 1800, amount_refunded: 1800, refunded: true },
+      { product: "ultra" },
+    ), { action: "drop_paid_tier", product: "ultra" });
+    assert.equal(classifyRefund(
+      { amount: 1100, amount_refunded: 0, refunded: false },
+      { product: "premium" },
+    ).action, "ignore");
   });
 
   it("starts a no-card Premium trial in KV and D1, and repeats the same email", async () => {
@@ -155,24 +170,22 @@ describe("free premium ultra trial", () => {
 
       const created = await signup(env, "Ada.Trial@Example.com");
       assert.equal(created.status, 200);
-      assert.equal(created.body.created, true);
-      assert.equal(created.body.plan_status, "trialing");
-      assert.equal(created.body.effective_tier, "premium");
-      assert.equal(created.body.d1, true);
-      assert.equal(created.body.email_sent, false);
-      assert.match(created.body.key, /^FL-/);
-      assert.equal(Date.parse(created.body.trial_ends_at) - Date.parse(created.body.trial_started_at), TRIAL_MS);
-      assert.match(created.body.setup.message, /No card required/);
-      assert.match(created.body.setup.authorization, /Bearer FL-/);
-      assert.equal(logs.some(line => line.includes("trial_started") && line.includes(created.body.trial_started_at)), true);
-      assert.equal(logs.some(line => line.includes(created.body.key)), false);
+      assert.deepEqual(created.body, {
+        ok: true,
+        message: "Check your email for your Fleetly setup link and license key.",
+      });
+      assert.equal(JSON.stringify(created.body).includes("FL-"), false);
+      assert.match(created.key, /^FL-/);
+      const stored = await env.LICENSES.get("license:" + created.key, "json");
+      assert.equal(Date.parse(stored.trial_ends_at) - Date.parse(stored.trial_started_at), TRIAL_MS);
+      assert.equal(logs.some(line => line.includes("trial_started") && line.includes(stored.trial_started_at)), true);
+      assert.equal(logs.some(line => line.includes(created.key)), false);
 
-      const stored = await env.LICENSES.get("license:" + created.body.key, "json");
       assert.equal(stored.status, "active");
       assert.equal(stored.plan_status, "trialing");
       assert.equal(stored.plan, "premium");
       assert.equal(stored.legacy_plan, null);
-      assert.equal(await env.LICENSES.get("license-email:ada.trial@example.com"), created.body.key);
+      assert.equal(await env.LICENSES.get("license-email:ada.trial@example.com"), created.key);
 
       const row = (await shared.db.all(
         `SELECT plan_tier, plan_status, trial_started_at, trial_ends_at, paid_tier, legacy_plan, status
@@ -180,17 +193,16 @@ describe("free premium ultra trial", () => {
       ))[0];
       assert.equal(row.plan_tier, "premium");
       assert.equal(row.plan_status, "trialing");
-      assert.equal(row.trial_ends_at, created.body.trial_ends_at);
-      assert.equal(row.trial_started_at, created.body.trial_started_at);
+      assert.equal(row.trial_ends_at, stored.trial_ends_at);
+      assert.equal(row.trial_started_at, stored.trial_started_at);
       assert.equal(row.paid_tier, null);
       assert.equal(row.legacy_plan, null);
       assert.equal(row.status, "active");
 
       const again = await signup(env, "ada.trial@example.com");
       assert.equal(again.status, 200);
-      assert.equal(again.body.created, false);
-      assert.equal(again.body.key, undefined);
-      assert.equal(again.body.trial_ends_at, created.body.trial_ends_at);
+      assert.deepEqual(again.body, created.body);
+      assert.equal(again.key, created.key);
       const keys = [];
       for (const name of env.LICENSES.store.keys()) {
         if (String(name).startsWith("license:")) keys.push(name);
@@ -224,17 +236,21 @@ describe("free premium ultra trial", () => {
       return new Response("{}", { status: 200 });
     };
     const created = await signup(env, "mail@example.com");
-    assert.equal(created.body.email_sent, true);
+    assert.deepEqual(created.body, {
+      ok: true,
+      message: "Check your email for your Fleetly setup link and license key.",
+    });
+    assert.equal(JSON.stringify(created.body).includes(created.key), false);
     assert.equal(sent.length, 1);
     assert.match(sent[0].url, /api\.resend\.com/);
     assert.match(sent[0].body, /Premium trial, no card/);
-    assert.match(sent[0].body, new RegExp(created.body.key));
+    assert.match(sent[0].body, new RegExp(created.key));
   });
 
   it("drops an expired trial to Free on read without deleting tasks or the key", async () => {
     const { env, shared, silos } = await makeEnv();
     const created = await signup(env, "expire@example.com");
-    const key = created.body.key;
+    const key = created.key;
     const queued = await mcp(env, key, "tasks", { action: "queue", request: "keep this task" });
     assert.equal(queued.isError, false);
     const record = await env.LICENSES.get("license:" + key, "json");
@@ -277,7 +293,7 @@ describe("free premium ultra trial", () => {
   it("enforces named AI slots and the monthly task cap, and still serves reads", async () => {
     const { env, silos, shared } = await makeEnv();
     const created = await signup(env, "caps@example.com");
-    const key = created.body.key;
+    const key = created.key;
     const record = await env.LICENSES.get("license:" + key, "json");
     record.trial_ends_at = new Date(Date.now() - 1000).toISOString();
     await env.LICENSES.put("license:" + key, JSON.stringify(record));
@@ -322,13 +338,13 @@ describe("free premium ultra trial", () => {
     const { env, silos, shared } = await makeEnv();
     async function asPaid(email, tier) {
       const created = await signup(env, email);
-      const record = await env.LICENSES.get("license:" + created.body.key, "json");
+      const record = await env.LICENSES.get("license:" + created.key, "json");
       record.plan_status = "active";
       record.paid_tier = tier;
       record.plan = tier;
       record.plan_tier = tier;
-      await env.LICENSES.put("license:" + created.body.key, JSON.stringify(record));
-      return created.body.key;
+      await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
+      return created.key;
     }
     const premium = await asPaid("premium-caps@example.com", "premium");
     for (const name of ["Claude", "ChatGPT", "Muse", "Grok"]) {
@@ -400,7 +416,7 @@ describe("free premium ultra trial", () => {
   it("sends trial notices once and stamps the nightly downgrade", async () => {
     const { env } = await makeEnv();
     const created = await signup(env, "notices@example.com");
-    const key = created.body.key;
+    const key = created.key;
     const record = await env.LICENSES.get("license:" + key, "json");
     const started = new Date("2026-01-01T00:00:00.000Z");
     record.trial_started_at = started.toISOString();
@@ -611,18 +627,264 @@ describe("free premium ultra trial", () => {
   it("runs trial maintenance from the nightly cron", async () => {
     const { env } = await makeEnv();
     const created = await signup(env, "cron@example.com");
-    const record = await env.LICENSES.get("license:" + created.body.key, "json");
+    const record = await env.LICENSES.get("license:" + created.key, "json");
     record.trial_started_at = new Date(Date.now() - 31 * DAY).toISOString();
     record.trial_ends_at = new Date(Date.now() - DAY).toISOString();
-    await env.LICENSES.put("license:" + created.body.key, JSON.stringify(record));
+    await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
     const pending = [];
     await worker.scheduled({ cron: "0 3 * * *" }, env, {
       waitUntil(promise) { pending.push(promise); },
     });
     await Promise.all(pending);
-    const after = await env.LICENSES.get("license:" + created.body.key, "json");
+    const after = await env.LICENSES.get("license:" + created.key, "json");
     assert.equal(after.plan_status, "free");
     assert.equal(after.status, "active");
     assert.ok(after.downgraded_at);
+  });
+
+  it("does not resend a key for a revoked, refunded, or disputed license", async () => {
+    const { env } = await makeEnv();
+    const sent = [];
+    env.RESEND_API_KEY = "re_test";
+    env.fetch = async (url, init) => {
+      sent.push(String(init && init.body || ""));
+      return new Response("{}", { status: 200 });
+    };
+    const created = await signup(env, "revoked@example.com");
+    assert.equal(sent.length, 1);
+    const record = await env.LICENSES.get("license:" + created.key, "json");
+    record.status = "revoked";
+    await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
+    const again = await signup(env, "revoked@example.com");
+    assert.equal(again.status, 200);
+    assert.deepEqual(again.body, created.body);
+    assert.equal(sent.length, 1);
+    assert.equal(JSON.stringify(again.body).includes(created.key), false);
+  });
+
+  it("hides Free history older than 30 days without deleting it", async () => {
+    const { env, shared, silos } = await makeEnv();
+    const created = await signup(env, "history@example.com");
+    const record = await env.LICENSES.get("license:" + created.key, "json");
+    record.trial_ends_at = new Date(Date.now() - 1000).toISOString();
+    await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
+    const recent = await mcp(env, created.key, "tasks", { action: "queue", request: "recent free task" });
+    const older = await mcp(env, created.key, "tasks", { action: "queue", request: "aged free task" });
+    assert.equal(recent.isError, false, recent.text);
+    assert.equal(older.isError, false, older.text);
+    const oldNo = Number(older.text.match(/Queued task (\d+)/)[1]);
+    const licenseId = (await shared.db.all(`SELECT id FROM licenses`))[0].id;
+    const sql = sqlOf(silos, licenseId);
+    const stale = new Date(Date.now() - 40 * DAY).toISOString();
+    sql.run(`UPDATE tasks SET created_at = ?, retain_until = ? WHERE task_no = ?`, [stale, stale, oldNo]);
+    const listed = await mcp(env, created.key, "tasks", { action: "list" });
+    assert.match(listed.text, /recent free task/);
+    assert.equal(listed.text.includes("aged free task"), false);
+    assert.match(listed.text, /still saved/);
+    const locked = await mcp(env, created.key, "tasks", { action: "get", task_no: oldNo });
+    assert.equal(locked.text.includes("aged free task"), false);
+    assert.match(locked.text, /still saved/);
+    const row = sql.all(`SELECT status, request FROM tasks WHERE task_no = ?`, [oldNo])[0];
+    assert.equal(row.status, "inbox");
+    assert.ok(row.request);
+    await runSweeps(env, { stuck: false, retention: true });
+    const kept = sql.all(`SELECT status FROM tasks WHERE task_no = ?`, [oldNo])[0];
+    assert.equal(kept.status, "inbox");
+    const paid = await env.LICENSES.get("license:" + created.key, "json");
+    paid.plan_status = "active";
+    paid.paid_tier = "premium";
+    paid.plan = "premium";
+    paid.plan_tier = "premium";
+    await env.LICENSES.put("license:" + created.key, JSON.stringify(paid));
+    const unlocked = await mcp(env, created.key, "tasks", { action: "list" });
+    assert.match(unlocked.text, /aged free task/);
+    assert.match(unlocked.text, /recent free task/);
+  });
+
+  it("syncs trial expiry and Stripe upgrades for OAuth and connection keys", async () => {
+    const { env, shared } = await makeEnv();
+    stripeEnv(env);
+    const created = await signup(env, "oauth-tier@example.com");
+    const tokenRes = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/oauth/token", {
+      method: "POST",
+      headers: { authorization: "Bearer " + created.key },
+    }), env);
+    const tokenBody = await tokenRes.json();
+    assert.equal(tokenRes.status, 200);
+    const onboard = await mcp(env, tokenBody.access_token, "fleet", { action: "onboard", vendor: "Claude" });
+    assert.equal(onboard.isError, false, onboard.text);
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    const record = await env.LICENSES.get("license:" + created.key, "json");
+    record.trial_ends_at = new Date(Date.now() - 1000).toISOString();
+    record.stripe_customer = "cus_oauth";
+    record.stripe_subscription = "sub_oauth";
+    await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
+    await env.LICENSES.put("stripe-subscription:sub_oauth", JSON.stringify({ key: created.key, product: "premium" }));
+    await env.LICENSES.put("license-customer:cus_oauth", created.key);
+    const viaOauth = await mcp(env, tokenBody.access_token, "tasks", { action: "list" });
+    assert.equal(viaOauth.isError, false);
+    let row = (await shared.db.all(`SELECT plan_tier, plan_status, status FROM licenses`))[0];
+    assert.equal(row.plan_tier, "free");
+    assert.equal(row.status, "active");
+    const viaConnection = await mcp(env, connectionKey, "tasks", { action: "list" });
+    assert.equal(viaConnection.isError, false);
+    const upgraded = await postWebhook(env, {
+      id: "evt_oauth_ultra",
+      livemode: true,
+      type: "customer.subscription.updated",
+      data: { object: {
+        id: "sub_oauth",
+        customer: "cus_oauth",
+        status: "active",
+        items: { data: [{ price: { id: "price_ultra_monthly" } }] },
+      } },
+    });
+    assert.equal((await upgraded.json()).plan_tier, "ultra");
+    await mcp(env, tokenBody.access_token, "tasks", { action: "list" });
+    row = (await shared.db.all(`SELECT plan_tier, plan_status, paid_tier, status FROM licenses`))[0];
+    assert.equal(row.plan_tier, "ultra");
+    assert.equal(row.plan_status, "active");
+    assert.equal(row.paid_tier, "ultra");
+    assert.equal(row.status, "active");
+    await mcp(env, connectionKey, "tasks", { action: "list" });
+    row = (await shared.db.all(`SELECT plan_tier FROM licenses`))[0];
+    assert.equal(row.plan_tier, "ultra");
+  });
+
+  it("recovers a paid tier when checkout follows subscription.created and when invoice.paid arrives", async () => {
+    const { env } = await makeEnv();
+    stripeEnv(env);
+    const created = await signup(env, "late-pay@example.com");
+    const early = await postWebhook(env, {
+      id: "evt_sub_before_checkout",
+      livemode: true,
+      type: "customer.subscription.created",
+      data: { object: {
+        id: "sub_late",
+        customer: "cus_late",
+        status: "active",
+        items: { data: [{ price: { id: "price_premium_monthly" } }] },
+      } },
+    });
+    assert.equal((await early.json()).ignored, "subscription.created_no_license");
+    let rec = await env.LICENSES.get("license:" + created.key, "json");
+    assert.equal(rec.plan_status, "trialing");
+    env.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/v1/subscriptions/sub_late")) {
+        return new Response(JSON.stringify({
+          id: "sub_late",
+          status: "active",
+          items: { data: [{ price: { id: "price_premium_monthly" } }] },
+        }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+    const checkout = await postWebhook(env, {
+      id: "evt_late_checkout",
+      livemode: true,
+      type: "checkout.session.completed",
+      data: { object: {
+        id: "cs_late",
+        mode: "subscription",
+        customer: "cus_late",
+        customer_details: {
+          email: "late-pay@example.com",
+          name: "Late",
+          address: { country: "US" },
+        },
+        payment_intent: {
+          id: "pi_late",
+          payment_method: {
+            card: { country: "US" },
+            billing_details: { address: { country: "US" } },
+          },
+        },
+        subscription: "sub_late",
+        amount_total: 1100,
+      } },
+    });
+    assert.equal(checkout.status, 200);
+    assert.equal((await checkout.json()).issued, true);
+    rec = await env.LICENSES.get("license:" + created.key, "json");
+    assert.equal(rec.plan_status, "active");
+    assert.equal(rec.paid_tier, "premium");
+    assert.equal(rec.plan, "premium");
+    assert.equal(rec.status, "active");
+    rec.plan_status = "trialing";
+    rec.paid_tier = null;
+    rec.plan = "premium";
+    rec.plan_tier = "premium";
+    await env.LICENSES.put("license:" + created.key, JSON.stringify(rec));
+    const paid = await postWebhook(env, {
+      id: "evt_invoice_paid_late",
+      livemode: true,
+      type: "invoice.paid",
+      data: { object: {
+        id: "in_late",
+        customer: "cus_late",
+        subscription: "sub_late",
+        lines: { data: [{ price: { id: "price_ultra_annual" } }] },
+      } },
+    });
+    assert.equal((await paid.json()).plan_tier, "ultra");
+    rec = await env.LICENSES.get("license:" + created.key, "json");
+    assert.equal(rec.plan_status, "active");
+    assert.equal(rec.paid_tier, "ultra");
+    assert.equal(rec.plan, "ultra");
+    assert.equal(rec.status, "active");
+  });
+
+  it("drops Premium and Ultra to Free on a charge refund", async () => {
+    const { env, shared } = await makeEnv();
+    stripeEnv(env);
+    const key = "FL-REFUND-TIER";
+    await env.LICENSES.put("license:" + key, JSON.stringify(licenseRecord({
+      plan: "ultra",
+      plan_tier: "ultra",
+      plan_status: "active",
+      paid_tier: "ultra",
+      status: "active",
+      stripe_customer: "cus_refund_tier",
+      stripe_subscription: "sub_refund_tier",
+      email: "refund-tier@example.com",
+    })));
+    await env.LICENSES.put("stripe-subscription:sub_refund_tier", JSON.stringify({ key, product: "ultra" }));
+    await register(env, key, {
+      plan: "ultra",
+      plan_tier: "ultra",
+      plan_status: "active",
+      paid_tier: "ultra",
+      status: "active",
+    });
+    const refund = await postWebhook(env, {
+      id: "evt_ultra_refund",
+      livemode: true,
+      type: "charge.refunded",
+      data: { object: {
+        id: "ch_ultra",
+        payment_intent: "pi_ultra_refund",
+        customer: "cus_refund_tier",
+        subscription: "sub_refund_tier",
+        amount: 1800,
+        amount_refunded: 1800,
+        refunded: true,
+      } },
+    });
+    const body = await refund.json();
+    assert.equal(body.tier_dropped, true);
+    assert.equal(body.plan_status, "free");
+    const rec = await env.LICENSES.get("license:" + key, "json");
+    assert.equal(rec.plan_status, "free");
+    assert.equal(rec.plan_tier, "free");
+    assert.equal(rec.plan, "free");
+    assert.equal(rec.paid_tier, null);
+    assert.equal(rec.status, "active");
+    await mcp(env, key, "tasks", { action: "list" });
+    const row = (await shared.db.all(`SELECT plan_tier, plan_status, paid_tier, status FROM licenses`))[0];
+    assert.equal(row.plan_tier, "free");
+    assert.equal(row.plan_status, "free");
+    assert.equal(row.paid_tier, null);
+    assert.equal(row.status, "active");
   });
 });

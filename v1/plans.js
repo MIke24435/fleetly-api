@@ -7,6 +7,8 @@ export const TRIAL_NOTICE_DAYS = [1, 7, 27, 30];
 // Premium and Ultra keep the retention window template and membership
 // already use. Free is the shortened window.
 export const FULL_RETENTION_DAYS = 90;
+export const FREE_HISTORY_DAYS = 30;
+export const FREE_HISTORY_NOTE = "Older tasks are still saved. They unlock on Premium or Ultra.";
 export const PRICING_URL = "https://fleetlybots.com/#pricing";
 
 export const PLAN_CAPS = {
@@ -240,6 +242,13 @@ export function priceIdFromStripeObject(obj) {
   for (const line of lines) {
     if (line) push(line.price);
   }
+  const invoiceLines = obj.lines && Array.isArray(obj.lines.data) ? obj.lines.data : [];
+  for (const line of invoiceLines) {
+    if (!line) continue;
+    push(line.price);
+    push(line.plan);
+    if (line.pricing && line.pricing.price_details) push(line.pricing.price_details.price);
+  }
   return found.length ? String(found[0]) : "";
 }
 
@@ -268,11 +277,11 @@ export function slotUpgradeMessage(tier, cap) {
   const kept = " This AI was not added, and nothing already connected was removed.";
   if (tier === "free") {
     return "Free includes " + cap + " named AI slots." + kept
-      + " Upgrade to Premium for 4 slots or Ultra for every AI at " + PRICING_URL + ".";
+      + " Upgrade to Premium for 4 slots or Ultra for all supported AIs at " + PRICING_URL + ".";
   }
   if (tier === "premium") {
     return "Premium includes " + cap + " named AI slots." + kept
-      + " Upgrade to Ultra for every AI at " + PRICING_URL + ".";
+      + " Upgrade to Ultra for all supported AIs at " + PRICING_URL + ".";
   }
   return "This plan has no open AI slot." + kept;
 }

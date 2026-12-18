@@ -205,6 +205,10 @@ export function classifyRefund(charge, mapping, resolvedInvoiceId) {
     if (refundedAmount > 0 || full) return { action: "drop_membership", product: "membership" };
     return { action: "ignore", reason: "no_refund_amount", product: "membership" };
   }
+  if (product === "premium" || product === "ultra") {
+    if (refundedAmount > 0 || full) return { action: "drop_paid_tier", product: product };
+    return { action: "ignore", reason: "no_refund_amount", product: product };
+  }
   return { action: "ignore", reason: "unknown_charge", product: "" };
 }
 

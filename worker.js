@@ -82,10 +82,10 @@ import {
 import { handleV1Request, runDueCrons, runSweeps, markLicenseInactive, markLicenseActive, rotateStoredLicense, anchorAuditChain, LicenseSilo, adminIpAllowed, recordLegacyAudit, ensureShared, resolveCredential, provisionLicenseKey } from "./v1/server.js";
 import {
   applyTierStatus,
+  billingDrift,
   billingSnapshot,
   downgradeToFree,
   dueTrialNotices,
-  effectiveTier,
   isLegacyRecord,
   isTierBilling,
   noticeSentMap,
@@ -1635,7 +1635,10 @@ async function handleCheckoutCompleted(obj, env, testMode) {
   // the charged total above $49 (e.g. $50.47 in Maryland) while the
   // subtotal stays 4900.
   const includesTemplate = mode === "payment" || isTemplateCheckout(obj);
-  const tierPrice = tierForStripePrice(env, priceIdFromStripeObject(obj));
+  let tierPrice = tierForStripePrice(env, priceIdFromStripeObject(obj));
+  if (!tierPrice && mode === "subscription") {
+    tierPrice = await tierFromStripeSubscription(env, testMode, stripeId(obj.subscription));
+  }
   const today = new Date().toISOString().split("T")[0];
   const prefix = nsPrefix(testMode);
   let key = "";
@@ -1795,7 +1798,33 @@ async function handleCheckoutCompleted(obj, env, testMode) {
     record.plan = "membership";
     if (env.LICENSES) await env.LICENSES.put(licenseStorageKey(key, testMode), JSON.stringify(record));
   }
+  if (tierPrice) await syncPaidLicense(env, key, record);
   return json({ ok: true, issued: true, email_sent: mail.sent, test: !!testMode, updates_schedule: updatesSchedule });
+}
+
+async function tierFromStripeSubscription(env, testMode, subscriptionId) {
+  if (!subscriptionId || !stripeSecretKey(env, testMode)) return null;
+  const loaded = await stripeApi(env, testMode, "GET", "/v1/subscriptions/" + encodeURIComponent(subscriptionId));
+  if (!loaded.ok || !loaded.data) return null;
+  return tierForStripePrice(env, priceIdFromStripeObject(loaded.data));
+}
+
+async function syncPaidLicense(env, key, record) {
+  try {
+    const shared = await ensureShared(env);
+    if (!shared || !key || !record) return false;
+    const row = await shared.getAuth(await sha256Hex(key));
+    if (!row) return false;
+    const snap = billingSnapshot(record, new Date());
+    if (billingDrift(row, snap)) await shared.syncBilling(row.license_id, snap);
+    if (env.LICENSES && row.license_id) {
+      await env.LICENSES.put("license-id:" + row.license_id, key);
+    }
+    return true;
+  } catch (e) {
+    console.log(JSON.stringify({ event: "billing_sync_failed", license_ending: licenseEnding(key) }));
+    return false;
+  }
 }
 
 function chargeMatchesLicense(record, paymentIntent, subscriptionId) {
@@ -2003,6 +2032,18 @@ async function handleChargeRefunded(obj, env, testMode, event) {
     await env.LICENSES.put(storageKey, JSON.stringify(record));
     return json({ ok: true, membership_dropped: true, test: !!testMode });
   }
+  if (decision.action === "drop_paid_tier") {
+    const wasActive = isActiveLicense(record);
+    downgradeToFree(record, new Date().toISOString());
+    record.paid_tier = null;
+    record.plan_status = "free";
+    record.plan = "free";
+    record.plan_tier = "free";
+    if (wasActive) record.status = "active";
+    await env.LICENSES.put(storageKey, JSON.stringify(record));
+    await syncPaidLicense(env, target.key, record);
+    return json({ ok: true, tier_dropped: true, plan_status: "free", plan_tier: "free", test: !!testMode });
+  }
   return json({ ok: true, ignored: decision.reason || "refund" });
 }
 
@@ -2059,6 +2100,7 @@ async function finishTierSubscriptionCreated(obj, env, testMode, loaded, priced)
   }
   await markLicenseActive(env, loaded.key);
   if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+  await syncPaidLicense(env, loaded.key, record);
   return json({
     ok: true,
     subscription_created: true,
@@ -2077,12 +2119,14 @@ async function finishTierSubscriptionUpdated(obj, env, testMode, loaded, priced)
     if (tier) applyTierStatus(record, "active", tier, priceId, nowIso);
     record.status = "active";
     if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+    await syncPaidLicense(env, loaded.key, record);
     return json({ ok: true, cancel_scheduled: true, plan_status: record.plan_status, plan_tier: record.plan });
   }
   if (obj.status === "past_due") {
     applyTierStatus(record, "past_due", tier || record.paid_tier, priceId, nowIso);
     record.status = "active";
     if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+    await syncPaidLicense(env, loaded.key, record);
     return json({ ok: true, plan_status: "past_due", plan_tier: record.plan });
   }
   if (obj.status === "active" || obj.status === "trialing") {
@@ -2090,12 +2134,14 @@ async function finishTierSubscriptionUpdated(obj, env, testMode, loaded, priced)
     record.status = "active";
     await markLicenseActive(env, loaded.key);
     if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+    await syncPaidLicense(env, loaded.key, record);
     return json({ ok: true, plan_status: "active", plan_tier: record.plan });
   }
   if (obj.status === "unpaid" || obj.status === "canceled" || obj.status === "incomplete_expired") {
     applyTierStatus(record, "canceled", tier, priceId, nowIso);
     record.status = "active";
     if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+    await syncPaidLicense(env, loaded.key, record);
     return json({ ok: true, plan_status: "canceled", plan_tier: record.plan });
   }
   return json({ ok: true, ignored: "subscription.updated" });
@@ -2107,6 +2153,7 @@ async function finishTierSubscriptionDeleted(obj, env, loaded) {
   downgradeToFree(record, new Date().toISOString());
   record.status = "active";
   if (env.LICENSES) await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+  await syncPaidLicense(env, loaded.key, record);
   return json({ ok: true, downgraded: true, plan_status: "free", plan_tier: "free" });
 }
 
@@ -2302,7 +2349,44 @@ async function dispatchStripeEvent(event, env, testMode) {
   if (type === "customer.subscription.created") return handleSubscriptionCreated(obj, env, testMode, event);
   if (type === "customer.subscription.updated") return handleSubscriptionUpdated(obj, env, testMode);
   if (type === "customer.subscription.deleted") return handleSubscriptionDeleted(obj, env, testMode);
+  if (type === "invoice.paid") return handleInvoicePaid(obj, env, testMode);
   return json({ ok: true, ignored: type });
+}
+
+async function handleInvoicePaid(obj, env, testMode) {
+  const priced = tierForStripePrice(env, priceIdFromStripeObject(obj));
+  if (!priced) return json({ ok: true, ignored: "invoice.paid" });
+  const parent = obj.parent && obj.parent.subscription_details;
+  const subId = stripeId(obj.subscription) || stripeId(parent && parent.subscription);
+  let loaded = null;
+  if (subId) {
+    const mapping = await readMapping(env, testMode, "stripe-subscription:", subId);
+    loaded = await loadMappedLicense(env, testMode, mapping);
+  }
+  if (!loaded) loaded = await loadByCustomer(env, stripeId(obj.customer), testMode);
+  if (!loaded || !loaded.record) return json({ ok: true, ignored: "invoice.paid_no_license" });
+  const record = loaded.record;
+  if (!isActiveLicense(record)) return json({ ok: true });
+  if (isLegacyRecord(record)) return json({ ok: true, ignored: "invoice.paid" });
+  const status = String(record.plan_status || "");
+  if (status === "active" && record.paid_tier === priced.tier) {
+    return json({ ok: true, plan_status: "active", plan_tier: record.plan });
+  }
+  if (status !== "trialing" && status !== "free" && status !== "canceled" && status !== "past_due") {
+    return json({ ok: true, ignored: "invoice.paid" });
+  }
+  applyTierStatus(record, "active", priced.tier, priced.priceId, new Date().toISOString());
+  record.status = "active";
+  if (subId) record.stripe_subscription = subId;
+  if (env.LICENSES) {
+    await env.LICENSES.put(loaded.storageKey, JSON.stringify(record));
+    if (subId) {
+      await env.LICENSES.put(nsPrefix(testMode) + "stripe-subscription:" + subId,
+        JSON.stringify({ key: loaded.key, product: priced.tier }));
+    }
+  }
+  await syncPaidLicense(env, loaded.key, record);
+  return json({ ok: true, plan_status: "active", plan_tier: record.plan, paid_tier: priced.tier });
 }
 
 async function handleStripeWebhook(request, env) {
@@ -3661,30 +3745,11 @@ async function signupRateLimited(env, ip, email) {
   return ipHits > SIGNUP_IP_PER_HOUR || emailHits > SIGNUP_EMAIL_PER_HOUR;
 }
 
-function trialSetupPayload(env, key, record, created, mail) {
-  const base = ((env && env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com").replace(/\/$/, "");
-  const body = {
-    ok: true,
-    created: !!created,
-    plan_status: record.plan_status || "trialing",
-    effective_tier: effectiveTier(record, new Date()),
-    trial_started_at: record.trial_started_at || null,
-    trial_ends_at: record.trial_ends_at || null,
-    email_sent: !!(mail && mail.sent),
-    setup: {
-      mcp: base + "/mcp",
-      message: created
-        ? "Your 30-day Premium trial has started. No card required. On day 31 this key becomes Free unless you subscribe. Your tasks and the license key stay."
-        : "This email already has a Fleetly key. Setup details were sent again. No second key was created.",
-    },
-  };
-  if (created && key) {
-    body.key = key;
-    body.license_ending = licenseEnding(key);
-    body.setup.authorization = "Bearer " + key;
-  }
-  return body;
-}
+const SIGNUP_PUBLIC = {
+  ok: true,
+  message: "Check your email for your Fleetly setup link and license key.",
+};
+const SIGNUP_SILENT_STATUS = new Set(["revoked", "refunded", "disputed"]);
 
 async function sendTrialEmail(env, email, key, record, created) {
   if (!env || !env.RESEND_API_KEY || !email) return { sent: false, reason: "no_api_key_or_email" };
@@ -3739,8 +3804,10 @@ async function handleNoCardSignup(request, env) {
   if (existingKey) {
     const existing = await env.LICENSES.get(licenseStorageKey(existingKey, false), "json");
     if (existing) {
-      const mail = await sendTrialEmail(env, email, existingKey, existing, false);
-      return json(trialSetupPayload(env, existingKey, existing, false, mail));
+      if (!SIGNUP_SILENT_STATUS.has(String(existing.status || ""))) {
+        await sendTrialEmail(env, email, existingKey, existing, false);
+      }
+      return json(SIGNUP_PUBLIC);
     }
   }
   const key = await issueUniqueLicenseKey(env, false);
@@ -3748,13 +3815,9 @@ async function handleNoCardSignup(request, env) {
   const record = trialLicenseRecord({ email, name, now: new Date() });
   await env.LICENSES.put(licenseStorageKey(key, false), JSON.stringify(record));
   await env.LICENSES.put(indexKey, key);
-  let d1 = false;
   try {
     const shared = await ensureShared(env);
-    if (shared) {
-      await provisionLicenseKey(shared, env, key, { record }, {});
-      d1 = true;
-    }
+    if (shared) await provisionLicenseKey(shared, env, key, { record }, {});
   } catch (e) {
     try { await env.LICENSES.delete(licenseStorageKey(key, false)); } catch (err) { /* keep the 503 */ }
     try { await env.LICENSES.delete(indexKey); } catch (err) { /* keep the 503 */ }
@@ -3775,9 +3838,7 @@ async function handleNoCardSignup(request, env) {
       reason: mail.reason || "not_sent",
     }));
   }
-  const payload = trialSetupPayload(env, key, record, true, mail);
-  payload.d1 = d1;
-  return json(payload);
+  return json(SIGNUP_PUBLIC);
 }
 
 function trialNoticeCopy(day, record) {
