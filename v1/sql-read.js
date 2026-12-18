@@ -23,6 +23,7 @@ const QUERYABLE_SET = new Set(QUERYABLE_TABLES);
 
 export const BLOCKED_TABLES = new Set([
   "settings",
+  "notify_log",
   "content_hash_meta",
   "schema_version",
   "migration_log",
@@ -39,6 +40,8 @@ export const BLOCKED_COLUMNS = new Set([
   "result_r2_key",
   "r2_key",
   "webhook_url",
+  "webhook_secret",
+  "notify_email",
   "schedule_json",
   "ping_token_hash",
   "wrapped_data_key",

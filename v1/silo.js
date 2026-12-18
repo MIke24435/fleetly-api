@@ -28,6 +28,20 @@ import {
   usesEncryptedTextSearch,
   wrapLimitedSql,
 } from "./sql-read.js";
+import {
+  NotifyError,
+  assertSafeEmail,
+  assertSafeWebhookUrl,
+  completionEmail,
+  completionPayload,
+  defaultFallbackPrefs,
+  isNonTriggerableAi,
+  normalizeFallbackMethod,
+  normalizeNotifyMethod,
+  postWebhook,
+  safeDisplay,
+  sendNotifyEmail,
+} from "./notify.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -209,7 +223,7 @@ export function makeConnectionKey() {
 }
 
 const TASK_ACTIONS = ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note", "get", "search", "bulk_get", "append", "update", "reopen"];
-const FLEET_ACTIONS = ["roster", "onboard", "deactivate", "update", "rotate", "ping_url"];
+const FLEET_ACTIONS = ["roster", "onboard", "deactivate", "update", "rotate", "ping_url", "notifications", "set_notifications"];
 const USAGE_ACTIONS = ["board", "mine", "log"];
 const REPORT_ACTIONS = ["save", "load", "style"];
 const SHOW_ACTIONS = ["show"];
@@ -295,6 +309,8 @@ export function featuresFor(tool, action, args) {
     "fleet.ping_url": "fleet.ping_url",
     "fleet.deactivate": "fleet.deactivate",
     "fleet.update": "fleet.update",
+    "fleet.notifications": "fleet.roster",
+    "fleet.set_notifications": "fleet.update",
     "usage.board": "usage.board",
     "usage.mine": "usage.mine",
     "usage.log": "usage.log",
@@ -1317,6 +1333,7 @@ async function completeTask(ctx, args) {
     throw new SiloError("not_working", "Claim the task before completing it. It is working and not claimed yet.");
   }
   const stored = await storeResult(ctx, task, requiredText(args.result_md, "result_required", "A result is required."));
+  const resultPreview = stored.result_md;
   const files = await storeAttachments(ctx, task, null, args.attachments);
   const now = ctx.now();
   const queueMs = millisBetween(task.requested_at, task.started_at || now);
@@ -1359,6 +1376,7 @@ async function completeTask(ctx, args) {
       work_ms: task.work_ms,
     });
   });
+  scheduleCompletionAlert(ctx, task, updated, acting, resultPreview);
   const behalf = acting && acting.on_behalf ? " on behalf of " + acting.vendor + "." : "";
   return spoken("Completed", ["Completed task " + updated.task_no + behalf + "."], {
     data: { task_no: updated.task_no, status: "done", result_r2_key: updated.result_r2_key || null },
@@ -1492,6 +1510,8 @@ async function presentConnection(ctx, row) {
 
 async function performFleet(ctx, action, args) {
   if (action === "ping_url") return issueConnectionPing(ctx, args);
+  if (action === "notifications") return viewNotifications(ctx, args);
+  if (action === "set_notifications") return setNotifications(ctx, args);
   requireOwner(ctx);
   if (action === "roster") {
     const stored = ctx.sql.all(`SELECT id, vendor, plan, account_label, connect_method, wakeable, webhook_url, capability_tags, status FROM connections ORDER BY vendor, id`);
@@ -1526,6 +1546,8 @@ async function performFleet(ctx, action, args) {
   if (action === "rotate") return rotateConnection(ctx, args);
   if (action === "deactivate") return setConnectionActive(ctx, args, false);
   if (action === "update") return updateConnection(ctx, args);
+  if (action === "notifications") return viewNotifications(ctx, args);
+  if (action === "set_notifications") return setNotifications(ctx, args);
   throw new SiloError("unknown_action", unknownToolAction("fleet"));
 }
 
@@ -1597,8 +1619,11 @@ async function onboard(ctx, args) {
     connect_method: args.connect_method ? clip(args.connect_method, 40) : "bearer",
     wakeable: args.wakeable ? 1 : 0,
     webhook_url: args.webhook_url
-      ? await sealText(ctx, "connections:" + id + ":webhook_url", clip(args.webhook_url, 300))
+      ? await sealText(ctx, "connections:" + id + ":webhook_url", safeWebhookOrThrow(args.webhook_url))
       : null,
+    notify_method: "fallback",
+    notify_email: null,
+    webhook_secret: null,
     schedule_json: args.schedule
       ? await sealText(ctx, "connections:" + id + ":schedule_json", JSON.stringify(args.schedule))
       : null,
@@ -1693,7 +1718,13 @@ async function updateConnection(ctx, args) {
     patch.account_label = await sealText(ctx, "connections:" + row.id + ":account_label", clip(args.account_label, 80));
   }
   if (args.webhook_url != null) {
-    patch.webhook_url = await sealText(ctx, "connections:" + row.id + ":webhook_url", clip(args.webhook_url, 300));
+    const nextUrl = String(args.webhook_url).trim();
+    patch.webhook_url = nextUrl
+      ? await sealText(ctx, "connections:" + row.id + ":webhook_url", safeWebhookOrThrow(nextUrl))
+      : null;
+  }
+  if (args.notify_method != null || args.notify_email != null || args.webhook_secret != null) {
+    await applyConnectionNotifyPatch(ctx, row, args, patch);
   }
   if (args.wakeable != null) patch.wakeable = args.wakeable ? 1 : 0;
   if (args.capability_tags || args.tags) {
@@ -1725,6 +1756,422 @@ async function updateConnection(ctx, args) {
     data: { connection_id: updated.id, vendor: updated.vendor, status: updated.status },
     write: { stage: "update", status: updated.status, task_category: "ops", vendor: updated.vendor, plan: updated.plan || ctx.license.plan_tier },
   });
+}
+
+function notifyFail(err) {
+  if (err instanceof NotifyError) throw new SiloError(err.code, err.message);
+  throw err;
+}
+
+function safeWebhookOrThrow(raw) {
+  try {
+    return assertSafeWebhookUrl(raw);
+  } catch (err) {
+    notifyFail(err);
+  }
+}
+
+function safeEmailOrThrow(raw, field) {
+  try {
+    return assertSafeEmail(raw, field);
+  } catch (err) {
+    notifyFail(err);
+  }
+}
+
+function connectionNotifyMethod(row) {
+  const text = String(row && row.notify_method || "").trim().toLowerCase();
+  return NOTIFY_METHOD_OR_DEFAULT(text);
+}
+
+function NOTIFY_METHOD_OR_DEFAULT(text) {
+  if (text === "webhook" || text === "email" || text === "none" || text === "fallback") return text;
+  return "fallback";
+}
+
+async function openConnectionNotify(ctx, row) {
+  return {
+    id: row.id,
+    vendor: row.vendor || "",
+    status: row.status || "",
+    notify_method: connectionNotifyMethod(row),
+    notify_email: row.notify_email
+      ? await openMaybe(ctx, "connections:" + row.id + ":notify_email", row.notify_email)
+      : "",
+    webhook_url: row.webhook_url
+      ? await openMaybe(ctx, "connections:" + row.id + ":webhook_url", row.webhook_url)
+      : "",
+    webhook_secret_set: !!row.webhook_secret,
+  };
+}
+
+async function readFallbackPrefs(ctx) {
+  const prefs = defaultFallbackPrefs();
+  const stored = getSetting(ctx.sql, "notify_fallback");
+  if (!stored) return prefs;
+  let parsed = {};
+  try {
+    const plain = await openMaybe(ctx, "settings:notify_fallback", stored);
+    parsed = JSON.parse(plain || "{}");
+  } catch (e) {
+    parsed = {};
+  }
+  try {
+    prefs.fallback_method = normalizeFallbackMethod(parsed.fallback_method, "email");
+  } catch (e) {
+    prefs.fallback_method = "email";
+  }
+  prefs.fallback_email = parsed.fallback_email ? String(parsed.fallback_email) : "";
+  prefs.fallback_ai = parsed.fallback_ai ? String(parsed.fallback_ai) : "";
+  prefs.fallback_webhook_url = parsed.fallback_webhook_url ? String(parsed.fallback_webhook_url) : "";
+  prefs.fallback_webhook_secret = parsed.fallback_webhook_secret ? String(parsed.fallback_webhook_secret) : "";
+  return prefs;
+}
+
+async function writeFallbackPrefs(ctx, prefs) {
+  const sealed = await sealText(ctx, "settings:notify_fallback", JSON.stringify({
+    fallback_method: prefs.fallback_method || "email",
+    fallback_email: prefs.fallback_email || "",
+    fallback_ai: prefs.fallback_ai || "",
+    fallback_webhook_url: prefs.fallback_webhook_url || "",
+    fallback_webhook_secret: prefs.fallback_webhook_secret || "",
+  }));
+  setSetting(ctx.sql, "notify_fallback", sealed);
+  if (ctx.shared && typeof ctx.shared.updateNotifyPrefs === "function") {
+    await ctx.shared.updateNotifyPrefs(ctx.license.id, {
+      fallback_method: prefs.fallback_method || "email",
+      fallback_email: prefs.fallback_email || "",
+      fallback_ai: prefs.fallback_ai || "",
+      fallback_webhook_configured: !!prefs.fallback_webhook_url,
+      fallback_webhook_secret_set: !!prefs.fallback_webhook_secret,
+    });
+  }
+}
+
+function publicFallbackView(prefs, ownerEmail) {
+  return {
+    fallback_method: prefs.fallback_method || "email",
+    fallback_email: prefs.fallback_email || "",
+    fallback_email_effective: prefs.fallback_email || ownerEmail || "",
+    fallback_ai: prefs.fallback_ai || "",
+    fallback_webhook_configured: !!prefs.fallback_webhook_url,
+    fallback_webhook_secret_set: !!prefs.fallback_webhook_secret,
+  };
+}
+
+function webhookOrigin(url) {
+  try {
+    return new URL(String(url || "")).origin;
+  } catch (e) {
+    return "";
+  }
+}
+
+function publicConnectionNotify(opened, ownerView) {
+  const view = {
+    connection_id: opened.id,
+    vendor: opened.vendor,
+    notify_method: opened.notify_method,
+    notify_email: opened.notify_email || "",
+    webhook_configured: !!opened.webhook_url,
+    webhook_secret_set: !!opened.webhook_secret_set,
+  };
+  if (ownerView && opened.webhook_url) view.webhook_origin = webhookOrigin(opened.webhook_url);
+  return view;
+}
+
+async function applyConnectionNotifyPatch(ctx, row, args, patch) {
+  if (args.notify_method != null) {
+    try {
+      patch.notify_method = normalizeNotifyMethod(args.notify_method, "fallback");
+    } catch (err) {
+      notifyFail(err);
+    }
+  }
+  if (args.notify_email != null) {
+    const email = String(args.notify_email).trim();
+    patch.notify_email = email
+      ? await sealText(ctx, "connections:" + row.id + ":notify_email", safeEmailOrThrow(email, "notify_email"))
+      : null;
+  }
+  if (args.webhook_secret != null) {
+    const secret = String(args.webhook_secret);
+    if (/[\r\n\u0000-\u001F\u007F]/.test(secret) || secret.length > 200) {
+      throw new SiloError("bad_webhook_secret", "That webhook secret is not allowed.");
+    }
+    patch.webhook_secret = secret
+      ? await sealText(ctx, "connections:" + row.id + ":webhook_secret", secret)
+      : null;
+  }
+}
+
+function wantsNotifyTarget(args) {
+  return !!(args && (args.connection_id || args.vendor || args.ai || args.name));
+}
+
+function wantsFallbackPatch(args) {
+  if (!args) return false;
+  return ["fallback_method", "fallback_email", "fallback_ai", "fallback_webhook_url", "fallback_webhook_secret"]
+    .some(key => args[key] != null);
+}
+
+async function viewNotifications(ctx, args) {
+  requireActor(ctx);
+  const ownerEmail = ctx.ownerEmail || "";
+  if (ctx.actor.kind === "connection") {
+    const row = ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [ctx.actor.connection_id])[0];
+    if (!row) throw new SiloError("not_found", "No AI with that name.");
+    const opened = await openConnectionNotify(ctx, row);
+    const view = publicConnectionNotify(opened, false);
+    return spoken("Notifications", [
+      (opened.vendor || "AI") + " · " + view.notify_method,
+      view.notify_email ? "Email configured" : "No notify email",
+      view.webhook_configured ? "Webhook configured" : "No webhook",
+      view.webhook_secret_set ? "Webhook secret set" : "No webhook secret",
+    ], {
+      read: true,
+      data: { connection: view },
+    });
+  }
+  requireOwner(ctx);
+  const prefs = await readFallbackPrefs(ctx);
+  const fallback = publicFallbackView(prefs, ownerEmail);
+  const stored = ctx.sql.all(`SELECT * FROM connections ORDER BY vendor, id`);
+  const connections = [];
+  for (const row of stored) connections.push(publicConnectionNotify(await openConnectionNotify(ctx, row), true));
+  const lines = [
+    "Fallback · " + fallback.fallback_method,
+    fallback.fallback_email_effective ? "Fallback email · " + fallback.fallback_email_effective : "No fallback email",
+    fallback.fallback_ai ? "Fallback AI · " + fallback.fallback_ai : "No fallback AI",
+    fallback.fallback_webhook_configured ? "Fallback webhook configured" : "No fallback webhook",
+    fallback.fallback_webhook_secret_set ? "Fallback webhook secret set" : "No fallback webhook secret",
+  ];
+  for (const row of connections) {
+    lines.push((row.vendor || "AI") + " · " + row.notify_method
+      + (row.notify_email ? " · email set" : "")
+      + (row.webhook_configured ? " · webhook set" : "")
+      + (row.webhook_secret_set ? " · secret set" : ""));
+  }
+  return spoken("Notifications", lines, {
+    read: true,
+    data: { fallback, connections },
+  });
+}
+
+async function setNotifications(ctx, args) {
+  if (!ctx.actor || ctx.actor.kind !== "owner") {
+    throw new SiloError("owner_only", "Only the license owner can change notification settings.");
+  }
+  const patchArgs = args || {};
+  let updatedAi = null;
+  if (wantsNotifyTarget(patchArgs) || patchArgs.notify_method != null || patchArgs.notify_email != null
+    || patchArgs.webhook_url != null || patchArgs.webhook_secret != null) {
+    if (!wantsNotifyTarget(patchArgs)) {
+      throw new SiloError("connection_required", "Name the AI to update notification settings.");
+    }
+    const row = requireConnection(ctx, patchArgs);
+    const patch = {};
+    if (patchArgs.webhook_url != null) {
+      const nextUrl = String(patchArgs.webhook_url).trim();
+      patch.webhook_url = nextUrl
+        ? await sealText(ctx, "connections:" + row.id + ":webhook_url", safeWebhookOrThrow(nextUrl))
+        : null;
+    }
+    await applyConnectionNotifyPatch(ctx, row, patchArgs, patch);
+    if (!Object.keys(patch).length) {
+      throw new SiloError("nothing_to_update", "Pass notify_method, notify_email, webhook_url, or webhook_secret.");
+    }
+    updateRow(ctx.sql, "connections", row.id, patch);
+    updatedAi = row.vendor;
+  }
+  if (wantsFallbackPatch(patchArgs) || (!updatedAi && !wantsNotifyTarget(patchArgs))) {
+    if (!wantsFallbackPatch(patchArgs) && !updatedAi) {
+      throw new SiloError("nothing_to_update", "Pass a notification field to update.");
+    }
+    if (wantsFallbackPatch(patchArgs)) {
+      const prefs = await readFallbackPrefs(ctx);
+      if (patchArgs.fallback_method != null) {
+        try {
+          prefs.fallback_method = normalizeFallbackMethod(patchArgs.fallback_method, "email");
+        } catch (err) {
+          notifyFail(err);
+        }
+      }
+      if (patchArgs.fallback_email != null) {
+        const email = String(patchArgs.fallback_email).trim();
+        prefs.fallback_email = email ? safeEmailOrThrow(email, "fallback_email") : "";
+      }
+      if (patchArgs.fallback_ai != null) prefs.fallback_ai = clip(patchArgs.fallback_ai, 80);
+      if (patchArgs.fallback_webhook_url != null) {
+        const nextUrl = String(patchArgs.fallback_webhook_url).trim();
+        prefs.fallback_webhook_url = nextUrl ? safeWebhookOrThrow(nextUrl) : "";
+      }
+      if (patchArgs.fallback_webhook_secret != null) {
+        const secret = String(patchArgs.fallback_webhook_secret);
+        if (/[\r\n\u0000-\u001F\u007F]/.test(secret) || secret.length > 200) {
+          throw new SiloError("bad_webhook_secret", "That webhook secret is not allowed.");
+        }
+        prefs.fallback_webhook_secret = secret;
+      }
+      await writeFallbackPrefs(ctx, prefs);
+    }
+  }
+  const viewed = await viewNotifications(ctx, {});
+  const summary = updatedAi
+    ? "Updated notifications for " + updatedAi + "."
+    : "Updated account notification fallback.";
+  return spoken("Updated", [summary], {
+    data: viewed.data,
+    write: { stage: "notifications", status: "saved", task_category: "ops", vendor: updatedAi || "" },
+  });
+}
+
+function recordNotifyLog(ctx, taskNo, channel, status, errorCode) {
+  try {
+    insertRow(ctx.sql, "notify_log", {
+      id: ulid(),
+      task_no: taskNo || null,
+      channel: channel || "",
+      status: status || "",
+      error_code: errorCode ? String(errorCode).slice(0, 80) : null,
+      created_at: ctx.now(),
+    });
+  } catch (e) { /* diagnostics must not fail completion */ }
+}
+
+function scheduleNotifyWork(ctx, work) {
+  const promise = Promise.resolve().then(work).catch(() => {
+    console.log(JSON.stringify({ event: "notify_failed" }));
+  });
+  if (ctx) {
+    if (!ctx.notifyPending) ctx.notifyPending = [];
+    ctx.notifyPending.push(promise);
+  }
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(promise);
+  }
+}
+
+function scheduleCompletionAlert(ctx, original, updated, acting, preview) {
+  scheduleNotifyWork(ctx, () => deliverCompletionAlert(ctx, original, updated, acting, preview));
+}
+
+async function connectionById(ctx, id) {
+  if (!id) return null;
+  return ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [id])[0] || null;
+}
+
+async function resolveFallbackTarget(ctx, prefs) {
+  const method = prefs.fallback_method || "email";
+  if (method === "none") return { skip: true, channel: "none" };
+  if (method === "webhook") {
+    if (!prefs.fallback_webhook_url) return { skip: true, channel: "webhook", error: "missing_webhook" };
+    return {
+      channel: "webhook",
+      url: prefs.fallback_webhook_url,
+      secret: prefs.fallback_webhook_secret || "",
+    };
+  }
+  if (method === "ai") {
+    if (!prefs.fallback_ai) return { skip: true, channel: "ai", error: "missing_fallback_ai" };
+    let row = null;
+    try { row = requireConnection(ctx, { ai: prefs.fallback_ai, name: prefs.fallback_ai, connection_id: prefs.fallback_ai }); }
+    catch (e) { row = null; }
+    if (!row) {
+      const named = ctx.sql.all(`SELECT * FROM connections WHERE lower(vendor) = lower(?)`, [prefs.fallback_ai]);
+      row = named[0] || null;
+    }
+    if (!row) return { skip: true, channel: "ai", error: "fallback_ai_missing" };
+    if (row.status !== "active") return { skip: true, channel: "ai", error: "fallback_ai_inactive" };
+    return resolveAiTarget(ctx, row, true);
+  }
+  const email = prefs.fallback_email || ctx.ownerEmail || "";
+  if (!email) return { skip: true, channel: "email", error: "missing_email" };
+  return { channel: "email", email };
+}
+
+async function resolveAiTarget(ctx, row, fromFallback) {
+  if (!row || row.status !== "active") {
+    return { skip: true, channel: fromFallback ? "ai" : "none", error: fromFallback ? "fallback_ai_inactive" : "requester_inactive" };
+  }
+  const opened = await openConnectionNotify(ctx, row);
+  const method = opened.notify_method || "fallback";
+  if (fromFallback) {
+    if (method === "none") return { skip: true, channel: "none" };
+    if (method === "email" && opened.notify_email) return { channel: "email", email: opened.notify_email };
+    if (opened.webhook_url && method !== "email") {
+      const secret = row.webhook_secret
+        ? await openMaybe(ctx, "connections:" + row.id + ":webhook_secret", row.webhook_secret)
+        : "";
+      return { channel: "webhook", url: opened.webhook_url, secret: secret || "" };
+    }
+    if (opened.notify_email) return { channel: "email", email: opened.notify_email };
+    return { skip: true, channel: "ai", error: "fallback_ai_unconfigured" };
+  }
+  if (method === "none") return { skip: true, channel: "none" };
+  if (method === "email") {
+    if (!opened.notify_email) return resolveFallbackTarget(ctx, await readFallbackPrefs(ctx));
+    return { channel: "email", email: opened.notify_email };
+  }
+  if (method === "webhook") {
+    if (!opened.webhook_url) return resolveFallbackTarget(ctx, await readFallbackPrefs(ctx));
+    const secret = row.webhook_secret
+      ? await openMaybe(ctx, "connections:" + row.id + ":webhook_secret", row.webhook_secret)
+      : "";
+    return { channel: "webhook", url: opened.webhook_url, secret: secret || "" };
+  }
+  if (method === "fallback" || isNonTriggerableAi(opened.vendor)) {
+    return resolveFallbackTarget(ctx, await readFallbackPrefs(ctx));
+  }
+  return resolveFallbackTarget(ctx, await readFallbackPrefs(ctx));
+}
+
+async function deliverCompletionAlert(ctx, original, updated, acting, preview) {
+  const task = updated || original;
+  const requesterId = original && original.created_by_connection;
+  const completerId = acting && acting.id;
+  if (requesterId && completerId && requesterId === completerId) {
+    recordNotifyLog(ctx, task.task_no, "none", "skipped", "self_complete");
+    return;
+  }
+  const requester = await connectionById(ctx, requesterId);
+  const requestedBy = requester ? (requester.vendor || "another AI") : "owner";
+  const completedBy = (acting && acting.vendor) || task.completed_by || "owner";
+  let target;
+  if (!requester) {
+    target = await resolveFallbackTarget(ctx, await readFallbackPrefs(ctx));
+  } else {
+    target = await resolveAiTarget(ctx, requester, false);
+  }
+  if (!target || target.skip) {
+    recordNotifyLog(ctx, task.task_no, target && target.channel || "none", "skipped", target && target.error || "none");
+    return;
+  }
+  const fields = {
+    task_no: task.task_no,
+    requested_by: requestedBy,
+    completed_by: completedBy,
+    preview: safeDisplay(preview, 140),
+  };
+  try {
+    if (target.channel === "webhook") {
+      const payload = completionPayload(fields);
+      const rawBody = JSON.stringify(payload);
+      const result = await postWebhook(ctx.fetch, target.url, rawBody, target.secret, Math.floor(Date.now() / 1000));
+      recordNotifyLog(ctx, task.task_no, "webhook", result.ok ? "sent" : "failed", result.ok ? null : (result.error || "http"));
+      return;
+    }
+    const mail = completionEmail(fields);
+    const env = {
+      RESEND_API_KEY: ctx.resendApiKey,
+      fetch: ctx.fetch,
+    };
+    const result = await sendNotifyEmail(env, target.email, mail.subject, mail.text);
+    recordNotifyLog(ctx, task.task_no, "email", result.ok ? "sent" : "failed", result.ok ? null : (result.error || "email"));
+  } catch (err) {
+    const code = err && err.code ? err.code : "notify_error";
+    recordNotifyLog(ctx, task.task_no, target.channel, "failed", code);
+  }
 }
 
 async function performUsage(ctx, action, args) {
@@ -1984,7 +2431,7 @@ export async function shredSilo(ctx) {
   if (ctx.license) ctx.license.wrapped_data_key = null;
   setSetting(ctx.sql, "shred_progress", "key_dropped");
   if (ctx.blobs && ctx.blobs.deletePrefix) await ctx.blobs.deletePrefix(ctx.license.id + "/");
-  for (const table of ["tasks", "entries", "task_entries", "task_audit", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments", "connection_queue_attempts"]) {
+  for (const table of ["tasks", "entries", "task_entries", "task_audit", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments", "connection_queue_attempts", "notify_log"]) {
     ctx.sql.run(`DELETE FROM ${table}`);
   }
   ctx.sql.run(`DELETE FROM settings WHERE key != 'shredded' AND key != 'license_id' AND key != 'shred_progress'`);

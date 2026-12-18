@@ -67,7 +67,20 @@ function fakeCtx(db) {
       transactionSync(fn) { return sync.transaction(fn); },
     },
     blockConcurrencyWhile(fn) { return Promise.resolve(fn()); },
+    pending: [],
+    waitUntil(promise) { this.pending.push(Promise.resolve(promise)); },
   };
+}
+
+export async function flushSilo(silos, licenseId) {
+  const entry = silos.get(licenseId);
+  if (!entry || !entry.silo) return;
+  const pending = [];
+  if (entry.silo.ctx && Array.isArray(entry.silo.ctx.pending)) {
+    pending.push(...entry.silo.ctx.pending.splice(0, entry.silo.ctx.pending.length));
+  }
+  await Promise.all(pending);
+  await new Promise(resolve => setTimeout(resolve, 0));
 }
 
 export async function makeEnv() {

@@ -110,6 +110,10 @@ const FLEET_ACTIONS = {
   "update fleet": "update",
   "rotate": "rotate",
   "ping_url": "ping_url",
+  "notifications": "notifications",
+  "notify": "notifications",
+  "set_notifications": "set_notifications",
+  "set notifications": "set_notifications",
 };
 
 const USAGE_ACTIONS = {
@@ -280,8 +284,8 @@ export function toolDefinitions() {
     },
     {
       name: "fleet",
-      description: withCue("Roster, onboard, deactivate, update, and rotate connection keys. ping_url mints a one-time open-count URL. A new connection key is shown once."),
-      actions: ["roster", "onboard", "deactivate", "update", "rotate", "ping_url"],
+      description: withCue("Roster, onboard, deactivate, update, and rotate connection keys. ping_url mints a one-time open-count URL. notifications shows alert settings. A new connection key is shown once."),
+      actions: ["roster", "onboard", "deactivate", "update", "rotate", "ping_url", "notifications", "set_notifications"],
       fields: ["connection_id", "ai", "name", "vendor"],
     },
     {
