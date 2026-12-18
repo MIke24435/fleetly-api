@@ -13,6 +13,10 @@ import { formatEt, formatEtDate, plainReply, quotaLine, QUOTA_LEGEND, rosterLine
 import { issuePingToken } from "./ping.js";
 import { monthStartIso, PLAN_CAPS, slotUpgradeMessage, taskUpgradeMessage, FULL_RETENTION_DAYS, FREE_HISTORY_DAYS, FREE_HISTORY_NOTE } from "./plans.js";
 import {
+  BLOCKED_COLUMNS,
+  QUERY_TEXT_NOTE,
+  QUERY_TEXT_SEARCH_HINT,
+  QUERYABLE_TABLES,
   SqlReadError,
   applyHistoryWindow,
   assertReadOnlySql,
@@ -20,6 +24,7 @@ import {
   encodeSqlResult,
   rowLimit,
   stripBlockedColumns,
+  usesEncryptedTextSearch,
   wrapLimitedSql,
 } from "./sql-read.js";
 
@@ -2938,6 +2943,10 @@ function sqlParams(args) {
   throw new SiloError("bad_params", "params must be an array.");
 }
 
+function quoteSqlIdent(name) {
+  return '"' + String(name || "").replace(/"/g, '""') + '"';
+}
+
 function sqlRecordIds(ctx, row) {
   const ids = [];
   if (row.id) ids.push(String(row.id));
@@ -2953,32 +2962,74 @@ function sqlRecordIds(ctx, row) {
   return ids;
 }
 
+function sealedSqlIndex(ctx) {
+  const index = new Map();
+  for (const table of QUERYABLE_TABLES) {
+    let columns;
+    try {
+      columns = [...tableColumns(ctx.sql, table)];
+    } catch (e) {
+      continue;
+    }
+    if (!columns.includes("id")) continue;
+    const readable = columns.filter(column => !BLOCKED_COLUMNS.has(String(column || "").toLowerCase()));
+    let stored;
+    try {
+      stored = ctx.sql.all(
+        "SELECT " + readable.map(quoteSqlIdent).join(", ") + " FROM " + quoteSqlIdent(table),
+      );
+    } catch (e) {
+      continue;
+    }
+    for (const row of stored) {
+      const id = row && row.id != null ? String(row.id) : "";
+      if (!id) continue;
+      for (const column of readable) {
+        if (column === "id") continue;
+        const value = row[column];
+        if (value == null || !String(value).startsWith("enc:")) continue;
+        index.set(String(value), { table, id, column });
+      }
+    }
+  }
+  return index;
+}
+
+async function openSqlCell(ctx, value, record) {
+  if (!record) return null;
+  try {
+    return await openText(ctx, record.table + ":" + record.id + ":" + record.column, value);
+  } catch (e) {
+    return null;
+  }
+}
+
 async function decryptSqlRows(ctx, rows) {
+  const pending = (rows || []).some(row =>
+    Object.values(row || {}).some(value => value != null && String(value).startsWith("enc:")),
+  );
+  const index = pending ? sealedSqlIndex(ctx) : null;
   const out = [];
-  for (const row of rows) {
-    const copy = Object.assign({}, row);
-    const ids = sqlRecordIds(ctx, copy);
-    for (const [column, value] of Object.entries(copy)) {
-      if (value == null || !String(value).startsWith("enc:")) continue;
-      const keys = [];
-      for (const id of ids) {
-        keys.push("tasks:" + id + ":" + column);
-        keys.push("notes:" + id + ":" + column);
-        keys.push("entries:" + id + ":" + column);
-        keys.push("task_entries:" + id + ":" + column);
-        keys.push("saved_reports:" + id + ":" + column);
-        keys.push("saved_queries:" + id + ":" + column);
-        keys.push("connections:" + id + ":" + column);
-        keys.push("attachments:" + id + ":" + column);
+  for (const row of rows || []) {
+    const copy = {};
+    const ids = sqlRecordIds(ctx, row || {});
+    for (const [column, value] of Object.entries(row || {})) {
+      if (BLOCKED_COLUMNS.has(String(column || "").toLowerCase())) continue;
+      if (value == null || !String(value).startsWith("enc:")) {
+        copy[column] = value;
+        continue;
       }
-      let opened = null;
-      for (const key of keys) {
-        try {
-          opened = await openText(ctx, key, value);
-          break;
-        } catch (e) { opened = null; }
+      let opened = await openSqlCell(ctx, value, index && index.get(String(value)));
+      if (opened == null) {
+        for (const id of ids) {
+          for (const table of QUERYABLE_TABLES) {
+            opened = await openSqlCell(ctx, value, { table, id, column });
+            if (opened != null) break;
+          }
+          if (opened != null) break;
+        }
       }
-      copy[column] = opened == null ? null : opened;
+      copy[column] = opened;
     }
     out.push(copy);
   }
@@ -2990,6 +3041,7 @@ async function performQuery(ctx, action, args) {
   if (action === "schema") {
     const tables = discoverSchema(ctx.sql);
     const lines = tables.map(table => table.name + " · " + table.columns.map(col => col.name).join(", "));
+    lines.push(QUERY_TEXT_NOTE);
     historyNoteLines(ctx, lines);
     return spoken("Schema", lines, {
       read: true,
@@ -3024,7 +3076,8 @@ async function performQuery(ctx, action, args) {
   }
   const truncated = rows.length > limit;
   if (truncated) rows = rows.slice(0, limit);
-  const opened = stripBlockedColumns(await decryptSqlRows(ctx, rows));
+  const stripped = stripBlockedColumns(rows);
+  const opened = await decryptSqlRows(ctx, stripped);
   try {
     encodeSqlResult(opened);
   } catch (err) {
@@ -3033,6 +3086,8 @@ async function performQuery(ctx, action, args) {
   }
   const lines = [opened.length + " row" + (opened.length === 1 ? "" : "s")];
   if (truncated) lines.push("Row cap reached. Add LIMIT or narrow the query.");
+  if (!opened.length && usesEncryptedTextSearch(statement)) lines.push(QUERY_TEXT_SEARCH_HINT);
+  lines.push(QUERY_TEXT_NOTE);
   historyNoteLines(ctx, lines);
   for (const row of opened.slice(0, 12)) {
     lines.push(Object.keys(row).map(key => key + "=" + clip(row[key] == null ? "" : String(row[key]), 40)).join(" · "));
