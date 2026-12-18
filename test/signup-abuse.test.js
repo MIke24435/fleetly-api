@@ -271,9 +271,9 @@ describe("signup abuse prevention", () => {
 
   it("migrates shared schema v6 to v7 with the new license columns", async () => {
     const { shared } = await makeEnv();
-    assert.equal(SHARED_VERSION, 8);
+    assert.equal(SHARED_VERSION, 9);
     await shared.db.run(`UPDATE shared_schema SET version = 6`);
-    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 8);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 9);
     const cols = await shared.db.all(`PRAGMA table_info(licenses)`);
     for (const name of ["email", "canonical_email", "signup_ip_hash", "signup_ua_hash", "abuse_flag"]) {
       assert.equal(cols.some(col => col.name === name), true, name);
@@ -372,9 +372,9 @@ describe("signup abuse prevention", () => {
 
   it("migrates shared schema v7 to v8 with a unique canonical email claim", async () => {
     const { shared } = await makeEnv();
-    assert.equal(SHARED_VERSION, 8);
+    assert.equal(SHARED_VERSION, 9);
     await shared.db.run(`UPDATE shared_schema SET version = 7`);
-    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 8);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 9);
     const indexes = await shared.db.all(`PRAGMA index_list(licenses)`);
     const canonical = indexes.find(row => row.name === "idx_licenses_canonical_email");
     assert.equal(!!canonical, true);

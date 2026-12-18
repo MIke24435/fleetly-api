@@ -9,9 +9,19 @@ import { sha256Hex, hmacHex, encryptBytes, decryptBytes, contentAad, bytesToB64,
 import { buildMetric } from "./metrics.js";
 import { writeOpenCounts } from "./counts.js";
 import { utf8 } from "./backup.js";
-import { formatEt, plainReply, quotaLine, QUOTA_LEGEND, rosterLines, taskLegend, taskRowLine, wrapPlain } from "./reply.js";
+import { formatEt, formatEtDate, plainReply, quotaLine, QUOTA_LEGEND, rosterLines, taskLegend, taskRowLine, wrapPlain } from "./reply.js";
 import { issuePingToken } from "./ping.js";
 import { monthStartIso, PLAN_CAPS, slotUpgradeMessage, taskUpgradeMessage, FULL_RETENTION_DAYS, FREE_HISTORY_DAYS, FREE_HISTORY_NOTE } from "./plans.js";
+import {
+  SqlReadError,
+  applyHistoryWindow,
+  assertReadOnlySql,
+  discoverSchema,
+  encodeSqlResult,
+  rowLimit,
+  stripBlockedColumns,
+  wrapLimitedSql,
+} from "./sql-read.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -192,12 +202,14 @@ export function makeConnectionKey() {
   return "FC-" + text.slice(0, 5) + "-" + text.slice(5);
 }
 
-const TASK_ACTIONS = ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note", "get"];
+const TASK_ACTIONS = ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note", "get", "search", "bulk_get", "append", "update", "reopen"];
 const FLEET_ACTIONS = ["roster", "onboard", "deactivate", "update", "rotate", "ping_url"];
 const USAGE_ACTIONS = ["board", "mine", "log"];
 const REPORT_ACTIONS = ["save", "load", "style"];
 const SHOW_ACTIONS = ["show"];
 const HELP_ACTIONS = ["show", "all"];
+const KB_ACTIONS = ["show", "search"];
+const QUERY_ACTIONS = ["schema", "sql"];
 const TASK_GET_ALIASES = { get: "get", read: "get", show: "get", view: "get", fetch: "get" };
 
 const TOOL_ACTIONS = {
@@ -208,7 +220,8 @@ const TOOL_ACTIONS = {
   setup: SHOW_ACTIONS,
   maintenance: SHOW_ACTIONS,
   help: HELP_ACTIONS,
-  kb: SHOW_ACTIONS,
+  kb: KB_ACTIONS,
+  query: QUERY_ACTIONS,
 };
 
 function unknownToolAction(tool) {
@@ -224,6 +237,7 @@ function spoken(view, lines, extra) {
       summary: opts.summary || "",
       footer: opts.footer,
       preserve: !!opts.preserve,
+      keepHeadings: !!opts.keepHeadings,
     }),
     link: null,
     read: !!opts.read,
@@ -257,6 +271,11 @@ export function featuresFor(tool, action, args) {
   const feature = {
     "tasks.list": "tasks.list",
     "tasks.get": "tasks.list",
+    "tasks.search": "tasks.search",
+    "tasks.bulk_get": "tasks.bulk_get",
+    "tasks.append": "tasks.append",
+    "tasks.update": "tasks.update",
+    "tasks.reopen": "tasks.reopen",
     "tasks.results": "tasks.results",
     "tasks.claim": "tasks.claim",
     "tasks.complete": "tasks.complete",
@@ -280,6 +299,9 @@ export function featuresFor(tool, action, args) {
     "maintenance.show": "maintenance",
     "help.show": "help",
     "kb.show": "kb",
+    "kb.search": "kb.search",
+    "query.schema": "query.schema",
+    "query.sql": "query.sql",
   }[tool + "." + action];
   return [feature || tool];
 }
@@ -334,12 +356,8 @@ async function perform(ctx, tool, action, args) {
     ], { read: true });
   }
   if (tool === "help" && (action === "show" || action === "all")) return helpText(action, args);
-  if (tool === "kb" && action === "show") {
-    return spoken("Search", [
-      "Search is not in this chat yet.",
-      "Use GET /api/kb/search on the license API.",
-    ], { read: true });
-  }
+  if (tool === "kb") return performKb(ctx, action, args);
+  if (tool === "query") return performQuery(ctx, action, args);
   throw new SiloError("unknown_action", "Unknown action.");
 }
 
@@ -363,6 +381,12 @@ const HELP_MORE = [
   "9. my usage · this AI's own reading",
   "10. deactivate · turn an AI off",
   "11. results · list finished reports",
+  "12. search · find tasks by keyword",
+  "13. bulk_get · fetch several tasks",
+  "14. append · add a follow-up entry",
+  "15. update · change task fields",
+  "16. reopen · send a done task back",
+  "17. query · schema and read-only SQL",
 ];
 
 function helpWantsAll(action, args) {
@@ -392,6 +416,11 @@ async function performTasks(ctx, action, args) {
   if (action === "list") return listTasks(ctx, args);
   if (action === "results") return resultTasks(ctx, args);
   if (action === "get") return getTask(ctx, args);
+  if (action === "search") return searchTasks(ctx, args);
+  if (action === "bulk_get") return bulkGetTasks(ctx, args);
+  if (action === "append") return appendTask(ctx, args);
+  if (action === "update") return updateTask(ctx, args);
+  if (action === "reopen") return reopenTask(ctx, args);
   if (action === "queue") return queueTask(ctx, args);
   if (action === "claim") return claimTask(ctx, args);
   if (action === "complete") return completeTask(ctx, args);
@@ -472,34 +501,27 @@ async function resultTasks(ctx, args) {
 
 async function getTask(ctx, args) {
   requireActor(ctx);
+  if (bulkTaskNos(args).length > 1) return bulkGetTasks(ctx, args);
   const task = requireTask(ctx, args);
   assertTaskReadable(ctx, task);
   if (!taskInsideHistory(ctx, task)) return historyLockedReply(task.task_no);
-  const promptText = await taskPrompt(ctx, task);
-  const notes = await taskNotes(ctx, task);
-  const resultText = task.status === "done" ? await taskResult(ctx, task) : "";
+  const packed = await packTask(ctx, task);
   const lines = [
-    "Status: " + (task.status || "open"),
-    "Assignee: " + (task.assigned_ai || "inbox"),
+    "Status: " + (packed.status || "open"),
+    "Assignee: " + (packed.assigned_ai || "inbox"),
   ];
   const completed = completedLabel(task);
   if (completed) lines.push("Completed: " + completed);
-  pushLabeled(lines, "Prompt", promptText);
-  if (notes.length) pushLabeled(lines, "Notes", notes.join("\n"));
-  if (task.status === "done") pushLabeled(lines, "Result", resultText);
+  pushLabeled(lines, "Prompt", packed.request);
+  if (packed.notes.length) pushLabeled(lines, "Notes", packed.notes.join("\n"));
+  if (packed.result_md) pushLabeled(lines, "Result", packed.result_md);
+  for (const entry of packed.appends) lines.push(entry.block);
   return spoken("Task #" + task.task_no, lines, {
     read: true,
     preserve: true,
+    keepHeadings: true,
     footer: "Next: say my tasks or results",
-    data: {
-      task_no: task.task_no,
-      status: task.status,
-      assigned_ai: task.assigned_ai,
-      request: promptText,
-      notes,
-      result_md: resultText || null,
-      completed_at: task.completed_at || null,
-    },
+    data: packed,
   });
 }
 
@@ -516,9 +538,12 @@ async function oneResult(ctx, args) {
   if (completed) lines.push("Completed: " + completed);
   pushLabeled(lines, "Prompt", promptText);
   pushLabeled(lines, "Result", resultText);
+  const appends = await taskAppends(ctx, task);
+  for (const entry of appends) lines.push(entry.block);
   return spoken("Results", lines, {
     read: true,
     preserve: true,
+    keepHeadings: true,
     summary: "Task " + task.task_no,
     footer: "Next: say my tasks or help",
     data: {
@@ -528,6 +553,7 @@ async function oneResult(ctx, args) {
       request: promptText,
       result_md: resultText,
       completed_at: task.completed_at || null,
+      appends,
     },
   });
 }
@@ -1302,6 +1328,7 @@ async function completeTask(ctx, args) {
     result_r2_key: stored.result_r2_key,
     result_len: stored.result_len,
     completed_at: now,
+    completed_by: (acting && acting.vendor) || task.assigned_ai || (ctx.actor && ctx.actor.vendor) || "owner",
     prompt_len: task.prompt_len != null ? Number(task.prompt_len) : (task.prompt ? String(task.prompt).length : null),
     attachments_count: files.count || optionalInt(args.attachments_count, 0, 100000, "bad_complexity"),
     attachments_bytes: files.bytes || optionalInt(args.attachments_bytes, 0, 1e12, "bad_complexity"),
@@ -1951,7 +1978,7 @@ export async function shredSilo(ctx) {
   if (ctx.license) ctx.license.wrapped_data_key = null;
   setSetting(ctx.sql, "shred_progress", "key_dropped");
   if (ctx.blobs && ctx.blobs.deletePrefix) await ctx.blobs.deletePrefix(ctx.license.id + "/");
-  for (const table of ["tasks", "entries", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments", "connection_queue_attempts"]) {
+  for (const table of ["tasks", "entries", "task_entries", "task_audit", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments", "connection_queue_attempts"]) {
     ctx.sql.run(`DELETE FROM ${table}`);
   }
   ctx.sql.run(`DELETE FROM settings WHERE key != 'shredded' AND key != 'license_id' AND key != 'shred_progress'`);
@@ -2012,6 +2039,7 @@ export async function sweepLicense(ctx, options) {
           for (const row of attachments) blobs += await deleteBlobKey(ctx, row.r2_key);
           for (const row of entries) blobs += await deleteBlobKey(ctx, row.r2_key);
           ctx.sql.run(`DELETE FROM entries WHERE task_id = ?`, [task.id]);
+          ctx.sql.run(`DELETE FROM task_entries WHERE task_id = ?`, [task.id]);
           ctx.sql.run(`DELETE FROM notes WHERE task_id = ?`, [task.id]);
           ctx.sql.run(`DELETE FROM attachments WHERE task_id = ?`, [task.id]);
           updateRow(ctx.sql, "tasks", task.id, {
@@ -2059,6 +2087,7 @@ export async function sweepLicense(ctx, options) {
         for (const row of attachments) blobs += await deleteBlobKey(ctx, row.r2_key);
         for (const row of entries) blobs += await deleteBlobKey(ctx, row.r2_key);
         ctx.sql.run(`DELETE FROM entries WHERE task_id = ?`, [task.id]);
+        ctx.sql.run(`DELETE FROM task_entries WHERE task_id = ?`, [task.id]);
         ctx.sql.run(`DELETE FROM notes WHERE task_id = ?`, [task.id]);
         ctx.sql.run(`DELETE FROM attachments WHERE task_id = ?`, [task.id]);
         updateRow(ctx.sql, "tasks", task.id, {
@@ -2467,8 +2496,563 @@ function requireActor(ctx) {
   }
 }
 
+const SEARCH_DEFAULT_LIMIT = 50;
+const SEARCH_MAX_LIMIT = 200;
+const BULK_MAX = 50;
+const IMMUTABLE_TASK_FIELDS = new Set([
+  "task_no", "id", "created_at", "completed_by", "completed_at",
+  "request_hash", "result_md", "result_r2_key", "claimed_by_connection",
+  "status", "started_at", "retrieved_at",
+]);
+const MUTABLE_TASK_FIELDS = new Set([
+  "assigned_ai", "priority", "project", "category", "tags", "due_at", "request",
+]);
+
+function searchLimit(value) {
+  if (value == null || value === "") return SEARCH_DEFAULT_LIMIT;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) return SEARCH_DEFAULT_LIMIT;
+  return Math.min(n, SEARCH_MAX_LIMIT);
+}
+
+function searchOffset(value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0) return 0;
+  return n;
+}
+
+function historyNoteLines(ctx, lines) {
+  if (historyCutoffIso(ctx)) lines.push("History is windowed to the last 30 days on Free.");
+  if (historyCutoffIso(ctx)) lines.push(FREE_HISTORY_NOTE);
+  return lines;
+}
+
+function clipKeep(value, max) {
+  const text = String(value || "");
+  if (text.length <= max) return text;
+  return text.slice(0, max - 1) + "…";
+}
+
+function matchesQuery(haystack, query) {
+  const needle = String(query || "").trim().toLowerCase();
+  if (!needle) return true;
+  return String(haystack || "").toLowerCase().includes(needle);
+}
+
+function dateBound(value, endOfDay) {
+  const text = String(value || "").trim();
+  if (!text) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return endOfDay ? text + "T23:59:59.999Z" : text + "T00:00:00.000Z";
+  const parsed = Date.parse(text);
+  if (!Number.isFinite(parsed)) return null;
+  return new Date(parsed).toISOString();
+}
+
+async function packTask(ctx, task) {
+  const promptText = await taskPrompt(ctx, task);
+  const notes = await taskNotes(ctx, task);
+  const resultText = task.result_md || task.result_r2_key ? await taskResult(ctx, task) : "";
+  const appends = await taskAppends(ctx, task);
+  return {
+    task_no: task.task_no,
+    id: task.id,
+    status: task.status,
+    assigned_ai: task.assigned_ai,
+    category: task.category || null,
+    project: task.project || null,
+    priority: task.priority || null,
+    tags: task.tags || null,
+    due_at: task.due_at || null,
+    request: promptText,
+    notes,
+    result_md: resultText || null,
+    completed_at: task.completed_at || null,
+    completed_by: task.completed_by || null,
+    created_at: task.created_at || null,
+    updated_at: task.updated_at || null,
+    appends,
+  };
+}
+
+function formatAppendBlock(subject, ai, createdAt, content) {
+  return "---\n### " + subject + "\n**AI:** " + ai
+    + " · **Date:** " + (formatEtDate(createdAt) || createdAt)
+    + " · **Time:** " + (formatEt(createdAt) || createdAt)
+    + "\n\n" + content;
+}
+
+async function taskAppends(ctx, task) {
+  const rows = ctx.sql.all(
+    `SELECT id, task_no, subject, ai, content, created_at
+     FROM task_entries WHERE task_id = ? ORDER BY created_at, id`,
+    [task.id],
+  );
+  const out = [];
+  for (const row of rows) {
+    const content = await openText(ctx, "task_entries:" + row.id + ":content", row.content);
+    const subject = row.subject || "Follow-up";
+    const ai = row.ai || "AI";
+    out.push({
+      id: row.id,
+      task_no: row.task_no,
+      subject,
+      ai,
+      content: content || "",
+      created_at: row.created_at,
+      block: formatAppendBlock(subject, ai, row.created_at, content || ""),
+    });
+  }
+  return out;
+}
+
+async function searchCorpus(ctx, task, scope) {
+  const prompt = await taskPrompt(ctx, task);
+  const result = (task.result_md || task.result_r2_key) ? await taskResult(ctx, task) : "";
+  const notes = await taskNotes(ctx, task);
+  const appends = await taskAppends(ctx, task);
+  const appendText = appends.map(item => [item.subject, item.ai, item.content].join("\n")).join("\n");
+  if (scope === "prompt") return prompt;
+  if (scope === "result") return [result, appendText].join("\n");
+  return [prompt, result, notes.join("\n"), appendText, task.category, task.project, task.tags, task.priority].join("\n");
+}
+
+async function searchTasks(ctx, args) {
+  requireActor(ctx);
+  const query = String(args.query || args.q || "").trim();
+  const vendor = args.ai || args.assigned_ai || args.vendor || (ctx.actor.kind === "connection" ? ctx.actor.vendor : null);
+  const status = args.status ? String(args.status).trim().toLowerCase() : null;
+  const category = args.category || args.project || null;
+  const scope = String(args.in || "all").trim().toLowerCase();
+  const dateFrom = dateBound(args.date_from, false);
+  const dateTo = dateBound(args.date_to, true);
+  const cutoff = historyCutoffIso(ctx);
+  const limit = searchLimit(args.limit);
+  const offset = searchOffset(args.offset);
+  const rows = ctx.sql.all(
+    `SELECT * FROM tasks
+     WHERE (? IS NULL OR created_at >= ?)
+       AND (? IS NULL OR created_at >= ?)
+       AND (? IS NULL OR created_at <= ?)
+       AND (? IS NULL OR lower(status) = lower(?))
+       AND (? IS NULL OR lower(assigned_ai) = lower(?))
+       AND (? IS NULL OR lower(category) = lower(?) OR lower(COALESCE(project, '')) = lower(?))
+     ORDER BY created_at DESC, task_no DESC`,
+    [cutoff, cutoff, dateFrom, dateFrom, dateTo, dateTo, status, status, vendor, vendor, category, category, category],
+  );
+  const matched = [];
+  for (const row of rows) {
+    if (!taskVisibleToActor(ctx, row)) continue;
+    const corpus = await searchCorpus(ctx, row, scope === "prompt" || scope === "result" ? scope : "all");
+    if (!matchesQuery(corpus, query)) continue;
+    matched.push(row);
+  }
+  const reportHits = [];
+  if (ctx.actor.kind === "owner" && scope !== "prompt" && scope !== "result") {
+    const reports = ctx.sql.all(`SELECT id, name, spec_md, updated_at FROM saved_reports ORDER BY updated_at DESC`);
+    for (const report of reports) {
+      if (cutoff && String(report.updated_at || "") < cutoff) continue;
+      const name = await openMaybe(ctx, "saved_reports:" + report.id + ":name", report.name);
+      const spec = await openMaybe(ctx, "saved_reports:" + report.id + ":spec_md", report.spec_md);
+      if (!matchesQuery(String(name || "") + "\n" + String(spec || ""), query)) continue;
+      reportHits.push({ name: name || "report", updated_at: report.updated_at, snippet: clip(spec || name || "", 120) });
+    }
+  }
+  const page = matched.slice(offset, offset + limit);
+  const lines = [];
+  if (!page.length && !reportHits.length) lines.push(query ? "No matches for that search." : "Nothing matched those filters.");
+  for (const row of page) {
+    const title = clip(await taskPrompt(ctx, row), 80);
+    lines.push("#" + row.task_no + " · " + (row.status || "open") + " · " + (row.assigned_ai || "inbox") + " · " + title);
+  }
+  for (const report of reportHits.slice(0, Math.max(0, limit - page.length))) {
+    lines.push("Report · " + report.name + " · " + report.snippet);
+  }
+  historyNoteLines(ctx, lines);
+  return spoken("Search", lines, {
+    summary: (page.length + reportHits.length) + " match" + ((page.length + reportHits.length) === 1 ? "" : "es"),
+    read: true,
+    footer: "Next: say get #N or bulk_get",
+    data: {
+      query,
+      total: matched.length,
+      offset,
+      limit,
+      history_days: cutoff ? FREE_HISTORY_DAYS : null,
+      tasks: page.map(row => ({
+        task_no: row.task_no,
+        status: row.status,
+        assigned_ai: row.assigned_ai,
+        category: row.category,
+        project: row.project || null,
+        created_at: row.created_at,
+      })),
+      reports: reportHits,
+    },
+  });
+}
+
+async function bulkGetTasks(ctx, args) {
+  requireActor(ctx);
+  const nos = bulkTaskNos(args);
+  if (!nos.length) {
+    throw new SiloError("task_required", "Pass task_nos, for example [274, 275] or \"#274, #275\".");
+  }
+  if (nos.length > BULK_MAX) {
+    throw new SiloError("too_many_tasks", "Fetch at most " + BULK_MAX + " tasks in one call.");
+  }
+  const packed = [];
+  const lines = [];
+  for (const taskNo of nos) {
+    const rows = ctx.sql.all(`SELECT * FROM tasks WHERE task_no = ?`, [taskNo]);
+    const task = rows[0];
+    if (!task || !taskVisibleToActor(ctx, task)) {
+      lines.push("#" + taskNo + " · not found");
+      continue;
+    }
+    if (!taskInsideHistory(ctx, task)) {
+      lines.push("#" + taskNo + " · " + FREE_HISTORY_NOTE);
+      packed.push({ task_no: taskNo, history_locked: true });
+      continue;
+    }
+    const item = await packTask(ctx, task);
+    packed.push(item);
+    lines.push("#" + item.task_no + " · " + (item.status || "open") + " · " + (item.assigned_ai || "inbox"));
+    pushLabeled(lines, "Prompt", item.request);
+    if (item.result_md) pushLabeled(lines, "Result", item.result_md);
+    for (const entry of item.appends) lines.push(entry.block);
+  }
+  historyNoteLines(ctx, lines);
+  return spoken("Tasks", lines, {
+    summary: packed.length + " task" + (packed.length === 1 ? "" : "s"),
+    read: true,
+    preserve: true,
+    keepHeadings: true,
+    footer: "Next: say search or get #N",
+    data: { tasks: packed, history_days: historyCutoffIso(ctx) ? FREE_HISTORY_DAYS : null },
+  });
+}
+
+function callingAiName(ctx, args) {
+  if (ctx.actor && ctx.actor.kind === "connection") {
+    return clip(ctx.actor.vendor || "connection", 80);
+  }
+  const named = args && (args.ai || args.assigned_ai || args.vendor || args.name);
+  if (named && String(named).trim()) return clip(named, 80);
+  if (ctx.actor && ctx.actor.vendor) return ctx.actor.vendor;
+  return "owner";
+}
+
+async function appendTask(ctx, args) {
+  requireActor(ctx);
+  const task = requireTask(ctx, args);
+  assertTaskReadable(ctx, task);
+  if (!taskInsideHistory(ctx, task)) throw new SiloError("history_window", FREE_HISTORY_NOTE);
+  const subject = clip(requiredText(args.subject, "subject_required", "A subject is required."), 120);
+  const content = clipKeep(requiredText(args.content || args.result_md || args.body, "content_required", "Append content is required."), 16000);
+  const ai = callingAiName(ctx, args);
+  const now = ctx.now();
+  const id = ulid(Date.parse(now));
+  const originalResult = task.result_md;
+  insertRow(ctx.sql, "task_entries", {
+    id,
+    task_id: task.id,
+    task_no: task.task_no,
+    subject,
+    ai,
+    content: await sealText(ctx, "task_entries:" + id + ":content", content),
+    created_at: now,
+  });
+  await addEntry(ctx, task, "append", formatAppendBlock(subject, ai, now, content));
+  updateRow(ctx.sql, "tasks", task.id, { updated_at: now });
+  const stored = ctx.sql.all(`SELECT result_md FROM tasks WHERE id = ?`, [task.id])[0];
+  if ((stored && stored.result_md) !== originalResult) {
+    throw new SiloError("append_overwrite", "Append refused to change the original result.");
+  }
+  const block = formatAppendBlock(subject, ai, now, content);
+  return spoken("Appended", [
+    "Appended to task " + task.task_no + ".",
+    block,
+  ], {
+    preserve: true,
+    keepHeadings: true,
+    data: { task_no: task.task_no, subject, ai, created_at: now, result_md: originalResult ? await taskResult(ctx, task) : null },
+    task: reload(ctx, task.id),
+    write: { stage: "append", status: task.status, task_category: task.category, vendor: ai },
+  });
+}
+
+function rejectImmutable(args, task) {
+  const source = args || {};
+  if (source.created_at != null && source.created_at !== "") {
+    throw new SiloError("immutable_field", "created_at cannot be changed.");
+  }
+  if (source.completed_at != null && source.completed_at !== "") {
+    throw new SiloError("immutable_field", "completed_at cannot be changed.");
+  }
+  if (source.completed_by != null && source.completed_by !== "") {
+    throw new SiloError("immutable_field", "completed_by cannot be changed.");
+  }
+  if (source.result_md != null && source.result_md !== "") {
+    throw new SiloError("immutable_field", "result_md cannot be changed.");
+  }
+  if (source.status != null && source.status !== "") {
+    throw new SiloError("immutable_field", "status cannot be changed with update. Use reopen, complete, or archive.");
+  }
+  if (task && source.id != null && String(source.id) !== String(task.id) && !/^\d+$/.test(String(source.id)) && !/^#\d+$/.test(String(source.id))) {
+    throw new SiloError("immutable_field", "id cannot be changed.");
+  }
+  if (task && source.task_no != null && String(source.task_no).replace(/^#/, "") !== String(task.task_no) && bulkTaskNos({ task_no: source.task_no }).length <= 1) {
+    const wanted = Number(String(source.task_no).replace(/^#/, ""));
+    if (Number.isInteger(wanted) && wanted !== Number(task.task_no)) {
+      throw new SiloError("immutable_field", "task_no cannot be changed.");
+    }
+  }
+}
+
+async function updateTask(ctx, args) {
+  requireOwner(ctx);
+  const task = requireTask(ctx, args);
+  rejectImmutable(args, task);
+  if (!taskInsideHistory(ctx, task)) throw new SiloError("history_window", FREE_HISTORY_NOTE);
+  const patch = {};
+  if (args.assigned_ai != null || args.ai != null) {
+    const assignment = await ownerAssignment(ctx, args.assigned_ai || args.ai);
+    patch.assigned_ai = assignment.assigned_ai;
+    patch.assigned_connection = assignment.assigned_connection;
+  }
+  if (args.priority != null) patch.priority = clip(args.priority, 40);
+  if (args.project != null) patch.project = clip(args.project, 120);
+  if (args.category != null) patch.category = normalizeCategory(args.category);
+  if (args.tags != null) patch.tags = asList(args.tags).join(", ");
+  if (args.due_at != null) patch.due_at = dateBound(args.due_at, false) || String(args.due_at);
+  if (args.request != null || args.prompt != null) {
+    const request = clip(requiredText(args.request || args.prompt, "request_required", "A request is required."), 8000);
+    patch.request = await sealText(ctx, "tasks:" + task.id + ":request", request);
+    const currentPrompt = await openTaskField(ctx, task, "prompt");
+    const currentRequest = await openTaskField(ctx, task, "request");
+    if (!currentPrompt || currentPrompt === currentRequest) {
+      patch.prompt = await sealText(ctx, "tasks:" + task.id + ":prompt", request);
+      patch.prompt_len = request.length;
+    }
+    patch.request_hash = await lookupHash(ctx, request);
+  }
+  const changed = Object.keys(patch).filter(key => MUTABLE_TASK_FIELDS.has(key) || key === "assigned_connection" || key === "prompt" || key === "prompt_len" || key === "request_hash");
+  if (!changed.length) throw new SiloError("nothing_to_update", "Pass assigned_ai, priority, project, category, tags, due_at, or request.");
+  const now = ctx.now();
+  patch.updated_at = now;
+  updateRow(ctx.sql, "tasks", task.id, patch);
+  insertRow(ctx.sql, "task_audit", {
+    id: ulid(Date.parse(now)),
+    task_id: task.id,
+    task_no: task.task_no,
+    action: "update",
+    actor: "owner",
+    detail: JSON.stringify(changed.filter(key => key !== "request_hash")),
+    created_at: now,
+  });
+  const updated = reload(ctx, task.id);
+  return spoken("Updated", ["Updated task " + updated.task_no + "."], {
+    data: {
+      task_no: updated.task_no,
+      assigned_ai: updated.assigned_ai,
+      priority: updated.priority || null,
+      project: updated.project || null,
+      category: updated.category || null,
+      tags: updated.tags || null,
+      due_at: updated.due_at || null,
+      updated_at: updated.updated_at,
+    },
+    task: updated,
+    write: { stage: "update", status: updated.status, task_category: updated.category, vendor: updated.assigned_ai || "" },
+  });
+}
+
+async function reopenTask(ctx, args) {
+  requireOwner(ctx);
+  const task = requireTask(ctx, args);
+  if (!taskInsideHistory(ctx, task)) throw new SiloError("history_window", FREE_HISTORY_NOTE);
+  if (task.status !== "done") throw new SiloError("not_done", "Only a completed task can be reopened.");
+  const originalResult = task.result_md;
+  const originalCompletedAt = task.completed_at;
+  const originalCompletedBy = task.completed_by;
+  const now = ctx.now();
+  const patch = {
+    status: "inbox",
+    claimed_by_connection: null,
+    claimed_at: null,
+    started_at: null,
+    retrieved_at: null,
+    updated_at: now,
+  };
+  if (args.assigned_ai != null || args.ai != null) {
+    const assignment = await ownerAssignment(ctx, args.assigned_ai || args.ai);
+    patch.assigned_ai = assignment.assigned_ai;
+    patch.assigned_connection = assignment.assigned_connection;
+  }
+  updateRow(ctx.sql, "tasks", task.id, patch);
+  insertRow(ctx.sql, "task_audit", {
+    id: ulid(Date.parse(now)),
+    task_id: task.id,
+    task_no: task.task_no,
+    action: "reopen",
+    actor: "owner",
+    detail: patch.assigned_ai ? ("assigned_ai=" + patch.assigned_ai) : "inbox",
+    created_at: now,
+  });
+  const updated = reload(ctx, task.id);
+  if (updated.result_md !== originalResult || updated.completed_at !== originalCompletedAt || updated.completed_by !== originalCompletedBy) {
+    throw new SiloError("reopen_integrity", "Reopen kept the prior result.");
+  }
+  return spoken("Reopened", [
+    "Reopened task " + updated.task_no + (updated.assigned_ai ? " for " + updated.assigned_ai : "") + ".",
+  ], {
+    data: {
+      task_no: updated.task_no,
+      status: updated.status,
+      assigned_ai: updated.assigned_ai,
+      result_md: await taskResult(ctx, updated),
+      completed_at: updated.completed_at,
+    },
+    task: updated,
+    write: { stage: "reopen", status: "inbox", task_category: updated.category, vendor: updated.assigned_ai || "" },
+  });
+}
+
+async function performKb(ctx, action, args) {
+  if (action === "search" || (args && (args.query || args.q))) return searchTasks(ctx, args);
+  return spoken("Search", [
+    "Pass query or q to search tasks, results, notes, appends, and reports.",
+    "Filters: ai, status, date_from, date_to, category, in, limit, offset.",
+  ], { read: true });
+}
+
+function sqlParams(args) {
+  if (!args || args.params == null || args.params === "") return [];
+  if (Array.isArray(args.params)) return args.params;
+  if (typeof args.params === "string") {
+    try {
+      const parsed = JSON.parse(args.params);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (e) { /* fall through */ }
+  }
+  throw new SiloError("bad_params", "params must be an array.");
+}
+
+function sqlRecordIds(ctx, row) {
+  const ids = [];
+  if (row.id) ids.push(String(row.id));
+  if (row.task_id) ids.push(String(row.task_id));
+  if (row.task_no != null) {
+    const task = ctx.sql.all(`SELECT id FROM tasks WHERE task_no = ?`, [row.task_no])[0];
+    if (task && task.id) ids.push(String(task.id));
+    const entries = ctx.sql.all(`SELECT id FROM task_entries WHERE task_no = ?`, [row.task_no]);
+    for (const entry of entries) ids.push(String(entry.id));
+    const notes = task ? ctx.sql.all(`SELECT id FROM notes WHERE task_id = ?`, [task.id]) : [];
+    for (const note of notes) ids.push(String(note.id));
+  }
+  return ids;
+}
+
+async function decryptSqlRows(ctx, rows) {
+  const out = [];
+  for (const row of rows) {
+    const copy = Object.assign({}, row);
+    const ids = sqlRecordIds(ctx, copy);
+    for (const [column, value] of Object.entries(copy)) {
+      if (value == null || !String(value).startsWith("enc:")) continue;
+      const keys = [];
+      for (const id of ids) {
+        keys.push("tasks:" + id + ":" + column);
+        keys.push("notes:" + id + ":" + column);
+        keys.push("entries:" + id + ":" + column);
+        keys.push("task_entries:" + id + ":" + column);
+        keys.push("saved_reports:" + id + ":" + column);
+        keys.push("saved_queries:" + id + ":" + column);
+        keys.push("connections:" + id + ":" + column);
+        keys.push("attachments:" + id + ":" + column);
+      }
+      let opened = null;
+      for (const key of keys) {
+        try {
+          opened = await openText(ctx, key, value);
+          break;
+        } catch (e) { opened = null; }
+      }
+      copy[column] = opened == null ? null : opened;
+    }
+    out.push(copy);
+  }
+  return out;
+}
+
+async function performQuery(ctx, action, args) {
+  requireOwner(ctx);
+  if (action === "schema") {
+    const tables = discoverSchema(ctx.sql);
+    const lines = tables.map(table => table.name + " · " + table.columns.map(col => col.name).join(", "));
+    historyNoteLines(ctx, lines);
+    return spoken("Schema", lines, {
+      read: true,
+      data: { tables, history_days: historyCutoffIso(ctx) ? FREE_HISTORY_DAYS : null },
+    });
+  }
+  const rawSql = args.sql || args.query || args.statement || args.q;
+  if (!rawSql) return performQuery(ctx, "schema", args);
+  let statement;
+  try {
+    statement = assertReadOnlySql(rawSql);
+  } catch (err) {
+    if (err instanceof SqlReadError) throw new SiloError(err.code, err.message);
+    throw err;
+  }
+  const cutoff = historyCutoffIso(ctx);
+  let windowed;
+  try {
+    windowed = applyHistoryWindow(statement, cutoff);
+  } catch (err) {
+    if (err instanceof SqlReadError) throw new SiloError(err.code, err.message);
+    throw err;
+  }
+  const limit = rowLimit(args.limit);
+  const wrapped = wrapLimitedSql(windowed.sql, limit);
+  const params = windowed.params.concat(sqlParams(args));
+  let rows;
+  try {
+    rows = ctx.sql.all(wrapped, params);
+  } catch (err) {
+    throw new SiloError("sql_error", "The query could not run. Check table and column names.");
+  }
+  const truncated = rows.length > limit;
+  if (truncated) rows = rows.slice(0, limit);
+  const opened = stripBlockedColumns(await decryptSqlRows(ctx, rows));
+  try {
+    encodeSqlResult(opened);
+  } catch (err) {
+    if (err instanceof SqlReadError) throw new SiloError(err.code, err.message);
+    throw err;
+  }
+  const lines = [opened.length + " row" + (opened.length === 1 ? "" : "s")];
+  if (truncated) lines.push("Row cap reached. Add LIMIT or narrow the query.");
+  historyNoteLines(ctx, lines);
+  for (const row of opened.slice(0, 12)) {
+    lines.push(Object.keys(row).map(key => key + "=" + clip(row[key] == null ? "" : String(row[key]), 40)).join(" · "));
+  }
+  return spoken("Query", lines, {
+    read: true,
+    preserve: true,
+    data: {
+      rows: opened,
+      row_count: opened.length,
+      truncated,
+      history_days: cutoff ? FREE_HISTORY_DAYS : null,
+    },
+  });
+}
+
 function taskLookup(args) {
   const source = args || {};
+  const many = bulkTaskNos(source);
+  if (many.length === 1) return { task_no: many[0] };
   for (const field of ["task_no", "task", "id", "task_id"]) {
     if (source[field] == null || source[field] === "") continue;
     const text = String(source[field]).trim();
@@ -2479,6 +3063,40 @@ function taskLookup(args) {
     return { task_id: text };
   }
   return null;
+}
+
+function bulkTaskNos(args) {
+  const source = args || {};
+  const found = [];
+  const push = (value) => {
+    if (value == null || value === "") return;
+    if (Array.isArray(value)) {
+      for (const item of value) push(item);
+      return;
+    }
+    const text = String(value);
+    const matches = text.match(/#?\d+/g) || [];
+    if (matches.length > 1 || /[, ]/.test(text)) {
+      for (const item of matches) {
+        const n = Number(String(item).replace(/^#/, ""));
+        if (Number.isInteger(n) && n > 0) found.push(n);
+      }
+      return;
+    }
+    const hashed = text.trim().match(/^#?(\d+)$/);
+    if (hashed) found.push(Number(hashed[1]));
+  };
+  push(source.task_nos);
+  push(source.tasks);
+  if (!found.length) {
+    push(source.task_no);
+    push(source.task);
+  }
+  const unique = [];
+  for (const n of found) {
+    if (!unique.includes(n)) unique.push(n);
+  }
+  return unique;
 }
 
 function requireTask(ctx, args) {
@@ -3050,6 +3668,7 @@ export async function importLicenseTasks(ctx, body) {
         }
         removed.push({ id: fold.from.id, blob: fold.from.result_r2_key || null });
         ctx.sql.run(`DELETE FROM entries WHERE task_id = ?`, [fold.from.id]);
+        ctx.sql.run(`DELETE FROM task_entries WHERE task_id = ?`, [fold.from.id]);
         ctx.sql.run(`DELETE FROM notes WHERE task_id = ?`, [fold.from.id]);
         ctx.sql.run(`DELETE FROM attachments WHERE task_id = ?`, [fold.from.id]);
         ctx.sql.run(`DELETE FROM tasks WHERE id = ?`, [fold.from.id]);

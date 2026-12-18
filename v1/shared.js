@@ -6,7 +6,7 @@ import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 8;
+export const SHARED_VERSION = 9;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -15,11 +15,13 @@ const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "su
 const TEMPLATE_FEATURES = [
   "tasks.list", "tasks.results", "tasks.queue", "tasks.claim", "tasks.complete",
   "tasks.archive", "tasks.unarchive", "tasks.rebalance", "tasks.note",
+  "tasks.search", "tasks.bulk_get", "tasks.append", "tasks.update", "tasks.reopen",
   "tasks.mode.single",
   "fleet.roster", "fleet.onboard", "fleet.deactivate", "fleet.update", "fleet.ping_url",
   "usage.board", "usage.mine", "usage.log",
   "reports.save", "reports.load", "reports.style",
-  "setup", "maintenance", "help", "kb",
+  "setup", "maintenance", "help", "kb", "kb.search",
+  "query", "query.schema", "query.sql",
   "fleet.rotate",
 ];
 

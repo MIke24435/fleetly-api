@@ -4,7 +4,7 @@
 import { TABLES } from "./schema.js";
 
 const EXPORT_TABLES = [
-  "tasks", "entries", "connections", "usage_snapshots", "notes",
+  "tasks", "entries", "task_entries", "task_audit", "connections", "usage_snapshots", "notes",
   "saved_reports", "saved_queries", "attachments", "settings",
 ];
 
