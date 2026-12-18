@@ -26,9 +26,12 @@ import {
   describeTask,
   migrateContentHashes,
   metricVendor,
+  countClaimableTasks,
+  importLicenseTasks,
   RETENTION_FALLBACK_DAYS,
   KEY_ENDED_RETENTION_DAYS,
 } from "./silo.js";
+import { isPingToken, issuePingToken, pingRateLimited } from "./ping.js";
 import { buildMetric } from "./metrics.js";
 import { purgeOauthResidue } from "./oauth.js";
 
@@ -182,6 +185,9 @@ export class LicenseSilo {
         wrapped_data_key: body.wrapped_data_key,
       });
       if (!license) return siloJson({ ok: false, error: "isolation" }, 403);
+      if (body.op === "ping-count") {
+        return siloJson({ ok: true, open: countClaimableTasks(this.sql, body.connection_id) });
+      }
       if (body.op === "connection-status") {
         this.sql.run(
           `UPDATE connections SET status = ? WHERE id = ? OR lower(vendor) = lower(?)`,
@@ -190,7 +196,26 @@ export class LicenseSilo {
         return siloJson({ ok: true });
       }
       const ctx = await this.context(license, body);
-      if (body.op !== "shred") await migrateContentHashes(ctx);
+      const dryImport = body.op === "import-tasks" && body.dry_run === true;
+      if (body.op !== "shred" && !dryImport) await migrateContentHashes(ctx);
+      if (body.op === "import-tasks") {
+        try {
+          const outcome = await importLicenseTasks(ctx, body);
+          return siloJson(outcome, 200);
+        } catch (err) {
+          if (err instanceof SiloError) {
+            return siloJson({
+              ok: false,
+              error: err.code,
+              dry_run: body.dry_run === true,
+              conflicts: err.conflicts || [],
+              planned: err.planned || null,
+              message: err.message,
+            }, err.httpStatus || 400);
+          }
+          throw err;
+        }
+      }
       if (body.op === "cron") {
         const task = fireScheduled(this.sql, body.task_id, ctx.now());
         if (task) {
@@ -369,6 +394,10 @@ export async function handleV1Request(request, env, deps) {
   const shared = await ensureShared(env || {});
   if (!shared) return v1Json({ ok: false, error: "v1_not_configured" }, 503, { admin });
 
+  if (request.method === "GET" && path.startsWith("/api/v1/ping/")) {
+    return pingOpenTasks(request, env, shared, path);
+  }
+
   if (path === "/api/v1/admin/operators") {
     if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
     return createOperator(request, env, shared);
@@ -392,6 +421,14 @@ export async function handleV1Request(request, env, deps) {
   if (path === "/api/v1/admin/audit/verify") {
     if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
     return verifyAuditRoute(request, env, shared);
+  }
+  if (path === "/api/v1/admin/tasks/import") {
+    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    return importTasksRoute(request, env, shared);
+  }
+  if (path === "/api/v1/admin/connections/ping-token") {
+    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    return adminPingToken(request, env, shared);
   }
 
   const token = credentialFrom(request);
@@ -729,6 +766,198 @@ async function fanOut(request, env, shared) {
   return v1Json({ ok: true, due: result.due || 0, skipped: !!result.skipped }, 200, { admin: true });
 }
 
+function pingJson(data, status) {
+  return new Response(JSON.stringify(data), {
+    status: status || 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+function auditToken(value) {
+  const text = String(value == null ? "" : value).replace(/[^\w.:-]/g, "").slice(0, 80);
+  return text || "none";
+}
+
+function importCounts(response) {
+  if (!response || response.ok !== true) {
+    return { inserted: 0, skipped: 0, renumbered: 0, folded: 0 };
+  }
+  if (response.dry_run === true && response.planned) {
+    return {
+      inserted: Number(response.planned.insert || 0),
+      skipped: Number(response.planned.skip || 0),
+      renumbered: Number(response.planned.renumber || 0),
+      folded: Number(response.planned.fold || 0),
+    };
+  }
+  return {
+    inserted: Number(response.inserted || 0),
+    skipped: Number(response.skipped || 0),
+    renumbered: Number(response.renumbered || 0),
+    folded: Number(response.folded || 0),
+  };
+}
+
+function importAuditResult(body, response) {
+  const counts = importCounts(response);
+  let text = "batch_id=" + auditToken(body && body.batch_id)
+    + ";dry_run=" + (body && body.dry_run === true)
+    + ";inserted=" + counts.inserted
+    + ";skipped=" + counts.skipped
+    + ";renumbered=" + counts.renumbered
+    + ";folded=" + counts.folded;
+  if (!response || response.ok !== true) text += ";error=" + auditToken(response && response.error);
+  return text;
+}
+
+async function callLicenseDo(env, license, body) {
+  if (!env || !env.LICENSE_SILO) return { status: 503, body: { ok: false, error: "v1_not_configured" } };
+  const payload = Object.assign({}, body, {
+    license_id: license.id,
+    plan_tier: license.plan_tier,
+    channel: license.channel || "stable",
+    internal: Number(license.internal) === 1 || license.internal === true,
+    wrapped_data_key: license.wrapped_data_key || null,
+    dek_version: license.dek_version || 1,
+  });
+  const id = env.LICENSE_SILO.idFromName(license.id);
+  const stub = env.LICENSE_SILO.get(id);
+  const response = await stub.fetch(new Request("https://silo.internal/", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  }));
+  let parsed = {};
+  try { parsed = await response.json(); } catch (e) { parsed = { ok: false, error: "bad_silo" }; }
+  return { status: response.status, body: parsed };
+}
+
+async function pingOpenTasks(request, env, shared, path) {
+  const raw = path.slice("/api/v1/ping/".length);
+  let token = raw;
+  try { token = decodeURIComponent(raw); } catch (e) { token = ""; }
+  const ipHash = await sha256Hex("ip:" + clientIp(request));
+  const wellFormed = token.length <= 80 && isPingToken(token);
+  const tokenHash = wellFormed ? await sha256Hex(token) : "";
+  if (await pingRateLimited(shared, env, ipHash, tokenHash)) {
+    return pingJson({ error: "rate_limited" }, 429);
+  }
+  if (!wellFormed) return pingJson({ error: "not_found" }, 404);
+  const row = await shared.connectionByPingHash(tokenHash);
+  if (!row || row.connection_status !== "active" || row.license_status !== "active") {
+    return pingJson({ error: "not_found" }, 404);
+  }
+  const counted = await callLicenseDo(env, {
+    id: row.license_id,
+    plan_tier: row.plan_tier,
+    channel: row.channel,
+    internal: row.internal,
+    wrapped_data_key: row.wrapped_data_key,
+    dek_version: row.dek_version,
+  }, { op: "ping-count", connection_id: row.id });
+  if (!counted.body || counted.body.ok !== true || !Number.isInteger(Number(counted.body.open))) {
+    return pingJson({ error: "not_found" }, counted.status >= 500 ? 503 : 404);
+  }
+  return pingJson({ open: Number(counted.body.open) }, 200);
+}
+
+async function importTasksRoute(request, env, shared) {
+  const operator = await requireOperator(request, env, shared);
+  if (!operator.ok) return v1Json(operator.body, operator.status, { admin: true });
+  let body = {};
+  try { body = await request.json(); } catch (e) {
+    await writeAudit(request, env, shared, operator.operator, "tasks.import", "", "bad_json");
+    return v1Json({ ok: false, error: "bad_json" }, 400, { admin: true });
+  }
+  const licenseId = String(body.license_id || "").trim();
+  if (!licenseId) {
+    await writeAudit(request, env, shared, operator.operator, "tasks.import", "", importAuditResult(body, { ok: false, error: "license_id_required" }));
+    return v1Json({ ok: false, error: "license_id_required" }, 400, { admin: true });
+  }
+  const license = await shared.getLicense(licenseId);
+  if (!license || license.status !== "active") {
+    await writeAudit(request, env, shared, operator.operator, "tasks.import", licenseId, importAuditResult(body, { ok: false, error: "not_found" }));
+    return v1Json({ ok: false, error: "not_found" }, 404, { admin: true });
+  }
+  const result = await callLicenseDo(env, license, {
+    op: "import-tasks",
+    dry_run: body.dry_run === true,
+    batch_id: body.batch_id,
+    tasks: body.tasks,
+    renumber: body.renumber,
+    fold: body.fold,
+  });
+  await writeAudit(
+    request, env, shared, operator.operator, "tasks.import", licenseId,
+    importAuditResult(body, result.body),
+  );
+  return v1Json(result.body, result.status, { admin: true });
+}
+
+async function adminConnection(shared, licenseId, body) {
+  const id = String(body.connection_id || "").trim();
+  if (id) {
+    const row = await shared.pingHashFor(licenseId, id);
+    return row && row.status === "active" ? row : null;
+  }
+  const vendor = String(body.vendor || body.name || "").trim();
+  if (!vendor) return null;
+  const rows = await shared.connectionsByVendor(licenseId, vendor);
+  const active = rows.filter(row => row.status === "active");
+  return active.length === 1 ? active[0] : null;
+}
+
+async function adminPingToken(request, env, shared) {
+  const operator = await requireOperator(request, env, shared);
+  if (!operator.ok) return v1Json(operator.body, operator.status, { admin: true });
+  let body = {};
+  try { body = await request.json(); } catch (e) {
+    await writeAudit(request, env, shared, operator.operator, "ping-token", "", "bad_json");
+    return v1Json({ ok: false, error: "bad_json" }, 400, { admin: true });
+  }
+  const licenseId = String(body.license_id || "").trim();
+  if (!licenseId) {
+    await writeAudit(request, env, shared, operator.operator, "ping-token", "", "license_id_required");
+    return v1Json({ ok: false, error: "license_id_required" }, 400, { admin: true });
+  }
+  const license = await shared.getLicense(licenseId);
+  if (!license || license.status !== "active") {
+    await writeAudit(request, env, shared, operator.operator, "ping-token", licenseId, "not_found");
+    return v1Json({ ok: false, error: "not_found" }, 404, { admin: true });
+  }
+  const connection = await adminConnection(shared, licenseId, body);
+  if (!connection) {
+    await writeAudit(request, env, shared, operator.operator, "ping-token", licenseId, "not_found");
+    return v1Json({ ok: false, error: "not_found" }, 404, { admin: true });
+  }
+  let outcome;
+  try {
+    outcome = await issuePingToken(shared, {
+      licenseId,
+      connectionId: connection.id,
+      rotate: body.rotate === true,
+      revoke: body.revoke === true,
+      publicBase: (env && env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com",
+    });
+  } catch (err) {
+    const code = err && err.code === "bad_ping" ? "bad_ping" : "not_found";
+    await writeAudit(request, env, shared, operator.operator, "ping-token", licenseId, code);
+    return v1Json({ ok: false, error: code }, code === "bad_ping" ? 400 : 404, { admin: true });
+  }
+  const result = outcome.revoked ? "revoked" : outcome.rotated ? "rotated" : outcome.created ? "minted" : "exists";
+  await writeAudit(request, env, shared, operator.operator, "ping-token", licenseId, result + ":" + connection.id);
+  const payload = { ok: true, connection_id: connection.id };
+  if (outcome.ping_url) payload.ping_url = outcome.ping_url;
+  if (outcome.revoked) payload.revoked = true;
+  if (outcome.exists) payload.exists = true;
+  if (outcome.rotated) payload.rotated = true;
+  return v1Json(payload, 200, { admin: true });
+}
+
 async function issueOauth(request, env, shared, auth) {
   if (auth.kind === "oauth") return v1Json({ ok: false, error: "oauth_cannot_mint" }, 403);
   if (!(await hitLimit(env, "RL_OAUTH", "ip:" + clientIp(request)))) {
@@ -819,6 +1048,7 @@ async function hitLimit(env, name, key) {
 
 async function allowRequest(request, env, path) {
   const ip = "ip:" + clientIp(request);
+  if (path.startsWith("/api/v1/ping/")) return true;
   if (path.startsWith("/api/v1/admin")) {
     const limiter = env && env.RL_ADMIN;
     if (!limiter || typeof limiter.limit !== "function") return false;

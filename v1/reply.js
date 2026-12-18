@@ -250,19 +250,31 @@ export function wrapPlain(text) {
 }
 
 function splitSentences(line) {
-  const out = [];
-  let buf = "";
   const chars = Array.from(line);
+  const out = [];
+  let start = 0;
   for (let i = 0; i < chars.length; i++) {
-    buf += chars[i];
     if (chars[i] !== "." || chars[i + 1] !== " ") continue;
-    if (/^\d+\.$/.test(buf.trim())) continue;
-    out.push(buf.trim());
-    buf = "";
+    const sentence = chars.slice(start, i + 1).join("");
+    if (isNumberedDot(sentence)) continue;
+    const trimmed = sentence.trim();
+    if (trimmed) out.push(trimmed);
+    start = i + 2;
     i += 1;
   }
-  if (buf.trim()) out.push(buf.trim());
+  const rest = chars.slice(start).join("").trim();
+  if (rest) out.push(rest);
   return out.length ? out : [line];
+}
+
+function isNumberedDot(sentence) {
+  const text = sentence.trim();
+  if (text.length < 2 || text.charCodeAt(text.length - 1) !== 46) return false;
+  for (let i = 0; i < text.length - 1; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
 }
 
 export function clipTo(text, max) {
@@ -273,35 +285,354 @@ export function clipTo(text, max) {
   return chars.slice(0, limit - 1).join("") + "…";
 }
 
+// One forward pass per mark. Image, link, and tag shapes are the same as the
+// old patterns, without nested quantifiers that re-scan a long unmatched run.
 export function sanitizeInline(text) {
   let value = String(text == null ? "" : text);
-  value = value.replace(/```/g, "");
-  value = value.replace(/`/g, "");
-  value = value.replace(/!\[[^\]]*\]\([^)]*\)/g, "");
-  value = value.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, label, url) => {
-    const left = String(label || "").trim();
-    const right = String(url || "").trim();
-    if (!left) return right;
-    if (!right || left === right) return left;
-    return left + " " + right;
-  });
-  value = value.replace(/<\/?[a-z][^>\n]*>/gi, "");
-  value = value
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, " ")
-    .replace(/&lt;/gi, " ")
-    .replace(/&gt;/gi, " ")
-    .replace(/&quot;/gi, "\"")
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#x?[0-9a-f]+;/gi, "");
-  value = value.replace(/\|/g, " · ");
-  value = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
-  value = value.replace(/\s+/g, " ").trim();
-  value = value.replace(/^(?:#{1,6}\s+)/, "");
-  value = value.replace(/^(?:[-*]\s+)+/, "");
-  value = value.replace(/^>\s?/, "");
-  value = value.replace(/(?: · ){2,}/g, " · ");
-  return value.trim();
+  value = stripBackticks(value);
+  value = stripMarkdownImages(value);
+  value = replaceMarkdownLinks(value);
+  value = stripHtmlTags(value);
+  value = replaceEntities(value);
+  value = replacePipes(value);
+  value = stripControls(value);
+  value = collapseWhitespace(value);
+  value = stripHeading(value);
+  value = stripList(value);
+  value = stripQuote(value);
+  value = collapseMiddleDots(value);
+  return trimEdges(value);
+}
+
+function stripBackticks(s) {
+  if (s.indexOf("`") < 0) return s;
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) !== 96) continue;
+    if (start < i) parts.push(s.slice(start, i));
+    start = i + 1;
+  }
+  if (start < s.length) parts.push(s.slice(start));
+  return parts.join("");
+}
+
+function buildNext(s, code) {
+  const n = s.length;
+  const next = new Int32Array(n + 1);
+  let found = -1;
+  next[n] = -1;
+  for (let i = n - 1; i >= 0; i--) {
+    next[i] = found;
+    if (s.charCodeAt(i) === code) found = i;
+  }
+  return next;
+}
+
+function stripMarkdownImages(s) {
+  if (s.indexOf("![") < 0) return s;
+  const nextBracket = buildNext(s, 93);
+  const nextParen = buildNext(s, 41);
+  const parts = [];
+  let i = 0;
+  let start = 0;
+  let changed = false;
+  while (i < s.length) {
+    if (s.charCodeAt(i) === 33 && s.charCodeAt(i + 1) === 91) {
+      const end = imageEnd(s, i, nextBracket, nextParen);
+      if (end > i) {
+        if (start < i) parts.push(s.slice(start, i));
+        i = end;
+        start = i;
+        changed = true;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (!changed) return s;
+  if (start < s.length) parts.push(s.slice(start));
+  return parts.join("");
+}
+
+function imageEnd(s, i, nextBracket, nextParen) {
+  const bracket = nextBracket[i + 1];
+  if (bracket < 0 || s.charCodeAt(bracket + 1) !== 40) return -1;
+  const paren = nextParen[bracket + 1];
+  if (paren < 0) return -1;
+  return paren + 1;
+}
+
+function replaceMarkdownLinks(s) {
+  if (s.indexOf("[") < 0) return s;
+  const nextBracket = buildNext(s, 93);
+  const nextParen = buildNext(s, 41);
+  const parts = [];
+  let i = 0;
+  let start = 0;
+  let changed = false;
+  while (i < s.length) {
+    if (s.charCodeAt(i) === 91) {
+      const found = linkEnd(s, i, nextBracket, nextParen);
+      if (found) {
+        if (start < i) parts.push(s.slice(start, i));
+        parts.push(linkText(s.slice(i + 1, found.bracket), s.slice(found.bracket + 2, found.paren)));
+        i = found.paren + 1;
+        start = i;
+        changed = true;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (!changed) return s;
+  if (start < s.length) parts.push(s.slice(start));
+  return parts.join("");
+}
+
+function linkEnd(s, i, nextBracket, nextParen) {
+  const bracket = nextBracket[i];
+  if (bracket < i + 2 || s.charCodeAt(bracket + 1) !== 40) return null;
+  const paren = nextParen[bracket + 1];
+  if (paren < bracket + 3) return null;
+  return { bracket, paren };
+}
+
+function linkText(label, url) {
+  const left = label.trim();
+  const right = url.trim();
+  if (!left) return right;
+  if (!right || left === right) return left;
+  return left + " " + right;
+}
+
+function isAsciiLetter(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function stripHtmlTags(s) {
+  if (s.indexOf("<") < 0) return s;
+  const nextGt = buildNext(s, 62);
+  const nextNl = buildNext(s, 10);
+  const parts = [];
+  let i = 0;
+  let start = 0;
+  let changed = false;
+  while (i < s.length) {
+    if (s.charCodeAt(i) === 60) {
+      const end = htmlTagEnd(s, i, nextGt, nextNl);
+      if (end > i) {
+        if (start < i) parts.push(s.slice(start, i));
+        i = end;
+        start = i;
+        changed = true;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (!changed) return s;
+  if (start < s.length) parts.push(s.slice(start));
+  return parts.join("");
+}
+
+function htmlTagEnd(s, i, nextGt, nextNl) {
+  let j = i + 1;
+  if (s.charCodeAt(j) === 47) j += 1;
+  if (!isAsciiLetter(s.charCodeAt(j))) return -1;
+  const gt = nextGt[i];
+  if (gt < 0) return -1;
+  const nl = nextNl[i];
+  if (nl >= 0 && nl < gt) return -1;
+  return gt + 1;
+}
+
+const NAMED_ENTITIES = [
+  ["nbsp;", " "],
+  ["amp;", " "],
+  ["lt;", " "],
+  ["gt;", " "],
+  ["quot;", "\""],
+  ["#39;", "'"],
+  ["apos;", "'"],
+];
+
+function replaceEntities(s) {
+  if (s.indexOf("&") < 0) return s;
+  const parts = [];
+  let start = 0;
+  let changed = false;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) !== 38) continue;
+    const found = matchEntity(s, i);
+    if (!found) continue;
+    if (start < i) parts.push(s.slice(start, i));
+    if (found.repl) parts.push(found.repl);
+    i = found.end - 1;
+    start = found.end;
+    changed = true;
+  }
+  if (!changed) return s;
+  if (start < s.length) parts.push(s.slice(start));
+  return parts.join("");
+}
+
+function lowerCode(s, i) {
+  const code = s.charCodeAt(i);
+  if (code >= 65 && code <= 90) return code + 32;
+  return code;
+}
+
+function matchEntity(s, i) {
+  for (const [word, repl] of NAMED_ENTITIES) {
+    let ok = i + 1 + word.length <= s.length;
+    for (let k = 0; ok && k < word.length; k++) {
+      if (lowerCode(s, i + 1 + k) !== word.charCodeAt(k)) ok = false;
+    }
+    if (ok) return { end: i + 1 + word.length, repl };
+  }
+  if (lowerCode(s, i + 1) !== 35) return null;
+  let j = i + 2;
+  if (lowerCode(s, j) === 120) j += 1;
+  const hexStart = j;
+  while (j < s.length && isHex(s.charCodeAt(j))) j += 1;
+  if (j === hexStart || s.charCodeAt(j) !== 59) return null;
+  return { end: j + 1, repl: "" };
+}
+
+function isHex(code) {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+}
+
+function replacePipes(s) {
+  if (s.indexOf("|") < 0) return s;
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) !== 124) continue;
+    if (start < i) parts.push(s.slice(start, i));
+    parts.push(" · ");
+    start = i + 1;
+  }
+  if (start < s.length) parts.push(s.slice(start));
+  return parts.join("");
+}
+
+function isStrippedControl(code) {
+  if (code <= 8 || code === 11 || code === 12 || (code >= 14 && code <= 31) || code === 127) return true;
+  if (code === 0x61c || code === 0x200e || code === 0x200f) return true;
+  if (code >= 0x202a && code <= 0x202e) return true;
+  if (code >= 0x2066 && code <= 0x2069) return true;
+  return false;
+}
+
+function stripControls(s) {
+  let dirty = false;
+  for (let i = 0; i < s.length; i++) {
+    if (isStrippedControl(s.charCodeAt(i))) {
+      dirty = true;
+      break;
+    }
+  }
+  if (!dirty) return s;
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (!isStrippedControl(s.charCodeAt(i))) continue;
+    if (start < i) parts.push(s.slice(start, i));
+    start = i + 1;
+  }
+  if (start < s.length) parts.push(s.slice(start));
+  return parts.join("");
+}
+
+function isWhitespace(s, i) {
+  const code = s.charCodeAt(i);
+  if (code === 32 || code === 9 || code === 10 || code === 13) return true;
+  if (code < 128) return code === 11 || code === 12;
+  return /\s/.test(s.charAt(i));
+}
+
+function collapseWhitespace(s) {
+  let saw = false;
+  for (let i = 0; i < s.length; i++) {
+    if (isWhitespace(s, i)) {
+      saw = true;
+      break;
+    }
+  }
+  if (!saw) return s;
+  const parts = [];
+  let start = -1;
+  let pending = false;
+  for (let i = 0; i < s.length; i++) {
+    if (isWhitespace(s, i)) {
+      if (start >= 0) {
+        parts.push(s.slice(start, i));
+        start = -1;
+        pending = true;
+      }
+      continue;
+    }
+    if (pending) parts.push(" ");
+    pending = false;
+    if (start < 0) start = i;
+  }
+  if (start >= 0) parts.push(s.slice(start));
+  return parts.join("");
+}
+
+function stripHeading(value) {
+  let i = 0;
+  while (i < 6 && value.charCodeAt(i) === 35) i += 1;
+  if (i === 0 || value.charCodeAt(i) !== 32) return value;
+  return value.slice(i + 1);
+}
+
+function stripList(value) {
+  let i = 0;
+  while (i < value.length) {
+    const code = value.charCodeAt(i);
+    if ((code !== 45 && code !== 42) || value.charCodeAt(i + 1) !== 32) break;
+    i += 2;
+  }
+  return i === 0 ? value : value.slice(i);
+}
+
+function stripQuote(value) {
+  if (value.charCodeAt(0) !== 62) return value;
+  if (value.charCodeAt(1) === 32) return value.slice(2);
+  return value.slice(1);
+}
+
+function collapseMiddleDots(s) {
+  const needle = " · ";
+  if (s.indexOf(needle + needle) < 0) return s;
+  const parts = [];
+  let i = 0;
+  let start = 0;
+  while (i < s.length) {
+    if (s.startsWith(needle, i) && s.startsWith(needle, i + needle.length)) {
+      if (start < i) parts.push(s.slice(start, i));
+      parts.push(needle);
+      i += needle.length;
+      while (s.startsWith(needle, i)) i += needle.length;
+      start = i;
+      continue;
+    }
+    i += 1;
+  }
+  if (start < s.length) parts.push(s.slice(start));
+  return parts.join("");
+}
+
+function trimEdges(s) {
+  let start = 0;
+  let end = s.length;
+  while (start < end && isWhitespace(s, start)) start += 1;
+  while (end > start && isWhitespace(s, end - 1)) end -= 1;
+  if (start === 0 && end === s.length) return s;
+  return s.slice(start, end);
 }
 
 function cleanView(view) {

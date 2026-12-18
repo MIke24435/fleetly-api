@@ -8,10 +8,13 @@ import {
   charLen,
   formatEt,
   plainReply,
+  preservePlain,
   quotaLine,
   QUOTA_LEGEND,
+  sanitizeInline,
   taskLegend,
   taskRowLine,
+  wrapPlain,
 } from "../v1/reply.js";
 
 const KEY_A = "FL-REPLY-AAAA";
@@ -230,5 +233,40 @@ describe("phone-first replies", { concurrency: false }, () => {
     const geminiAt = board.text.indexOf("Gemini:");
     const museAt = board.text.indexOf("Muse:");
     assert.ok(claudeAt >= 0 && claudeAt < geminiAt && geminiAt < museAt);
+  });
+});
+
+describe("linear reply cleaner", () => {
+  it("keeps the same mark stripping on ordinary text", () => {
+    assert.equal(sanitizeInline("See [docs](https://example.com) now"), "See docs https://example.com now");
+    assert.equal(sanitizeInline("![alt](http://x) tail"), "tail");
+    assert.equal(sanitizeInline("A <b>bold</b> word"), "A bold word");
+    assert.equal(sanitizeInline("a|b||c"), "a · b · · c");
+    assert.equal(sanitizeInline("## Title"), "Title");
+    assert.equal(sanitizeInline("- item"), "item");
+    assert.equal(sanitizeInline("> quote"), "quote");
+    assert.equal(sanitizeInline("use `code` here"), "use code here");
+    assert.equal(sanitizeInline("a&amp;b&#39;c"), "a b'c");
+    assert.equal(sanitizeInline("a\u202eb\u007fc\u0001"), "abc");
+  });
+
+  it("cleans a 200k adversarial line in linear time", () => {
+    const samples = [
+      "[".repeat(200000),
+      "![".repeat(100000),
+      "<a".repeat(100000),
+    ];
+    for (const sample of samples) {
+      const start = performance.now();
+      const cleaned = sanitizeInline(sample);
+      const preserved = preservePlain(sample);
+      const wrapped = wrapPlain(sample);
+      const elapsed = performance.now() - start;
+      assert.ok(elapsed < 200, elapsed + "ms for " + sample.slice(0, 2));
+      assert.equal(cleaned, sample);
+      assert.equal(preserved.length, 1);
+      assert.equal(preserved[0], sample);
+      assert.ok(wrapped.length >= 1);
+    }
   });
 });
