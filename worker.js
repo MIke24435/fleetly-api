@@ -3820,34 +3820,45 @@ async function sendTrialEmail(env, email, key, record, created) {
 async function backfillSignupCanonicalIndex(env, shared) {
   if (!env || !env.LICENSES || typeof env.LICENSES.list !== "function") return;
   if (await env.LICENSES.get("signup-canonical-backfill:v7")) return;
-  const listed = await env.LICENSES.list({ prefix: "license-email:" });
-  for (const entry of listed.keys || []) {
-    const storedEmail = String(entry.name || "").slice("license-email:".length);
-    if (!storedEmail) continue;
-    const licenseKey = await env.LICENSES.get(entry.name);
-    if (!licenseKey) continue;
-    const canonical = canonicalizeEmail(storedEmail);
-    const canonKey = "license-canonical:" + canonical;
-    const already = await env.LICENSES.get(canonKey);
-    if (!already) await env.LICENSES.put(canonKey, licenseKey);
-    const record = await env.LICENSES.get(licenseStorageKey(licenseKey, false), "json");
-    const trial = record && typeof record === "object" && record.source === "no_card_trial";
-    if (trial && !record.canonical_email) {
-      record.canonical_email = canonical;
-      await env.LICENSES.put(licenseStorageKey(licenseKey, false), JSON.stringify(record));
+  let cursor;
+  do {
+    const listed = await env.LICENSES.list({ prefix: "license-email:", cursor: cursor, limit: 1000 });
+    for (const entry of listed.keys || []) {
+      const storedEmail = String(entry.name || "").slice("license-email:".length);
+      if (!storedEmail) continue;
+      const licenseKey = await env.LICENSES.get(entry.name);
+      if (!licenseKey) continue;
+      const canonical = canonicalizeEmail(storedEmail);
+      const canonKey = "license-canonical:" + canonical;
+      const already = await env.LICENSES.get(canonKey);
+      if (!already) await env.LICENSES.put(canonKey, licenseKey);
+      const record = await env.LICENSES.get(licenseStorageKey(licenseKey, false), "json");
+      const trial = record && typeof record === "object" && record.source === "no_card_trial";
+      if (trial && !record.canonical_email) {
+        record.canonical_email = canonical;
+        await env.LICENSES.put(licenseStorageKey(licenseKey, false), JSON.stringify(record));
+      }
+      if (trial && shared && typeof shared.stampSignupIdentity === "function") {
+        try {
+          const row = await shared.getAuth(await sha256Hex(licenseKey));
+          if (row) {
+            await shared.stampSignupIdentity(row.license_id, {
+              email: (record && record.email) || storedEmail,
+              canonical_email: canonical,
+            });
+          }
+        } catch (e) { /* lookup still uses KV */ }
+      }
+      if (shared && typeof shared.claimSignupEmail === "function") {
+        try {
+          await shared.claimSignupEmail(canonical, new Date().toISOString());
+          const row = await shared.getAuth(await sha256Hex(licenseKey));
+          if (row) await shared.attachSignupClaim(canonical, row.license_id);
+        } catch (e) { /* unique claim already held */ }
+      }
     }
-    if (trial && shared && typeof shared.stampSignupIdentity === "function") {
-      try {
-        const row = await shared.getAuth(await sha256Hex(licenseKey));
-        if (row) {
-          await shared.stampSignupIdentity(row.license_id, {
-            email: (record && record.email) || storedEmail,
-            canonical_email: canonical,
-          });
-        }
-      } catch (e) { /* lookup still uses KV */ }
-    }
-  }
+    cursor = listed && listed.list_complete === false ? listed.cursor : undefined;
+  } while (cursor);
   await env.LICENSES.put("signup-canonical-backfill:v7", "1");
 }
 
@@ -3928,8 +3939,22 @@ async function handleNoCardSignup(request, env) {
     // leak whether the row is silent or still active.
     return json(SIGNUP_PUBLIC);
   }
+  let claimed = false;
+  if (shared && canonical && typeof shared.claimSignupEmail === "function") {
+    claimed = await shared.claimSignupEmail(canonical, new Date().toISOString());
+    if (!claimed) {
+      // Another concurrent request already holds this inbox. Do not mint a
+      // second license or send a second email.
+      return json(SIGNUP_PUBLIC);
+    }
+  }
   const key = await issueUniqueLicenseKey(env, false);
-  if (!key) return json({ ok: false, error: "key_collision" }, 500);
+  if (!key) {
+    if (claimed && shared && typeof shared.releaseSignupClaim === "function") {
+      try { await shared.releaseSignupClaim(canonical); } catch (e) { /* keep the 500 */ }
+    }
+    return json({ ok: false, error: "key_collision" }, 500);
+  }
   const record = trialLicenseRecord({ email, name, now: new Date() });
   record.canonical_email = canonical;
   record.signup_ip_hash = await signupIpHash(env, request);
@@ -3945,6 +3970,9 @@ async function handleNoCardSignup(request, env) {
       const provisioned = await provisionLicenseKey(shared, env, key, { record }, {});
       const licenseId = provisioned && provisioned.row && provisioned.row.license_id;
       if (licenseId) {
+        if (typeof shared.attachSignupClaim === "function") {
+          await shared.attachSignupClaim(canonical, licenseId);
+        }
         const flag = await applySignupAbuseFlags(shared, licenseId, record.signup_ip_hash, Date.now());
         if (flag) {
           record.abuse_flag = flag;
@@ -3956,6 +3984,13 @@ async function handleNoCardSignup(request, env) {
     try { await env.LICENSES.delete(licenseStorageKey(key, false)); } catch (err) { /* keep the 503 */ }
     try { await env.LICENSES.delete(indexKey); } catch (err) { /* keep the 503 */ }
     try { await env.LICENSES.delete(canonIndex); } catch (err) { /* keep the 503 */ }
+    const raced = await findExistingSignupLicense(env, shared, email, canonical);
+    if (raced && (raced.record || raced.d1) && (!raced.key || raced.key !== key)) {
+      return json(SIGNUP_PUBLIC);
+    }
+    if (claimed && shared && typeof shared.releaseSignupClaim === "function") {
+      try { await shared.releaseSignupClaim(canonical); } catch (err) { /* keep the 503 */ }
+    }
     console.log(JSON.stringify({ event: "trial_signup_failed", license_ending: licenseEnding(key) }));
     return json({ ok: false, error: "unavailable", retry: true }, 503);
   }
@@ -3984,11 +4019,26 @@ async function handleAbuseFlags(request, env) {
   try { shared = await ensureShared(env); } catch (e) { shared = null; }
   if (!shared) return done(json({ ok: false, error: "unavailable", retry: true }, 503));
   try { await backfillSignupCanonicalIndex(env, shared); } catch (e) { /* list what D1 already has */ }
-  const rows = await shared.listAbuseFlags();
+  const url = new URL(request.url);
+  const requested = url.searchParams.get("limit");
+  let limit = 100;
+  if (requested != null && requested !== "") {
+    const parsed = Number(requested);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      return done(json({ ok: false, error: "bad_limit" }, 400));
+    }
+    limit = Math.min(500, Math.floor(parsed));
+  }
+  const rows = await shared.listAbuseFlags(limit);
   const flags = [];
   const clusters = new Map();
+  const clusterCounts = new Map();
   for (const row of rows) {
-    const clusterCount = await shared.countLicensesByIpHash(row.signup_ip_hash);
+    const hash = String(row.signup_ip_hash || "");
+    if (hash && !clusterCounts.has(hash)) {
+      clusterCounts.set(hash, await shared.countLicensesByIpHash(hash));
+    }
+    const clusterCount = hash ? clusterCounts.get(hash) : 1;
     const item = {
       email: maskEmail(row.email || row.canonical_email || ""),
       abuse_flag: row.abuse_flag,
@@ -3997,7 +4047,7 @@ async function handleAbuseFlags(request, env) {
       cluster_count: clusterCount,
     };
     flags.push(item);
-    const clusterKey = String(row.abuse_flag || "") + ":" + String(clusterCount);
+    const clusterKey = hash || ("row:" + String(row.id || flags.length));
     if (!clusters.has(clusterKey)) {
       clusters.set(clusterKey, {
         abuse_flag: row.abuse_flag,

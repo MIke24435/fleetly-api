@@ -271,14 +271,115 @@ describe("signup abuse prevention", () => {
 
   it("migrates shared schema v6 to v7 with the new license columns", async () => {
     const { shared } = await makeEnv();
-    assert.equal(SHARED_VERSION, 7);
+    assert.equal(SHARED_VERSION, 8);
     await shared.db.run(`UPDATE shared_schema SET version = 6`);
-    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 7);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 8);
     const cols = await shared.db.all(`PRAGMA table_info(licenses)`);
     for (const name of ["email", "canonical_email", "signup_ip_hash", "signup_ua_hash", "abuse_flag"]) {
       assert.equal(cols.some(col => col.name === name), true, name);
     }
     const indexes = await shared.db.all(`PRAGMA index_list(licenses)`);
     assert.equal(indexes.some(row => row.name === "idx_licenses_canonical_email"), true);
+  });
+
+  it("creates exactly one license when identical or Gmail-alias signups race", async () => {
+    for (let run = 0; run < 8; run++) {
+      const identical = await makeEnv();
+      const same = await Promise.all([
+        signup(identical.env, "race.same@example.com", { ip: "203.0.113.11" }),
+        signup(identical.env, "race.same@example.com", { ip: "203.0.113.11" }),
+        signup(identical.env, "race.same@example.com", { ip: "203.0.113.11" }),
+        signup(identical.env, "race.same@example.com", { ip: "203.0.113.11" }),
+      ]);
+      assert.equal(same.every(row => row.status === 200), true);
+      assert.equal(same.every(row => row.body.ok === true && row.body.message === PUBLIC.message), true);
+      assert.equal(licenseKeys(identical.env).length, 1);
+      assert.equal((await identical.shared.db.all(`SELECT id FROM licenses`)).length, 1);
+
+      const aliases = await makeEnv();
+      const pair = await Promise.all([
+        signup(aliases.env, "Race.User@gmail.com", { ip: "203.0.113.12" }),
+        signup(aliases.env, "r.a.c.e.user+trial@googlemail.com", { ip: "203.0.113.12" }),
+      ]);
+      assert.equal(pair.every(row => row.status === 200), true);
+      assert.equal(pair.every(row => row.body.ok === true && row.body.message === PUBLIC.message), true);
+      assert.equal(licenseKeys(aliases.env).length, 1);
+      assert.equal((await aliases.shared.db.all(`SELECT id FROM licenses`)).length, 1);
+    }
+  });
+
+  it("paginates the canonical backfill and bounds abuse-flag listing by IP cluster", async () => {
+    const { env, shared } = await makeEnv();
+    const first = await signup(env, "page.one@example.com", { ip: "203.0.113.21" });
+    assert.equal(first.status, 200);
+    await env.LICENSES.put("license-email:page.two@example.com", "FL-FAKE1-AAAAA");
+    await env.LICENSES.put("license-email:page.three@example.com", "FL-FAKE2-BBBBB");
+    await env.LICENSES.delete("signup-canonical-backfill:v7");
+    await env.LICENSES.delete("license-canonical:page.one@example.com");
+
+    const pages = [];
+    const origList = env.LICENSES.list.bind(env.LICENSES);
+    env.LICENSES.list = async (options) => {
+      const prefix = options && options.prefix || "";
+      const all = [];
+      for (const name of env.LICENSES.store.keys()) {
+        if (!prefix || String(name).indexOf(prefix) === 0) all.push({ name });
+      }
+      const start = options && options.cursor ? Number(options.cursor) : 0;
+      const slice = all.slice(start, start + 1);
+      const next = start + slice.length;
+      const complete = next >= all.length;
+      pages.push({ cursor: options && options.cursor || "", complete });
+      return {
+        keys: slice,
+        list_complete: complete,
+        cursor: complete ? undefined : String(next),
+      };
+    };
+    const again = await signup(env, "page.one@example.com", { ip: "203.0.113.21" });
+    env.LICENSES.list = origList;
+    assert.equal(again.status, 200);
+    assert.equal(pages.length >= 2, true);
+    assert.equal(pages.some(page => page.complete === false), true);
+    assert.equal(await env.LICENSES.get("license-canonical:page.one@example.com") != null, true);
+
+    const ipA = "203.0.113.31";
+    const ipB = "203.0.113.32";
+    for (const email of ["a1@example.com", "a2@example.com", "a3@example.com"]) {
+      assert.equal((await signup(env, email, { ip: ipA })).status, 200);
+    }
+    for (const email of ["b1@example.com", "b2@example.com", "b3@example.com"]) {
+      assert.equal((await signup(env, email, { ip: ipB })).status, 200);
+    }
+    const limited = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/admin/abuse-flags?limit=2", {
+      headers: { "x-admin-key": ADMIN_KEY },
+    }), env);
+    assert.equal(limited.status, 200);
+    const limitedBody = await limited.json();
+    assert.equal(limitedBody.flags.length, 2);
+
+    const listed = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/admin/abuse-flags?limit=500", {
+      headers: { "x-admin-key": ADMIN_KEY },
+    }), env);
+    const body = await listed.json();
+    assert.equal(body.clusters.length, 2);
+    assert.equal(body.clusters.every(cluster => cluster.cluster_count === 3), true);
+    assert.equal(body.clusters.every(cluster => cluster.licenses.length === 3), true);
+    const hashes = await shared.db.all(`SELECT DISTINCT signup_ip_hash FROM licenses WHERE abuse_flag IS NOT NULL`);
+    const blob = JSON.stringify(body);
+    for (const row of hashes) assert.equal(blob.includes(row.signup_ip_hash), false);
+  });
+
+  it("migrates shared schema v7 to v8 with a unique canonical email claim", async () => {
+    const { shared } = await makeEnv();
+    assert.equal(SHARED_VERSION, 8);
+    await shared.db.run(`UPDATE shared_schema SET version = 7`);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 8);
+    const indexes = await shared.db.all(`PRAGMA index_list(licenses)`);
+    const canonical = indexes.find(row => row.name === "idx_licenses_canonical_email");
+    assert.equal(!!canonical, true);
+    assert.equal(Number(canonical.unique), 1);
+    const tables = await shared.db.all(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'signup_email_claims'`);
+    assert.equal(tables.length, 1);
   });
 });

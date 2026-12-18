@@ -6,7 +6,7 @@ import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 7;
+export const SHARED_VERSION = 8;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -177,6 +177,11 @@ export async function migrateShared(db, auditKey) {
       ip_hash TEXT,
       created_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS signup_email_claims (
+      canonical_email TEXT PRIMARY KEY,
+      license_id TEXT,
+      claimed_at TEXT NOT NULL
+    )`,
   ];
   for (const statement of statements) await db.run(statement);
   for (const extra of [
@@ -216,8 +221,14 @@ export async function migrateShared(db, auditKey) {
     }
   }
   await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_connections_ping_token ON connections(ping_token_hash)`);
+  await db.run(`CREATE TABLE IF NOT EXISTS signup_email_claims (
+    canonical_email TEXT PRIMARY KEY,
+    license_id TEXT,
+    claimed_at TEXT NOT NULL
+  )`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_email ON licenses(email)`);
-  await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_canonical_email ON licenses(canonical_email)`);
+  await db.run(`DROP INDEX IF EXISTS idx_licenses_canonical_email`);
+  await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_licenses_canonical_email ON licenses(canonical_email) WHERE canonical_email IS NOT NULL AND canonical_email != ''`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_signup_ip_hash ON licenses(signup_ip_hash)`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_abuse_flag ON licenses(abuse_flag)`);
   for (const row of featureInserts("template", TEMPLATE_FEATURES)) {
@@ -779,12 +790,47 @@ export function createShared(db, options) {
       );
     },
 
-    async listAbuseFlags() {
+    async claimSignupEmail(canonical, claimedAt) {
+      const email = String(canonical || "").trim();
+      if (!email) return false;
+      const result = await db.run(
+        `INSERT OR IGNORE INTO signup_email_claims (canonical_email, license_id, claimed_at)
+         VALUES (?, NULL, ?)`,
+        [email, claimedAt || new Date().toISOString()],
+      );
+      return Number(result && result.changes || 0) > 0;
+    },
+
+    async attachSignupClaim(canonical, licenseId) {
+      const email = String(canonical || "").trim();
+      if (!email || !licenseId) return;
+      await db.run(
+        `UPDATE signup_email_claims SET license_id = ? WHERE canonical_email = ?`,
+        [licenseId, email],
+      );
+    },
+
+    async releaseSignupClaim(canonical) {
+      const email = String(canonical || "").trim();
+      if (!email) return;
+      await db.run(
+        `DELETE FROM signup_email_claims
+         WHERE canonical_email = ? AND (license_id IS NULL OR license_id = '')`,
+        [email],
+      );
+    },
+
+    async listAbuseFlags(limit) {
+      const raw = Number(limit);
+      const bounded = Number.isFinite(raw) ? Math.floor(raw) : 100;
+      const n = Math.min(500, Math.max(1, bounded || 100));
       return db.all(
         `SELECT id, email, canonical_email, abuse_flag, plan_status, created_at, signup_ip_hash
          FROM licenses
          WHERE abuse_flag IS NOT NULL AND abuse_flag != ''
-         ORDER BY created_at ASC`,
+         ORDER BY created_at ASC
+         LIMIT ?`,
+        [n],
       );
     },
 

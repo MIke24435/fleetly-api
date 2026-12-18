@@ -1173,7 +1173,7 @@ describe("oauth sign-in", { concurrency: false }, () => {
     const { migrateShared, SHARED_VERSION } = await import("../v1/shared.js");
     const { QA_AUDIT_CHAIN_KEY } = await import("../v1/crypto.js");
     const { env, shared } = await makeEnv();
-    assert.equal(SHARED_VERSION, 7);
+    assert.equal(SHARED_VERSION, 8);
     await shared.db.run(`ALTER TABLE licenses DROP COLUMN oauth_epoch`);
     await shared.db.run(`UPDATE shared_schema SET version = 3`);
     let missing = false;
@@ -1183,11 +1183,11 @@ describe("oauth sign-in", { concurrency: false }, () => {
       missing = /no such column/i.test(String(e && (e.message || e)));
     }
     assert.equal(missing, true);
-    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 7);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 8);
     const cols = await shared.db.all(`PRAGMA table_info(licenses)`);
     assert.equal(cols.some(col => col.name === "oauth_epoch"), true);
     await shared.db.run(`UPDATE shared_schema SET version = 3`);
-    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 7);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 8);
     await registerLicense(env);
     assert.equal((await mcp(env, KEY)).status, 200);
     const client = await dcr(env, CHATGPT);
@@ -1224,9 +1224,9 @@ describe("oauth sign-in", { concurrency: false }, () => {
       stillMissing = /no such column/i.test(String(e && (e.message || e)));
     }
     assert.equal(stillMissing, true);
-    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 7);
+    assert.equal(await migrateShared(shared.db, QA_AUDIT_CHAIN_KEY), 8);
     const upgraded = Number((await shared.db.all(`SELECT version FROM shared_schema WHERE id = 1`))[0].version);
-    assert.equal(upgraded, 7);
+    assert.equal(upgraded, 8);
     const cols = await shared.db.all(`PRAGMA table_info(licenses)`);
     assert.equal(cols.some(col => col.name === "oauth_epoch"), true);
   });
