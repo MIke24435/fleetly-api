@@ -9,7 +9,7 @@ import { sha256Hex, hmacHex, encryptBytes, decryptBytes, contentAad, bytesToB64,
 import { buildMetric } from "./metrics.js";
 import { writeOpenCounts } from "./counts.js";
 import { utf8 } from "./backup.js";
-import { plainReply, quotaLine, QUOTA_LEGEND, rosterLines, taskLegend, taskRowLine, wrapPlain } from "./reply.js";
+import { formatEt, plainReply, quotaLine, QUOTA_LEGEND, rosterLines, taskLegend, taskRowLine, wrapPlain } from "./reply.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -109,11 +109,13 @@ export function makeConnectionKey() {
   return "FC-" + text.slice(0, 5) + "-" + text.slice(5);
 }
 
-const TASK_ACTIONS = ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note"];
+const TASK_ACTIONS = ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note", "get"];
 const FLEET_ACTIONS = ["roster", "onboard", "deactivate", "update", "rotate"];
 const USAGE_ACTIONS = ["board", "mine", "log"];
 const REPORT_ACTIONS = ["save", "load", "style"];
 const SHOW_ACTIONS = ["show"];
+const HELP_ACTIONS = ["show", "all"];
+const TASK_GET_ALIASES = { get: "get", read: "get", show: "get", view: "get", fetch: "get" };
 
 const TOOL_ACTIONS = {
   tasks: TASK_ACTIONS,
@@ -122,7 +124,7 @@ const TOOL_ACTIONS = {
   reports: REPORT_ACTIONS,
   setup: SHOW_ACTIONS,
   maintenance: SHOW_ACTIONS,
-  help: SHOW_ACTIONS,
+  help: HELP_ACTIONS,
   kb: SHOW_ACTIONS,
 };
 
@@ -135,7 +137,11 @@ function unknownToolAction(tool) {
 function spoken(view, lines, extra) {
   const opts = extra || {};
   return {
-    summary: plainReply(view, lines, { summary: opts.summary || "" }),
+    summary: plainReply(view, lines, {
+      summary: opts.summary || "",
+      footer: opts.footer,
+      preserve: !!opts.preserve,
+    }),
     link: null,
     read: !!opts.read,
     data: opts.data,
@@ -167,6 +173,7 @@ export function featuresFor(tool, action, args) {
   }
   const feature = {
     "tasks.list": "tasks.list",
+    "tasks.get": "tasks.list",
     "tasks.results": "tasks.results",
     "tasks.claim": "tasks.claim",
     "tasks.complete": "tasks.complete",
@@ -195,6 +202,7 @@ export function featuresFor(tool, action, args) {
 
 export async function runTool(ctx, tool, action, args) {
   assertWritable(ctx);
+  if (tool === "tasks" && TASK_GET_ALIASES[action]) action = TASK_GET_ALIASES[action];
   const started = performance.now();
   if (tool === "tasks" && action === "queue" && ctx.actor && ctx.actor.kind === "connection") {
     noteConnectionQueueAttempt(ctx);
@@ -241,15 +249,7 @@ async function perform(ctx, tool, action, args) {
       "Each license stays in its own store.",
     ], { read: true });
   }
-  if (tool === "help" && action === "show") {
-    return spoken("Help", [
-      "1. quota board · how full each AI is now",
-      "2. my tasks · see what is open right now",
-      "3. onboard · add an AI to the fleet",
-      "4. roster · see which AIs are connected",
-      "5. help · show these commands again",
-    ], { read: true });
-  }
+  if (tool === "help" && (action === "show" || action === "all")) return helpText(action, args);
   if (tool === "kb" && action === "show") {
     return spoken("Search", [
       "Search is not in this chat yet.",
@@ -257,6 +257,45 @@ async function perform(ctx, tool, action, args) {
     ], { read: true });
   }
   throw new SiloError("unknown_action", "Unknown action.");
+}
+
+const HELP_EVERYDAY = [
+  "1. quota board · how full each AI is now",
+  "2. my tasks · see what is open right now",
+  "3. onboard · add an AI to the fleet",
+  "4. roster · see which AIs are connected",
+  "5. help · show these commands again",
+];
+
+const HELP_MORE = [
+  "1. get #N · read the full prompt and result",
+  "2. claim #N · take a task and its prompt",
+  "3. complete #N · file the finished result",
+  "4. results #N · read one finished report",
+  "5. assign · send a task to an AI",
+  "6. log usage · record how full an AI is",
+  "7. reports · save or load a report",
+  "8. health check · check this license",
+  "9. my usage · this AI's own reading",
+  "10. deactivate · turn an AI off",
+  "11. results · list finished reports",
+];
+
+function helpWantsAll(action, args) {
+  if (String(action || "").trim().toLowerCase() === "all") return true;
+  const topic = args && (args.topic != null && String(args.topic).trim() !== "" ? args.topic : args.query);
+  return String(topic || "").trim().toLowerCase() === "all";
+}
+
+function helpText(action, args) {
+  if (helpWantsAll(action, args)) {
+    return spoken("Help", HELP_MORE, {
+      summary: "More commands",
+      read: true,
+      footer: "Next: say quota board or my tasks",
+    });
+  }
+  return spoken("Help", HELP_EVERYDAY, { read: true });
 }
 
 async function performTasks(ctx, action, args) {
@@ -268,6 +307,7 @@ async function performTasks(ctx, action, args) {
   }
   if (action === "list") return listTasks(ctx, args);
   if (action === "results") return resultTasks(ctx, args);
+  if (action === "get") return getTask(ctx, args);
   if (action === "queue") return queueTask(ctx, args);
   if (action === "claim") return claimTask(ctx, args);
   if (action === "complete") return completeTask(ctx, args);
@@ -303,12 +343,14 @@ async function listTasks(ctx, args) {
   return spoken("My Tasks", rows.length ? taskLines(rows) : ["Nothing is open."], {
     summary,
     read: true,
+    footer: "Next: say claim #N or get #N",
     data: { tasks: rows.map(publicTask) },
     write: null,
   });
 }
 
-async function resultTasks(ctx) {
+async function resultTasks(ctx, args) {
+  if (taskLookup(args)) return oneResult(ctx, args);
   const vendor = ctx.actor.kind === "connection" ? ctx.actor.vendor : null;
   const rows = ctx.sql.all(
     `SELECT id, task_no, request, status, assigned_ai, result_md, completed_at
@@ -331,8 +373,155 @@ async function resultTasks(ctx) {
     : ["Nothing finished yet."], {
     summary,
     read: true,
+    footer: "Next: say results #N or get #N for the full report",
     data: { tasks: rows.map(row => ({ task_no: row.task_no, assigned_ai: row.assigned_ai, summary: clip(row.result_md || "", 180) })) },
   });
+}
+
+async function getTask(ctx, args) {
+  requireActor(ctx);
+  const task = requireTask(ctx, args);
+  assertTaskReadable(ctx, task);
+  const promptText = await taskPrompt(ctx, task);
+  const notes = await taskNotes(ctx, task);
+  const resultText = task.status === "done" ? await taskResult(ctx, task) : "";
+  const lines = [
+    "Status: " + (task.status || "open"),
+    "Assignee: " + (task.assigned_ai || "inbox"),
+  ];
+  const completed = completedLabel(task);
+  if (completed) lines.push("Completed: " + completed);
+  pushLabeled(lines, "Prompt", promptText);
+  if (notes.length) pushLabeled(lines, "Notes", notes.join("\n"));
+  if (task.status === "done") pushLabeled(lines, "Result", resultText);
+  return spoken("Task #" + task.task_no, lines, {
+    read: true,
+    preserve: true,
+    footer: "Next: say my tasks or results",
+    data: {
+      task_no: task.task_no,
+      status: task.status,
+      assigned_ai: task.assigned_ai,
+      request: promptText,
+      notes,
+      result_md: resultText || null,
+      completed_at: task.completed_at || null,
+    },
+  });
+}
+
+async function oneResult(ctx, args) {
+  requireActor(ctx);
+  const task = requireTask(ctx, args);
+  assertTaskReadable(ctx, task);
+  const promptText = await taskPrompt(ctx, task);
+  const resultText = await taskResult(ctx, task);
+  const who = task.assigned_ai || "inbox";
+  const lines = ["#" + task.task_no + " · " + who + " · " + (task.status || "open")];
+  const completed = completedLabel(task);
+  if (completed) lines.push("Completed: " + completed);
+  pushLabeled(lines, "Prompt", promptText);
+  pushLabeled(lines, "Result", resultText);
+  return spoken("Results", lines, {
+    read: true,
+    preserve: true,
+    summary: "Task " + task.task_no,
+    footer: "Next: say my tasks or help",
+    data: {
+      task_no: task.task_no,
+      status: task.status,
+      assigned_ai: task.assigned_ai,
+      request: promptText,
+      result_md: resultText,
+      completed_at: task.completed_at || null,
+    },
+  });
+}
+
+function pushLabeled(lines, label, text) {
+  const value = String(text || "");
+  if (!value) return;
+  lines.push(label + ": " + value);
+}
+
+function completedLabel(task) {
+  if (!task || !task.completed_at) return "";
+  return formatEt(task.completed_at) || String(task.completed_at);
+}
+
+function assertTaskReadable(ctx, task) {
+  if (taskVisibleToActor(ctx, task)) return;
+  throw new SiloError(
+    "not_found",
+    "No task with that task_no. Pass task_no, \"#N\", or id. List tasks to see what is open.",
+  );
+}
+
+function taskVisibleToActor(ctx, task) {
+  if (!ctx.actor) return false;
+  if (ctx.actor.kind === "owner") return true;
+  if (ctx.actor.kind !== "connection") return false;
+  if (task.claimed_by_connection && task.claimed_by_connection === ctx.actor.connection_id) return true;
+  if (task.assigned_connection && task.assigned_connection === ctx.actor.connection_id) return true;
+  if (!task.assigned_connection && namesMatch(task.assigned_ai, ctx.actor.vendor)) return true;
+  return false;
+}
+
+async function taskPrompt(ctx, task) {
+  const request = await openTaskField(ctx, task, "request");
+  const prompt = await openTaskField(ctx, task, "prompt");
+  if (prompt && prompt.length >= request.length) return prompt;
+  return request || prompt;
+}
+
+async function openTaskField(ctx, task, field) {
+  const stored = task[field];
+  if (stored == null || stored === "") return "";
+  return String(await openText(ctx, "tasks:" + task.id + ":" + field, stored) || "");
+}
+
+async function taskResult(ctx, task) {
+  if (task.result_r2_key && ctx.blobs && typeof ctx.blobs.get === "function") {
+    try {
+      const bytes = await ctx.blobs.get(task.result_r2_key);
+      if (bytes && bytes.length) return new TextDecoder().decode(bytes);
+    } catch (e) { /* the sealed inline copy is the fallback */ }
+  }
+  if (!task.result_md) return "";
+  return String(await openText(ctx, "tasks:" + task.id + ":result_md", task.result_md) || "");
+}
+
+async function taskNotes(ctx, task) {
+  const rows = ctx.sql.all(
+    `SELECT id, body_md FROM notes WHERE task_id = ? ORDER BY created_at`,
+    [task.id],
+  );
+  const notes = [];
+  for (const row of rows) {
+    const body = await openText(ctx, "notes:" + row.id + ":body_md", row.body_md);
+    if (body) notes.push(String(body));
+  }
+  return notes;
+}
+
+function rosterShowsInactive(args) {
+  if (!args) return false;
+  if (flagOn(args.include_inactive) || flagOn(args.all)) return true;
+  return String(args.scope || "").trim().toLowerCase() === "all";
+}
+
+function flagOn(value) {
+  if (value === true || value === 1) return true;
+  const text = String(value == null ? "" : value).trim().toLowerCase();
+  return text === "true" || text === "1" || text === "yes";
+}
+
+function rosterDispatch(row) {
+  const method = String(row.connect_method || "").trim().toLowerCase();
+  if (method === "webhook" || method === "push") return method;
+  if (row.webhook_url) return "webhook";
+  if (row.wakeable) return "push";
+  return "";
 }
 
 async function queueTask(ctx, args) {
@@ -454,6 +643,7 @@ async function listConnectionTasks(ctx) {
   return spoken("My Tasks", rows.length ? taskLines(rows) : ["Nothing is open."], {
     summary,
     read: true,
+    footer: "Next: say claim #N or get #N",
     data: {
       tasks: rows.map(row => {
         const task = publicTask(row);
@@ -901,12 +1091,22 @@ async function claimTask(ctx, args) {
     updateRow(ctx.sql, "tasks", task.id, before);
   });
   const from = sourceVendor(ctx, updated);
-  const data = { task_no: updated.task_no, status: "working" };
+  const promptText = await taskPrompt(ctx, updated);
+  const notes = await taskNotes(ctx, updated);
+  const data = { task_no: updated.task_no, status: "working", request: promptText };
   if (from) data.from_ai = from;
   const summary = acting.on_behalf
     ? "Claimed task " + updated.task_no + " on behalf of " + acting.vendor + "."
     : "Claimed task " + updated.task_no + (from ? " from " + from : "") + ".";
-  return spoken("Claimed", [summary], {
+  const lines = [
+    summary,
+    "Assignee: " + (updated.assigned_ai || acting.vendor || "inbox"),
+    "Status: working",
+  ];
+  if (notes.length) lines.push("Notes: " + notes.join("\n"));
+  lines.push("Prompt: " + promptText);
+  return spoken("Claimed", lines, {
+    preserve: true,
     data,
     task: updated,
     write: { stage: "claim", status: "working", task_category: updated.category, vendor: acting.vendor },
@@ -1147,26 +1347,32 @@ async function presentConnection(ctx, row) {
 async function performFleet(ctx, action, args) {
   requireOwner(ctx);
   if (action === "roster") {
-    const stored = ctx.sql.all(`SELECT id, vendor, plan, account_label, connect_method, wakeable, capability_tags, status FROM connections ORDER BY status, vendor`);
+    const stored = ctx.sql.all(`SELECT id, vendor, plan, account_label, connect_method, wakeable, webhook_url, capability_tags, status FROM connections ORDER BY vendor, id`);
     const rows = [];
     for (const row of stored) rows.push(await presentConnection(ctx, row));
     rows.sort((a, b) => compareName(a.vendor, b.vendor) || String(a.id).localeCompare(String(b.id)));
+    const activeCount = rows.filter(row => row.status === "active").length;
+    const inactiveCount = rows.length - activeCount;
+    const visible = rosterShowsInactive(args) ? rows : rows.filter(row => row.status === "active");
     const lines = [];
-    for (const row of rows) {
+    for (const row of visible) {
       lines.push(...rosterLines({
         vendor: row.vendor || "AI",
-        plan: row.plan || "unset",
-        status: row.status,
-        wake: row.wakeable ? "wake" : "poll",
-        id: row.id,
+        plan: row.plan || "",
+        status: row.status || "inactive",
+        dispatch: rosterDispatch(row),
         label: row.account_label || "",
       }));
     }
-    const summary = rows.length === 1 ? "1 AI" : rows.length + " AIs";
-    return spoken("Roster", lines.length ? lines : ["No AIs onboarded."], {
-      summary: rows.length ? summary : "",
+    let summary = "";
+    if (inactiveCount > 0) summary = activeCount + " active · " + inactiveCount + " inactive";
+    else if (visible.length === 1) summary = "1 AI";
+    else if (visible.length) summary = visible.length + " AIs";
+    const body = lines.length ? lines : [rows.length ? "No active AIs." : "No AIs onboarded."];
+    return spoken("Roster", body, {
+      summary,
       read: true,
-      data: { connections: rows },
+      data: { connections: visible },
     });
   }
   if (action === "onboard") return onboard(ctx, args);

@@ -6,9 +6,9 @@ const CAP = 60;
 
 const FOOTERS = {
   "Quota Board": "Next: say my tasks or help",
-  "My Tasks": "Next: say quota board or help",
-  "Help": "Next: say quota board or my tasks",
-  "Results": "Next: say my tasks or help",
+  "My Tasks": "Next: say claim #N or get #N",
+  "Help": "Next: say quota board, my tasks, or help all",
+  "Results": "Next: say results #N or get #N for the full report",
   "Roster": "Next: say onboard or my tasks",
   "Onboard": "Next: say roster or my tasks",
   "Queued": "Next: say my tasks or help",
@@ -142,14 +142,16 @@ export function taskLegend(statuses) {
   return charLen(line) <= CAP ? line : clipTo(line, CAP);
 }
 
-export function rosterLines({ vendor, plan, status, wake, id, label }) {
-  const parts = [
-    clipTo(vendor || "AI", 18),
-    clipTo(plan || "unset", 12),
-    clipTo(status || "inactive", 12),
-    wake === "wake" || wake === true ? "wake" : "poll",
-  ];
-  if (id) parts.push(String(id));
+export function rosterLines({ vendor, plan, status, dispatch, wake, label }) {
+  const parts = [clipTo(vendor || "AI", 24)];
+  const role = String(plan || "").trim();
+  if (role && role.toLowerCase() !== "unset") parts.push(clipTo(role, 16));
+  if (status) parts.push(clipTo(String(status), 12));
+  let mode = String(dispatch || "").trim().toLowerCase();
+  if (!mode && (wake === "wake" || wake === true)) mode = "push";
+  else if (!mode && wake && wake !== "poll" && wake !== true) mode = String(wake).trim().toLowerCase();
+  if (mode === "wake") mode = "push";
+  if (mode && mode !== "poll" && mode !== "unset") parts.push(clipTo(mode, 12));
   const lines = packDots(parts);
   const note = label ? clipTo(String(label), CAP) : "";
   if (note) lines.push(note);
@@ -165,10 +167,11 @@ export function plainReply(view, lines, options) {
     summary: opts.summary || "",
     lines: list,
     footer,
+    preserve: !!opts.preserve,
   });
 }
 
-export function renderReply({ view, summary, lines, footer }) {
+export function renderReply({ view, summary, lines, footer, preserve }) {
   const out = ["**Fleetly · " + cleanView(view) + "**"];
   const summaryText = summary ? clipTo(stripMarks(summary), CAP) : "";
   if (summaryText) {
@@ -176,7 +179,7 @@ export function renderReply({ view, summary, lines, footer }) {
     out.push("**" + summaryText + "**");
   }
   const body = [];
-  for (const line of lines || []) body.push(...wrapPlain(line));
+  for (const line of lines || []) body.push(...(preserve ? preservePlain(line) : wrapPlain(line)));
   if (body.length) {
     out.push("");
     out.push(...body);
@@ -219,6 +222,17 @@ export function insertTiming(text, timing) {
     out.push(lines[footerAt]);
   }
   return out.join("\n");
+}
+
+// Full prompt and result text stays intact. Marks that would break the
+// phone reply are still stripped, and nothing is clipped to an ellipsis.
+export function preservePlain(text) {
+  const lines = [];
+  for (const raw of String(text == null ? "" : text).split("\n")) {
+    const clean = sanitizeInline(raw);
+    if (clean) lines.push(clean);
+  }
+  return lines;
 }
 
 export function wrapPlain(text) {
