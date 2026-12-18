@@ -730,11 +730,18 @@ export function createShared(db, options) {
 
     async getLicense(licenseId) {
       const rows = await db.all(
-        `SELECT id, plan_tier, channel, internal, wrapped_data_key, dek_version, status, shred_state
+        `SELECT id, plan_tier, channel, internal, wrapped_data_key, dek_version, status, shred_state, email
          FROM licenses WHERE id = ?`,
         [licenseId],
       );
       return rows[0] || null;
+    },
+
+    async updateNotifyPrefs(licenseId, prefs) {
+      await db.run(
+        `UPDATE licenses SET notify_prefs_json = ? WHERE id = ?`,
+        [JSON.stringify(prefs && typeof prefs === "object" ? prefs : {}), licenseId],
+      );
     },
 
     async stampSignupIdentity(licenseId, identity) {

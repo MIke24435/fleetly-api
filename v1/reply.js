@@ -18,6 +18,7 @@ const FOOTERS = {
   "Deactivated": "Next: say roster or help",
   "Rotated": "Next: say roster or help",
   "Updated": "Next: say roster or help",
+  "Notifications": "Next: say roster or help",
   "Logged": "Next: say quota board or help",
   "Saved": "Next: say help",
   "Report": "Next: say help",

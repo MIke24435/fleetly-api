@@ -189,10 +189,12 @@ export async function resolveCredential(shared, token, loadLicense, env) {
     if (found && found.record && found.record.status === "active") {
       await applyBillingSnapshot(shared, row, found.record);
       await rememberLicensePointer(env, row.license_id, token);
+      if (found.record.email) row.email = found.record.email;
     }
   } else if (row.kind === "oauth" || row.kind === "connection") {
     const kvRecord = await kvRecordForLicense(env, row.license_id, loadLicense);
     await applyBillingSnapshot(shared, row, kvRecord || billingRecordFromAuth(row));
+    if (kvRecord && kvRecord.email) row.email = kvRecord.email;
   }
   row.channel = row.key_channel || row.channel || "stable";
   row.dek_version = row.dek_version || 1;
@@ -233,6 +235,7 @@ export class LicenseSilo {
           wrapped_data_key: body.key_cleared ? null : body.wrapped_data_key,
           dek_version: body.dek_version || 1,
         }, { allowShredded: body.op === "shred" || body.op === "sweep" });
+        if (body.owner_email) rememberOwnerEmail(this.sql, body.owner_email);
       }
       const license = storedLicense(this.sql, {
         plan_tier: body.plan_tier,
@@ -374,8 +377,30 @@ export class LicenseSilo {
       publicBase: (this.env && this.env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com",
       dataKey,
       hashKey,
+      ownerEmail: body.owner_email || storedOwnerEmail(this.sql) || "",
+      resendApiKey: this.env && this.env.RESEND_API_KEY || "",
+      fetch: this.env && typeof this.env.fetch === "function" ? this.env.fetch : fetch,
+      waitUntil: typeof this.ctx.waitUntil === "function" ? this.ctx.waitUntil.bind(this.ctx) : null,
     };
   }
+}
+
+function storedOwnerEmail(sql) {
+  try {
+    const rows = sql.all(`SELECT value FROM settings WHERE key = 'owner_email'`);
+    return rows[0] && rows[0].value ? String(rows[0].value) : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function rememberOwnerEmail(sql, email) {
+  const value = String(email || "").trim();
+  if (!value || /[\r\n]/.test(value) || value.length > 254) return;
+  const existing = storedOwnerEmail(sql);
+  if (existing === value) return;
+  if (existing) sql.run(`UPDATE settings SET value = ? WHERE key = 'owner_email'`, [value]);
+  else sql.run(`INSERT INTO settings (key, value) VALUES ('owner_email', ?)`, [value]);
 }
 
 function buildKv(env) {
@@ -539,12 +564,62 @@ export async function handleV1Request(request, env, deps) {
     return v1Json(result.body, result.status);
   }
   if ((path === "/mcp" || path === "/api/v1/mcp") && request.method === "POST") {
-    return handleMcp(request, env, execCtx, shared, auth);
+    return handleMcp(request, env, execCtx, shared, auth, deps && deps.loadLicense);
+  }
+  if (path === "/api/v1/notifications" && (request.method === "GET" || request.method === "POST")) {
+    return handleNotifications(request, env, shared, auth, deps && deps.loadLicense);
   }
   return v1Json({ ok: false, error: "not_found" }, 404);
 }
 
-async function handleMcp(request, env, execCtx, shared, auth) {
+async function ownerSignupEmail(env, shared, auth, loadLicense) {
+  if (auth && auth.email) return String(auth.email);
+  try {
+    const row = shared && typeof shared.getLicense === "function"
+      ? await shared.getLicense(auth.license_id)
+      : null;
+    if (row && row.email) return String(row.email);
+  } catch (e) { /* KV remains the signup source for paid licenses */ }
+  return "";
+}
+
+async function handleNotifications(request, env, shared, auth, loadLicense) {
+  const ownerEmail = await ownerSignupEmail(env, shared, auth, loadLicense);
+  if (request.method === "GET") {
+    const result = await callSilo(env, auth, {
+      op: "tool",
+      tool: "fleet",
+      action: "notifications",
+      args: {},
+      owner_email: ownerEmail,
+    });
+    const payload = result.body || {};
+    if (!payload.ok) {
+      const status = payload.error === "owner_only" || payload.error === "unauthorized" ? 403 : (result.status || 400);
+      return v1Json({ ok: false, error: payload.error || "failed", text: payload.text || "" }, status);
+    }
+    return v1Json({ ok: true, text: payload.text || "", data: payload.data || {} });
+  }
+  if (auth.connection_id) return v1Json({ ok: false, error: "owner_only" }, 403);
+  let body = {};
+  try { body = await request.json(); } catch (e) { body = {}; }
+  const result = await callSilo(env, auth, {
+    op: "tool",
+    tool: "fleet",
+    action: "set_notifications",
+    args: body && typeof body === "object" ? body : {},
+    owner_email: ownerEmail,
+  });
+  const payload = result.body || {};
+  if (!payload.ok) {
+    const code = payload.error || "failed";
+    const status = code === "owner_only" ? 403 : 400;
+    return v1Json({ ok: false, error: code, text: payload.text || "" }, status);
+  }
+  return v1Json({ ok: true, text: payload.text || "", data: payload.data || {} });
+}
+
+async function handleMcp(request, env, execCtx, shared, auth, loadLicense) {
   let message;
   try { message = await request.json(); } catch (e) {
     return rpc(null, null, { code: -32700, message: "Parse error" }, 400);
@@ -582,6 +657,7 @@ async function handleMcp(request, env, execCtx, shared, auth) {
       tool: normalized.tool,
       action: normalized.action,
       args: publicArgs(params.arguments),
+      owner_email: await ownerSignupEmail(env, shared, auth, loadLicense),
     });
     const payload = result.body || {};
     const text = payload.text || formatToolText({
@@ -610,6 +686,7 @@ async function callSilo(env, auth, body) {
     key_cleared: !auth.wrapped_data_key,
     dek_version: auth.dek_version || 1,
     connection_id: auth.connection_id || null,
+    owner_email: body.owner_email || "",
   });
   const id = env.LICENSE_SILO.idFromName(auth.license_id);
   const stub = env.LICENSE_SILO.get(id);

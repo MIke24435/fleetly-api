@@ -106,11 +106,14 @@ logged as `audit_chain_broken`.
 
 Sealed free-text metadata, same AES-GCM scheme as task content:
 `tasks.external_ref`, `tasks.required_tags`, `connections.account_label`,
-`connections.webhook_url`, `connections.schedule_json`,
+`connections.webhook_url`, `connections.webhook_secret`,
+`connections.notify_email`, `connections.schedule_json`,
 `connections.capability_tags`, `saved_reports.name`, `saved_queries.name`,
-`attachments.filename`, and the `report_style` setting. Status, timestamps,
-hashes, vendor, plan, and other enums stay plaintext. Report and query
-names are looked up by `name_hash`.
+`attachments.filename`, the `report_style` setting, and the
+`notify_fallback` setting. Status, timestamps, hashes, vendor, plan, and
+other enums stay plaintext. Report and query names are looked up by
+`name_hash`. `fleet.notifications` and `GET /api/v1/notifications` show
+masked alert settings. Only the owner can change them.
 
 Tests need Node 22 (`node:sqlite`). Run `npm test`.
 

@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 export const TABLES = new Set([
   "tasks",
@@ -17,6 +17,7 @@ export const TABLES = new Set([
   "connection_queue_attempts",
   "task_entries",
   "task_audit",
+  "notify_log",
 ]);
 
 const V1 = [
@@ -254,6 +255,22 @@ const V10 = [
   `CREATE INDEX idx_task_audit_task_no ON task_audit(task_no, created_at)`,
 ];
 
+// Per-AI completion alerts and a delivery log with no secrets or bodies.
+const V11 = [
+  `ALTER TABLE connections ADD COLUMN notify_method TEXT`,
+  `ALTER TABLE connections ADD COLUMN notify_email TEXT`,
+  `ALTER TABLE connections ADD COLUMN webhook_secret TEXT`,
+  `CREATE TABLE notify_log (
+    id TEXT PRIMARY KEY,
+    task_no INTEGER,
+    channel TEXT,
+    status TEXT,
+    error_code TEXT,
+    created_at TEXT
+  )`,
+  `CREATE INDEX idx_notify_log_created ON notify_log(created_at)`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
@@ -265,6 +282,7 @@ export const MIGRATIONS = [
   { version: 8, statements: V8 },
   { version: 9, statements: V9 },
   { version: 10, statements: V10 },
+  { version: 11, statements: V11 },
 ];
 
 export function ensureMeta(sql) {
