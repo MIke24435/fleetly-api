@@ -254,6 +254,15 @@ function userCteNames(sql) {
   return names;
 }
 
+export function historyScopedTableSql(table, cutoff) {
+  const name = String(table || "");
+  const cte = WINDOW_CTES.find(row => row.name === name);
+  if (!cte || !cutoff || !cte.cutoff) {
+    return { sql: "SELECT * FROM " + name, params: [] };
+  }
+  return { sql: cte.sql, params: [cutoff] };
+}
+
 export function applyHistoryWindow(sql, cutoff) {
   if (!cutoff) return { sql, params: [] };
   const names = new Set(userCteNames(sql));

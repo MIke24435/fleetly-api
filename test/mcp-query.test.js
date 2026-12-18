@@ -619,4 +619,110 @@ describe("mcp search, sql, and task writes", { concurrency: false }, () => {
       assert.equal(denied.text.includes("Ancient decrypt prompt"), false, statement);
     }
   });
+
+  it("does not decrypt Free out-of-window ciphertext replayed through query.sql", async () => {
+    async function agedLicense(key, record) {
+      const { env, silos } = await makeEnv();
+      const created = await register(env, key, record);
+      const { claudeKey } = await seedFleet(env, key);
+      const recent = await finishTask(env, key, claudeKey, "In window replay prompt", "In window replay result");
+      const old = await finishTask(env, key, claudeKey, "Out of window replay prompt XYZ", "Out of window replay result XYZ");
+      await mcp(env, key, "tasks", { action: "note", task_no: old, body: "Out of window note XYZ" });
+      await mcp(env, key, "tasks", {
+        action: "append",
+        task_no: old,
+        subject: "Old replay append",
+        content: "Out of window append XYZ",
+        ai: "Claude",
+      });
+      await mcp(env, key, "reports", { action: "save", name: "Old replay report", spec: "Out of window report XYZ" });
+      const sql = sqlOf(silos, created.license_id);
+      const oldIso = new Date(Date.now() - 45 * DAY).toISOString();
+      sql.run(`UPDATE tasks SET created_at = ? WHERE task_no = ?`, [oldIso, old]);
+      sql.run(`UPDATE saved_reports SET updated_at = ?`, [oldIso]);
+      return {
+        env,
+        key,
+        recent,
+        old,
+        requestCipher: String(sql.all("SELECT request FROM tasks WHERE task_no = ?", [old])[0].request),
+        resultCipher: String(sql.all("SELECT result_md FROM tasks WHERE task_no = ?", [old])[0].result_md),
+        noteCipher: String(sql.all("SELECT body_md FROM notes")[0].body_md),
+        entryCipher: String(sql.all("SELECT content FROM task_entries")[0].content),
+        reportCipher: String(sql.all("SELECT spec_md FROM saved_reports")[0].spec_md),
+        recentRequest: String(sql.all("SELECT request FROM tasks WHERE task_no = ?", [recent])[0].request),
+      };
+    }
+
+    const free = await agedLicense("FL-QRY10-FRE", { plan: "free", plan_tier: "free", plan_status: "free" });
+    const leakedExpr = await mcp(free.env, free.key, "query", {
+      action: "sql",
+      sql: "SELECT 'p=' || request FROM tasks WHERE task_no = " + free.old,
+    });
+    assert.equal(leakedExpr.isError, false, leakedExpr.text);
+    assert.equal(leakedExpr.text.includes("Out of window replay prompt XYZ"), false, leakedExpr.text);
+    assert.match(leakedExpr.text, /0 rows/);
+
+    const inWindow = await mcp(free.env, free.key, "query", {
+      action: "sql",
+      sql: "SELECT task_no, request, result_md FROM tasks WHERE task_no = " + free.recent,
+    });
+    assert.equal(inWindow.isError, false, inWindow.text);
+    assert.match(inWindow.text, /In window replay prompt/);
+    assert.match(inWindow.text, /In window replay result/);
+    assert.equal(inWindow.text.includes("enc:"), false, inWindow.text);
+
+    const recentReplay = await mcp(free.env, free.key, "query", {
+      action: "sql",
+      sql: "SELECT '" + free.recentRequest.replace(/'/g, "''") + "' AS c",
+    });
+    assert.equal(recentReplay.isError, false, recentReplay.text);
+    assert.match(recentReplay.text, /In window replay prompt/);
+
+    for (const [cipher, secret] of [
+      [free.requestCipher, "Out of window replay prompt XYZ"],
+      [free.resultCipher, "Out of window replay result XYZ"],
+      [free.noteCipher, "Out of window note XYZ"],
+      [free.entryCipher, "Out of window append XYZ"],
+      [free.reportCipher, "Out of window report XYZ"],
+    ]) {
+      assert.equal(cipher.startsWith("enc:"), true, cipher);
+      const replay = await mcp(free.env, free.key, "query", {
+        action: "sql",
+        sql: "SELECT '" + cipher.replace(/'/g, "''") + "' AS c",
+      });
+      assert.equal(replay.isError, false, replay.text);
+      assert.equal(replay.text.includes(secret), false, secret + " :: " + replay.text);
+      const tagged = await mcp(free.env, free.key, "query", {
+        action: "sql",
+        sql: "SELECT " + free.old + " AS task_no, '" + cipher.replace(/'/g, "''") + "' AS c",
+      });
+      assert.equal(tagged.isError, false, tagged.text);
+      assert.equal(tagged.text.includes(secret), false, secret + " tagged :: " + tagged.text);
+    }
+
+    for (const [key, record] of [
+      ["FL-QRY10-PREM", { plan: "premium", plan_tier: "premium", plan_status: "active", paid_tier: "premium" }],
+      ["FL-QRY10-TRIL", {
+        plan: "premium", plan_tier: "premium", plan_status: "trialing",
+        trial_started_at: new Date().toISOString(),
+        trial_ends_at: new Date(Date.now() + 10 * DAY).toISOString(),
+      }],
+    ]) {
+      const paid = await agedLicense(key, record);
+      const opened = await mcp(paid.env, paid.key, "query", {
+        action: "sql",
+        sql: "SELECT task_no, request, result_md FROM tasks WHERE task_no = " + paid.old,
+      });
+      assert.equal(opened.isError, false, key + " " + opened.text);
+      assert.match(opened.text, /Out of window replay prompt XYZ/, key);
+      assert.match(opened.text, /Out of window replay result XYZ/, key);
+      const replay = await mcp(paid.env, paid.key, "query", {
+        action: "sql",
+        sql: "SELECT '" + paid.requestCipher.replace(/'/g, "''") + "' AS c",
+      });
+      assert.equal(replay.isError, false, key + " " + replay.text);
+      assert.match(replay.text, /Out of window replay prompt XYZ/, key);
+    }
+  });
 });

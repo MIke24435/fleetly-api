@@ -22,6 +22,7 @@ import {
   assertReadOnlySql,
   discoverSchema,
   encodeSqlResult,
+  historyScopedTableSql,
   rowLimit,
   stripBlockedColumns,
   usesEncryptedTextSearch,
@@ -2947,22 +2948,7 @@ function quoteSqlIdent(name) {
   return '"' + String(name || "").replace(/"/g, '""') + '"';
 }
 
-function sqlRecordIds(ctx, row) {
-  const ids = [];
-  if (row.id) ids.push(String(row.id));
-  if (row.task_id) ids.push(String(row.task_id));
-  if (row.task_no != null) {
-    const task = ctx.sql.all(`SELECT id FROM tasks WHERE task_no = ?`, [row.task_no])[0];
-    if (task && task.id) ids.push(String(task.id));
-    const entries = ctx.sql.all(`SELECT id FROM task_entries WHERE task_no = ?`, [row.task_no]);
-    for (const entry of entries) ids.push(String(entry.id));
-    const notes = task ? ctx.sql.all(`SELECT id FROM notes WHERE task_id = ?`, [task.id]) : [];
-    for (const note of notes) ids.push(String(note.id));
-  }
-  return ids;
-}
-
-function sealedSqlIndex(ctx) {
+function sealedSqlIndex(ctx, cutoff) {
   const index = new Map();
   for (const table of QUERYABLE_TABLES) {
     let columns;
@@ -2973,10 +2959,12 @@ function sealedSqlIndex(ctx) {
     }
     if (!columns.includes("id")) continue;
     const readable = columns.filter(column => !BLOCKED_COLUMNS.has(String(column || "").toLowerCase()));
+    const scoped = historyScopedTableSql(table, cutoff);
     let stored;
     try {
       stored = ctx.sql.all(
-        "SELECT " + readable.map(quoteSqlIdent).join(", ") + " FROM " + quoteSqlIdent(table),
+        "SELECT " + readable.map(quoteSqlIdent).join(", ") + " FROM (" + scoped.sql + ") AS fleetly_idx",
+        scoped.params,
       );
     } catch (e) {
       continue;
@@ -3004,32 +2992,21 @@ async function openSqlCell(ctx, value, record) {
   }
 }
 
-async function decryptSqlRows(ctx, rows) {
+async function decryptSqlRows(ctx, rows, cutoff) {
   const pending = (rows || []).some(row =>
     Object.values(row || {}).some(value => value != null && String(value).startsWith("enc:")),
   );
-  const index = pending ? sealedSqlIndex(ctx) : null;
+  const index = pending ? sealedSqlIndex(ctx, cutoff) : null;
   const out = [];
   for (const row of rows || []) {
     const copy = {};
-    const ids = sqlRecordIds(ctx, row || {});
     for (const [column, value] of Object.entries(row || {})) {
       if (BLOCKED_COLUMNS.has(String(column || "").toLowerCase())) continue;
       if (value == null || !String(value).startsWith("enc:")) {
         copy[column] = value;
         continue;
       }
-      let opened = await openSqlCell(ctx, value, index && index.get(String(value)));
-      if (opened == null) {
-        for (const id of ids) {
-          for (const table of QUERYABLE_TABLES) {
-            opened = await openSqlCell(ctx, value, { table, id, column });
-            if (opened != null) break;
-          }
-          if (opened != null) break;
-        }
-      }
-      copy[column] = opened;
+      copy[column] = await openSqlCell(ctx, value, index && index.get(String(value)));
     }
     out.push(copy);
   }
@@ -3077,7 +3054,7 @@ async function performQuery(ctx, action, args) {
   const truncated = rows.length > limit;
   if (truncated) rows = rows.slice(0, limit);
   const stripped = stripBlockedColumns(rows);
-  const opened = await decryptSqlRows(ctx, stripped);
+  const opened = await decryptSqlRows(ctx, stripped, cutoff);
   try {
     encodeSqlResult(opened);
   } catch (err) {
