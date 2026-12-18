@@ -6,7 +6,7 @@ import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 8;
+export const SHARED_VERSION = 9;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 

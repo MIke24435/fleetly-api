@@ -19,6 +19,7 @@ import {
   discoverSchema,
   encodeSqlResult,
   rowLimit,
+  stripBlockedColumns,
   wrapLimitedSql,
 } from "./sql-read.js";
 
@@ -2646,7 +2647,7 @@ async function searchTasks(ctx, args) {
     matched.push(row);
   }
   const reportHits = [];
-  if (scope !== "prompt" && scope !== "result") {
+  if (ctx.actor.kind === "owner" && scope !== "prompt" && scope !== "result") {
     const reports = ctx.sql.all(`SELECT id, name, spec_md, updated_at FROM saved_reports ORDER BY updated_at DESC`);
     for (const report of reports) {
       if (cutoff && String(report.updated_at || "") < cutoff) continue;
@@ -2732,6 +2733,9 @@ async function bulkGetTasks(ctx, args) {
 }
 
 function callingAiName(ctx, args) {
+  if (ctx.actor && ctx.actor.kind === "connection") {
+    return clip(ctx.actor.vendor || "connection", 80);
+  }
   const named = args && (args.ai || args.assigned_ai || args.vendor || args.name);
   if (named && String(named).trim()) return clip(named, 80);
   if (ctx.actor && ctx.actor.vendor) return ctx.actor.vendor;
@@ -3020,7 +3024,7 @@ async function performQuery(ctx, action, args) {
   }
   const truncated = rows.length > limit;
   if (truncated) rows = rows.slice(0, limit);
-  const opened = await decryptSqlRows(ctx, rows);
+  const opened = stripBlockedColumns(await decryptSqlRows(ctx, rows));
   try {
     encodeSqlResult(opened);
   } catch (err) {

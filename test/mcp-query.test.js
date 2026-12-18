@@ -350,4 +350,83 @@ describe("mcp search, sql, and task writes", { concurrency: false }, () => {
     assert.match(shown.text, /### Extra analysis/);
     assert.match(shown.text, /Status: inbox/);
   });
+
+  it("rejects quoted identifier bypasses, pragma functions, recursive CTEs, and blob bombs", async () => {
+    const { env, silos } = await makeEnv();
+    const key = "FL-QRY05-SAFE";
+    const created = await register(env, key, { plan: "free", plan_tier: "free", plan_status: "free" });
+    const { claudeKey } = await seedFleet(env, key);
+    const recent = await finishTask(env, key, claudeKey, "Recent safe prompt", "Recent safe result");
+    const old = await finishTask(env, key, claudeKey, "Ancient safe prompt", "Ancient safe result");
+    const sql = sqlOf(silos, created.license_id);
+    sql.run(`UPDATE tasks SET created_at = ? WHERE task_no = ?`, [new Date(Date.now() - 40 * DAY).toISOString(), old]);
+
+    for (const statement of [
+      "SELECT * FROM \"settings\"",
+      "SELECT * FROM `sqlite_master`",
+      "SELECT \"request_hash\" FROM tasks",
+      "SELECT * FROM \"main\".tasks",
+      "SELECT * FROM main.tasks",
+      "SELECT * FROM pragma_table_info('settings')",
+      "SELECT * FROM pragma_database_list",
+      "WITH RECURSIVE n AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM n WHERE x < 5) SELECT x FROM n",
+      "SELECT zeroblob(1000000)",
+      "SELECT randomblob(1000000)",
+    ]) {
+      const denied = await mcp(env, key, "query", { action: "sql", sql: statement });
+      assert.equal(denied.isError, true, statement + " :: " + denied.text);
+      assert.equal(denied.text.includes("wrapped_data_key"), false, statement);
+    }
+
+    const windowed = await mcp(env, key, "query", { action: "sql", sql: "SELECT task_no FROM tasks ORDER BY task_no" });
+    assert.equal(windowed.isError, false, windowed.text);
+    assert.match(windowed.text, /task_no=1/);
+    assert.equal(/task_no=2\b/.test(windowed.text), false);
+
+    assert.throws(() => assertReadOnlySql("SELECT * FROM \"settings\""), SqlReadError);
+    assert.throws(() => assertReadOnlySql("SELECT * FROM \"main\".tasks"), SqlReadError);
+    assert.throws(() => assertReadOnlySql("SELECT * FROM pragma_table_info('settings')"), SqlReadError);
+    assert.equal(recent, 1);
+  });
+
+  it("strips blocked columns from SELECT * and keeps reports and append attribution owner-safe", async () => {
+    const { env, silos } = await makeEnv();
+    const key = "FL-QRY06-GATE";
+    const created = await register(env, key);
+    const { claudeKey, museKey } = await seedFleet(env, key);
+    const taskNo = await finishTask(env, key, museKey, "Gate prompt", "Gate result", { assigned_ai: "Muse" });
+    await mcp(env, key, "reports", { action: "save", name: "Owner only", spec: "Secret owner report phrase xyzzy." });
+
+    const connections = await mcp(env, key, "query", { action: "sql", sql: "SELECT * FROM connections" });
+    assert.equal(connections.isError, false, connections.text);
+    for (const leak of ["webhook_url", "schedule_json", "ping_token_hash", "request_hash", "name_hash", "result_r2_key", "wrapped_data_key"]) {
+      assert.equal(connections.text.includes(leak), false, leak);
+    }
+    const tasks = await mcp(env, key, "query", { action: "sql", sql: "SELECT * FROM tasks" });
+    assert.equal(tasks.isError, false, tasks.text);
+    assert.equal(tasks.text.includes("request_hash"), false);
+    assert.equal(tasks.text.includes("result_r2_key"), false);
+
+    const ownerSearch = await mcp(env, key, "tasks", { action: "search", query: "xyzzy" });
+    assert.match(ownerSearch.text, /Report · Owner only/);
+    const museSearch = await mcp(env, museKey, "tasks", { action: "search", query: "xyzzy" });
+    assert.equal(museSearch.text.includes("Report · Owner only"), false, museSearch.text);
+    assert.equal(museSearch.text.includes("xyzzy"), false, museSearch.text);
+    const museKb = await mcp(env, museKey, "kb", { action: "search", query: "xyzzy" });
+    assert.equal(museKb.text.includes("Report · Owner only"), false, museKb.text);
+
+    const spoof = await mcp(env, museKey, "tasks", {
+      action: "append",
+      task_no: taskNo,
+      subject: "Spoof attempt",
+      content: "Trying to look like Claude.",
+      ai: "Claude",
+    });
+    assert.equal(spoof.isError, false, spoof.text);
+    assert.match(spoof.text, /\*\*AI:\*\* Muse/);
+    assert.equal(spoof.text.includes("**AI:** Claude"), false);
+    const sql = sqlOf(silos, created.license_id);
+    const entry = sql.all("SELECT ai FROM task_entries WHERE subject = ?", ["Spoof attempt"])[0];
+    assert.equal(entry.ai, "Muse");
+  });
 });

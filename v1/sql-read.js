@@ -74,6 +74,27 @@ export class SqlReadError extends Error {
   }
 }
 
+function readQuoted(text, start, quote) {
+  let i = start;
+  let ident = "";
+  while (i < text.length) {
+    if (text[i] === quote) {
+      if (text[i + 1] === quote) {
+        ident += quote;
+        i += 2;
+        continue;
+      }
+      return { ident, next: i + 1 };
+    }
+    ident += text[i];
+    i += 1;
+  }
+  return { ident, next: i };
+}
+
+// Strip comments and single-quoted string literals. Quoted identifiers are
+// unwrapped so "settings", `sqlite_master`, and [main].tasks stay visible
+// to the later safety checks.
 export function stripSqlNoise(sql) {
   const text = String(sql || "");
   let out = "";
@@ -94,18 +115,35 @@ export function stripSqlNoise(sql) {
       out += " ";
       continue;
     }
-    if (ch === "'" || ch === "\"" || ch === "`") {
-      const quote = ch;
+    if (ch === "'") {
+      const read = readQuoted(text, i + 1, "'");
       out += " ";
+      i = read.next;
+      continue;
+    }
+    if (ch === "\"" || ch === "`") {
+      const read = readQuoted(text, i + 1, ch);
+      out += read.ident;
+      i = read.next;
+      continue;
+    }
+    if (ch === "[") {
       i += 1;
+      let ident = "";
       while (i < text.length) {
-        if (text[i] === quote) {
-          if (text[i + 1] === quote) { i += 2; continue; }
+        if (text[i] === "]") {
+          if (text[i + 1] === "]") {
+            ident += "]";
+            i += 2;
+            continue;
+          }
           i += 1;
           break;
         }
+        ident += text[i];
         i += 1;
       }
+      out += ident;
       continue;
     }
     out += ch;
@@ -136,19 +174,28 @@ export function assertReadOnlySql(sql) {
   if (start !== "SELECT" && start !== "WITH") {
     throw new SqlReadError("sql_readonly", "Only a single SELECT or WITH query is allowed.");
   }
+  if (/\brecursive\b/i.test(withoutTrailing)) {
+    throw new SqlReadError("sql_forbidden", "RECURSIVE queries are not allowed.");
+  }
+  if (/\b(zeroblob|randomblob)\s*\(/i.test(withoutTrailing)) {
+    throw new SqlReadError("sql_forbidden", "Blob allocation functions are not allowed.");
+  }
   for (const word of FORBIDDEN_WORDS) {
     if (hasWord(withoutTrailing, word)) {
       throw new SqlReadError("sql_readonly", "Only a single SELECT or WITH query is allowed.");
     }
   }
+  if (/\bpragma_/i.test(withoutTrailing)) {
+    throw new SqlReadError("sql_forbidden", "PRAGMA functions are not queryable.");
+  }
   if (/\bREPLACE\s+INTO\b/i.test(withoutTrailing) || /^REPLACE\b/i.test(withoutTrailing)) {
     throw new SqlReadError("sql_readonly", "Only a single SELECT or WITH query is allowed.");
   }
-  if (/\bmain\s*\./i.test(withoutTrailing) || /\btemp\s*\./i.test(withoutTrailing)) {
+  if (/\b(main|temp)\s*\./i.test(withoutTrailing) || /\b[A-Za-z_][A-Za-z0-9_]*\s*\.\s*(tasks|entries|settings|sqlite_)/i.test(withoutTrailing)) {
     throw new SqlReadError("sql_forbidden", "Qualify tables without a schema prefix.");
   }
   for (const table of BLOCKED_TABLES) {
-    if (hasWord(withoutTrailing, table) || new RegExp("\\bsqlite_", "i").test(withoutTrailing)) {
+    if (hasWord(withoutTrailing, table) || /\bsqlite_/i.test(withoutTrailing)) {
       throw new SqlReadError("sql_forbidden", "That table is not queryable.");
     }
   }
@@ -193,19 +240,24 @@ export function applyHistoryWindow(sql, cutoff) {
   const ctes = WINDOW_CTES.map(cte => cte.name + " AS (" + cte.sql + ")");
   const params = WINDOW_CTES.filter(cte => cte.cutoff).map(() => cutoff);
   const trimmed = String(sql || "").trim();
-  if (/^WITH\s+RECURSIVE\b/i.test(trimmed)) {
-    return {
-      sql: "WITH RECURSIVE " + ctes.join(", ") + ", " + trimmed.replace(/^WITH\s+RECURSIVE\s+/i, ""),
-      params,
-    };
-  }
-  if (/^WITH\b/i.test(trimmed)) {
+  if (/^WITH\b/i.test(stripSqlNoise(trimmed))) {
     return {
       sql: "WITH " + ctes.join(", ") + ", " + trimmed.replace(/^WITH\s+/i, ""),
       params,
     };
   }
   return { sql: "WITH " + ctes.join(", ") + " " + trimmed, params };
+}
+
+export function stripBlockedColumns(rows) {
+  return (rows || []).map(row => {
+    const copy = {};
+    for (const [key, value] of Object.entries(row || {})) {
+      if (BLOCKED_COLUMNS.has(String(key || "").toLowerCase())) continue;
+      copy[key] = value;
+    }
+    return copy;
+  });
 }
 
 export function discoverSchema(sql) {
