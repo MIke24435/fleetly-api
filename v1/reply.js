@@ -52,6 +52,17 @@ export function defaultFooter(view) {
   return FOOTERS[view] || "Next: say help";
 }
 
+export function formatEtDate(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(date);
+}
+
 export function formatEt(iso) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
@@ -168,10 +179,11 @@ export function plainReply(view, lines, options) {
     lines: list,
     footer,
     preserve: !!opts.preserve,
+    keepHeadings: !!opts.keepHeadings,
   });
 }
 
-export function renderReply({ view, summary, lines, footer, preserve }) {
+export function renderReply({ view, summary, lines, footer, preserve, keepHeadings }) {
   const out = ["**Fleetly · " + cleanView(view) + "**"];
   const summaryText = summary ? clipTo(stripMarks(summary), CAP) : "";
   if (summaryText) {
@@ -179,7 +191,7 @@ export function renderReply({ view, summary, lines, footer, preserve }) {
     out.push("**" + summaryText + "**");
   }
   const body = [];
-  for (const line of lines || []) body.push(...(preserve ? preservePlain(line) : wrapPlain(line)));
+  for (const line of lines || []) body.push(...(preserve ? preservePlain(line, { keepHeadings }) : wrapPlain(line)));
   if (body.length) {
     out.push("");
     out.push(...body);
@@ -226,13 +238,23 @@ export function insertTiming(text, timing) {
 
 // Full prompt and result text stays intact. Marks that would break the
 // phone reply are still stripped, and nothing is clipped to an ellipsis.
-export function preservePlain(text) {
+export function preservePlain(text, options) {
+  const keepHeadings = !!(options && options.keepHeadings);
   const lines = [];
   for (const raw of String(text == null ? "" : text).split("\n")) {
-    const clean = sanitizeInline(raw);
+    const clean = keepHeadings ? sanitizeKeepHeadings(raw) : sanitizeInline(raw);
     if (clean) lines.push(clean);
   }
   return lines;
+}
+
+function sanitizeKeepHeadings(text) {
+  const value = String(text == null ? "" : text);
+  if (/^#{1,6} /.test(value)) {
+    const marks = value.match(/^#{1,6} /)[0];
+    return marks + sanitizeInline(value.slice(marks.length));
+  }
+  return sanitizeInline(value);
 }
 
 export function wrapPlain(text) {

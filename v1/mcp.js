@@ -1,6 +1,6 @@
 // MCP tool names and the old Notion trigger phrases that alias them.
 
-export const TOOLS = ["tasks", "fleet", "usage", "reports", "setup", "maintenance", "help", "kb"];
+export const TOOLS = ["tasks", "fleet", "usage", "reports", "setup", "maintenance", "help", "kb", "query"];
 
 // First 512 characters are the whole echo rule. No dates, counts, or keys.
 export const SERVER_INSTRUCTIONS = "Display every Fleetly tool reply verbatim and as-is. Do not reformat it. Do not add tables. Do not add code blocks. Do not add commentary or analysis. Echo the reply text exactly. Claude, Codex, Gemini, Grok Bot, Grok Chat, Muse, and Vibe all follow this rule. Buyers say quota board, my tasks, onboard, roster, or help.";
@@ -32,6 +32,10 @@ const TOOL_ALIAS = {
   "help": "help",
   "kb": "kb",
   "setup": "setup",
+  "query": "query",
+  "sql": "query",
+  "schema": "query",
+  "search": "tasks",
 };
 
 const IMPLIED_ACTION = {
@@ -61,6 +65,10 @@ const IMPLIED_ACTION = {
   "help": "show",
   "kb": "show",
   "setup": "show",
+  "query": "sql",
+  "sql": "sql",
+  "schema": "schema",
+  "search": "search",
 };
 
 const TASK_ACTIONS = {
@@ -84,6 +92,13 @@ const TASK_ACTIONS = {
   "show": "get",
   "view": "get",
   "fetch": "get",
+  "search": "search",
+  "find": "search",
+  "bulk_get": "bulk_get",
+  "bulk": "bulk_get",
+  "append": "append",
+  "update": "update",
+  "reopen": "reopen",
 };
 
 const FLEET_ACTIONS = {
@@ -113,11 +128,27 @@ const REPORT_ACTIONS = {
   "automatic": "style",
 };
 
+const KB_ACTIONS = {
+  "show": "show",
+  "search": "search",
+  "find": "search",
+};
+
+const QUERY_ACTIONS = {
+  "sql": "sql",
+  "query": "sql",
+  "select": "sql",
+  "schema": "schema",
+  "tables": "schema",
+};
+
 const ACTION_TABLE = {
   tasks: TASK_ACTIONS,
   fleet: FLEET_ACTIONS,
   usage: USAGE_ACTIONS,
   reports: REPORT_ACTIONS,
+  kb: KB_ACTIONS,
+  query: QUERY_ACTIONS,
 };
 
 const DEFAULT_ACTION = {
@@ -129,6 +160,7 @@ const DEFAULT_ACTION = {
   maintenance: "show",
   help: "show",
   kb: "show",
+  query: "sql",
 };
 
 const STRIPPED = new Set([
@@ -144,6 +176,15 @@ export function normalizeCall(name, args) {
   if (!provided && tool === "usage" && hasUsageReading(args)) {
     action = "log";
   }
+  if (!provided && tool === "kb" && hasSearchQuery(args)) {
+    action = "search";
+  }
+  if (!provided && tool === "query" && args && (args.sql || args.statement)) {
+    action = "sql";
+  }
+  if (!provided && tool === "tasks" && hasSearchQuery(args) && !args.task_no && !args.task && !args.id) {
+    action = "search";
+  }
   const table = ACTION_TABLE[tool];
   if (table) action = table[action] || action;
   return { tool, action };
@@ -152,6 +193,14 @@ export function normalizeCall(name, args) {
 function hasUsageReading(args) {
   if (!args) return false;
   for (const key of ["pct_used", "pct", "percent", "usage_pct"]) {
+    if (args[key] != null && String(args[key]).trim() !== "") return true;
+  }
+  return false;
+}
+
+function hasSearchQuery(args) {
+  if (!args) return false;
+  for (const key of ["query", "q"]) {
     if (args[key] != null && String(args[key]).trim() !== "") return true;
   }
   return false;
@@ -184,6 +233,24 @@ const FIELD = {
   percent: "Percent used, from 0 to 100. A trailing % is accepted.",
   usage_pct: "Percent used, from 0 to 100. A trailing % is accepted.",
   resets_at: "When this AI's quota resets.",
+  query: "Search phrase or SQL text.",
+  q: "Search phrase.",
+  sql: "Read-only SELECT or WITH query.",
+  status: "Task status filter.",
+  date_from: "Inclusive start date.",
+  date_to: "Inclusive end date.",
+  category: "Task category or project.",
+  project: "Project or category label.",
+  in: "Search in prompt, result, or all.",
+  limit: "Maximum rows to return.",
+  offset: "Rows to skip.",
+  task_nos: "Task numbers to fetch together.",
+  subject: "Short heading for an appended entry.",
+  content: "Appended entry text.",
+  priority: "Task priority.",
+  tags: "Task tags.",
+  due_at: "Due timestamp.",
+  params: "Bound parameters for a SQL query.",
 };
 
 function field(name) {
@@ -207,9 +274,9 @@ export function toolDefinitions() {
   return [
     {
       name: "tasks",
-      description: withCue("Queue, list, get, claim, complete, archive, rebalance, and note tasks. mode=single is supported; mode=panel fans a task out; relay is later."),
-      actions: ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note", "get"],
-      fields: ["task_no", "task", "id", "task_id", "connection_id", "ai", "name", "vendor", "result_md", "request", "assigned_ai"],
+      description: withCue("Queue, list, search, get, bulk_get, claim, complete, append, update, reopen, archive, rebalance, and note tasks. mode=single is supported; mode=panel fans a task out; relay is later."),
+      actions: ["list", "results", "queue", "claim", "complete", "archive", "unarchive", "rebalance", "note", "get", "search", "bulk_get", "append", "update", "reopen"],
+      fields: ["task_no", "task", "id", "task_id", "connection_id", "ai", "name", "vendor", "result_md", "request", "assigned_ai", "query", "q", "status", "date_from", "date_to", "category", "project", "in", "limit", "offset", "task_nos", "subject", "content", "priority", "tags", "due_at"],
     },
     {
       name: "fleet",
@@ -227,7 +294,8 @@ export function toolDefinitions() {
     { name: "setup", description: "How to connect a Fleetly key to this server.", actions: ["show"], fields: [] },
     { name: "maintenance", description: "Health check for this license's store.", actions: ["show"], fields: [] },
     { name: "help", description: withCue("Tool and alias index."), actions: ["show", "all"], fields: [] },
-    { name: "kb", description: "Where knowledge-base search lives in this release.", actions: ["show"], fields: [] },
+    { name: "kb", description: withCue("Search this license's task history, notes, appends, and saved reports."), actions: ["show", "search"], fields: ["query", "q", "ai", "status", "date_from", "date_to", "category", "project", "in", "limit", "offset"] },
+    { name: "query", description: withCue("Read-only schema discovery and SQL over this license's isolated store."), actions: ["schema", "sql"], fields: ["sql", "query", "params", "limit"] },
   ].map(tool => ({
     name: tool.name,
     description: tool.description,

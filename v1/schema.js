@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 export const TABLES = new Set([
   "tasks",
@@ -15,6 +15,8 @@ export const TABLES = new Set([
   "attachments",
   "settings",
   "connection_queue_attempts",
+  "task_entries",
+  "task_audit",
 ]);
 
 const V1 = [
@@ -220,6 +222,38 @@ const V9 = [
      AND parent_task_id IS NOT NULL`,
 ];
 
+// Follow-up appends, field-update audit, and mutable task labels.
+// Original result_md stays on the task row; appends live in task_entries.
+const V10 = [
+  `ALTER TABLE tasks ADD COLUMN priority TEXT`,
+  `ALTER TABLE tasks ADD COLUMN project TEXT`,
+  `ALTER TABLE tasks ADD COLUMN tags TEXT`,
+  `ALTER TABLE tasks ADD COLUMN due_at TEXT`,
+  `ALTER TABLE tasks ADD COLUMN updated_at TEXT`,
+  `ALTER TABLE tasks ADD COLUMN completed_by TEXT`,
+  `CREATE TABLE task_entries (
+    id TEXT PRIMARY KEY,
+    task_id TEXT,
+    task_no INTEGER NOT NULL,
+    subject TEXT,
+    ai TEXT,
+    content TEXT,
+    created_at TEXT
+  )`,
+  `CREATE INDEX idx_task_entries_task_no ON task_entries(task_no, created_at)`,
+  `CREATE INDEX idx_task_entries_ai ON task_entries(ai, created_at)`,
+  `CREATE TABLE task_audit (
+    id TEXT PRIMARY KEY,
+    task_id TEXT,
+    task_no INTEGER,
+    action TEXT,
+    actor TEXT,
+    detail TEXT,
+    created_at TEXT
+  )`,
+  `CREATE INDEX idx_task_audit_task_no ON task_audit(task_no, created_at)`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
@@ -230,6 +264,7 @@ export const MIGRATIONS = [
   { version: 7, statements: V7 },
   { version: 8, statements: V8 },
   { version: 9, statements: V9 },
+  { version: 10, statements: V10 },
 ];
 
 export function ensureMeta(sql) {

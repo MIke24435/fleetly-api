@@ -1,0 +1,242 @@
+// Read-only SQL for one license Durable Object. User statements never write,
+// never touch secrets, and never see sqlite_* internals.
+
+export const SQL_DEFAULT_ROWS = 200;
+export const SQL_MAX_ROWS = 500;
+export const SQL_MAX_BYTES = 180000;
+
+export const QUERYABLE_TABLES = [
+  "tasks",
+  "entries",
+  "task_entries",
+  "task_audit",
+  "connections",
+  "usage_snapshots",
+  "notes",
+  "saved_reports",
+  "saved_queries",
+  "attachments",
+  "connection_queue_attempts",
+];
+
+const QUERYABLE_SET = new Set(QUERYABLE_TABLES);
+
+export const BLOCKED_TABLES = new Set([
+  "settings",
+  "content_hash_meta",
+  "schema_version",
+  "migration_log",
+  "sqlite_master",
+  "sqlite_schema",
+  "sqlite_temp_master",
+  "sqlite_temp_schema",
+  "sqlite_sequence",
+]);
+
+export const BLOCKED_COLUMNS = new Set([
+  "request_hash",
+  "name_hash",
+  "result_r2_key",
+  "r2_key",
+  "webhook_url",
+  "schedule_json",
+  "ping_token_hash",
+  "wrapped_data_key",
+  "key_hash",
+  "token",
+]);
+
+const FORBIDDEN_WORDS = [
+  "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "ATTACH", "DETACH",
+  "PRAGMA", "VACUUM", "REINDEX", "BEGIN", "COMMIT", "ROLLBACK", "GRANT",
+  "REVOKE", "TRUNCATE", "ANALYZE", "SAVEPOINT", "RELEASE",
+];
+
+const WINDOW_CTES = [
+  { name: "tasks", sql: "SELECT * FROM main.tasks WHERE created_at >= ?", cutoff: true },
+  { name: "entries", sql: "SELECT e.* FROM main.entries e INNER JOIN main.tasks t ON t.id = e.task_id WHERE t.created_at >= ?", cutoff: true },
+  { name: "notes", sql: "SELECT n.* FROM main.notes n INNER JOIN main.tasks t ON t.id = n.task_id WHERE t.created_at >= ?", cutoff: true },
+  { name: "attachments", sql: "SELECT a.* FROM main.attachments a INNER JOIN main.tasks t ON t.id = a.task_id WHERE t.created_at >= ?", cutoff: true },
+  { name: "task_entries", sql: "SELECT te.* FROM main.task_entries te INNER JOIN main.tasks t ON t.id = te.task_id WHERE t.created_at >= ?", cutoff: true },
+  { name: "task_audit", sql: "SELECT ta.* FROM main.task_audit ta INNER JOIN main.tasks t ON t.id = ta.task_id WHERE t.created_at >= ?", cutoff: true },
+  { name: "usage_snapshots", sql: "SELECT * FROM main.usage_snapshots WHERE as_of >= ?", cutoff: true },
+  { name: "saved_reports", sql: "SELECT * FROM main.saved_reports WHERE updated_at >= ?", cutoff: true },
+  { name: "saved_queries", sql: "SELECT * FROM main.saved_queries WHERE updated_at >= ?", cutoff: true },
+  { name: "connections", sql: "SELECT * FROM main.connections", cutoff: false },
+  { name: "connection_queue_attempts", sql: "SELECT * FROM main.connection_queue_attempts WHERE created_at >= ?", cutoff: true },
+];
+
+export class SqlReadError extends Error {
+  constructor(code, message) {
+    super(message || code);
+    this.name = "SqlReadError";
+    this.code = code;
+  }
+}
+
+export function stripSqlNoise(sql) {
+  const text = String(sql || "");
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "'" || ch === "\"" || ch === "`") {
+      const quote = ch;
+      out += " ";
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === quote) {
+          if (text[i + 1] === quote) { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function firstKeyword(stripped) {
+  const match = String(stripped || "").trim().match(/^([A-Za-z]+)/);
+  return match ? match[1].toUpperCase() : "";
+}
+
+function hasWord(stripped, word) {
+  return new RegExp("\\b" + word + "\\b", "i").test(stripped);
+}
+
+export function assertReadOnlySql(sql) {
+  const raw = String(sql || "").trim();
+  if (!raw) throw new SqlReadError("sql_required", "A SELECT or WITH query is required.");
+  const stripped = stripSqlNoise(raw).trim();
+  if (!stripped) throw new SqlReadError("sql_required", "A SELECT or WITH query is required.");
+  const withoutTrailing = stripped.replace(/;+\s*$/, "").trim();
+  if (withoutTrailing.includes(";")) {
+    throw new SqlReadError("sql_multi", "Only one statement is allowed. Remove extra semicolons.");
+  }
+  const start = firstKeyword(withoutTrailing);
+  if (start !== "SELECT" && start !== "WITH") {
+    throw new SqlReadError("sql_readonly", "Only a single SELECT or WITH query is allowed.");
+  }
+  for (const word of FORBIDDEN_WORDS) {
+    if (hasWord(withoutTrailing, word)) {
+      throw new SqlReadError("sql_readonly", "Only a single SELECT or WITH query is allowed.");
+    }
+  }
+  if (/\bREPLACE\s+INTO\b/i.test(withoutTrailing) || /^REPLACE\b/i.test(withoutTrailing)) {
+    throw new SqlReadError("sql_readonly", "Only a single SELECT or WITH query is allowed.");
+  }
+  if (/\bmain\s*\./i.test(withoutTrailing) || /\btemp\s*\./i.test(withoutTrailing)) {
+    throw new SqlReadError("sql_forbidden", "Qualify tables without a schema prefix.");
+  }
+  for (const table of BLOCKED_TABLES) {
+    if (hasWord(withoutTrailing, table) || new RegExp("\\bsqlite_", "i").test(withoutTrailing)) {
+      throw new SqlReadError("sql_forbidden", "That table is not queryable.");
+    }
+  }
+  for (const column of BLOCKED_COLUMNS) {
+    if (hasWord(withoutTrailing, column)) {
+      throw new SqlReadError("sql_forbidden", "That column is not queryable.");
+    }
+  }
+  return raw.replace(/;+\s*$/, "").trim();
+}
+
+export function rowLimit(value) {
+  if (value == null || value === "") return SQL_DEFAULT_ROWS;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) return SQL_DEFAULT_ROWS;
+  return Math.min(n, SQL_MAX_ROWS);
+}
+
+export function wrapLimitedSql(sql, limit) {
+  return "SELECT * FROM (" + sql + ") AS fleetly_q LIMIT " + (Number(limit) + 1);
+}
+
+function userCteNames(sql) {
+  const stripped = stripSqlNoise(sql).trim();
+  if (!/^WITH\b/i.test(stripped)) return [];
+  const names = [];
+  const body = stripped.replace(/^WITH\s+(RECURSIVE\s+)?/i, "");
+  const re = /(?:^|,)\s*([A-Za-z_][A-Za-z0-9_]*)\s+AS\s*\(/gi;
+  let match;
+  while ((match = re.exec(body))) names.push(match[1].toLowerCase());
+  return names;
+}
+
+export function applyHistoryWindow(sql, cutoff) {
+  if (!cutoff) return { sql, params: [] };
+  const names = new Set(userCteNames(sql));
+  for (const cte of WINDOW_CTES) {
+    if (names.has(cte.name)) {
+      throw new SqlReadError("sql_forbidden", "WITH cannot redefine " + cte.name + " on this plan.");
+    }
+  }
+  const ctes = WINDOW_CTES.map(cte => cte.name + " AS (" + cte.sql + ")");
+  const params = WINDOW_CTES.filter(cte => cte.cutoff).map(() => cutoff);
+  const trimmed = String(sql || "").trim();
+  if (/^WITH\s+RECURSIVE\b/i.test(trimmed)) {
+    return {
+      sql: "WITH RECURSIVE " + ctes.join(", ") + ", " + trimmed.replace(/^WITH\s+RECURSIVE\s+/i, ""),
+      params,
+    };
+  }
+  if (/^WITH\b/i.test(trimmed)) {
+    return {
+      sql: "WITH " + ctes.join(", ") + ", " + trimmed.replace(/^WITH\s+/i, ""),
+      params,
+    };
+  }
+  return { sql: "WITH " + ctes.join(", ") + " " + trimmed, params };
+}
+
+export function discoverSchema(sql) {
+  const tables = [];
+  for (const name of QUERYABLE_TABLES) {
+    let info = [];
+    try {
+      info = sql.all(`PRAGMA table_info(${name})`);
+    } catch (e) {
+      continue;
+    }
+    if (!info.length) continue;
+    const columns = info
+      .filter(col => !BLOCKED_COLUMNS.has(String(col.name || "").toLowerCase()))
+      .map(col => ({ name: col.name, type: col.type || "" }));
+    tables.push({ name, columns });
+  }
+  return tables;
+}
+
+export function encodeSqlResult(rows) {
+  const text = JSON.stringify(rows);
+  if (text.length > SQL_MAX_BYTES) {
+    throw new SqlReadError(
+      "sql_too_large",
+      "That query returned too much data. Add LIMIT or select fewer columns.",
+    );
+  }
+  return text;
+}
+
+export function isQueryableTable(name) {
+  return QUERYABLE_SET.has(String(name || ""));
+}
