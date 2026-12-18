@@ -6,7 +6,7 @@ import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 6;
+export const SHARED_VERSION = 7;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -198,6 +198,11 @@ export async function migrateShared(db, auditKey) {
     `ALTER TABLE licenses ADD COLUMN current_key_hash TEXT`,
     `ALTER TABLE licenses ADD COLUMN revoke_epoch INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE licenses ADD COLUMN oauth_epoch INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE licenses ADD COLUMN email TEXT`,
+    `ALTER TABLE licenses ADD COLUMN canonical_email TEXT`,
+    `ALTER TABLE licenses ADD COLUMN signup_ip_hash TEXT`,
+    `ALTER TABLE licenses ADD COLUMN signup_ua_hash TEXT`,
+    `ALTER TABLE licenses ADD COLUMN abuse_flag TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN seq INTEGER`,
     `ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`,
@@ -211,6 +216,10 @@ export async function migrateShared(db, auditKey) {
     }
   }
   await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_connections_ping_token ON connections(ping_token_hash)`);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_email ON licenses(email)`);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_canonical_email ON licenses(canonical_email)`);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_signup_ip_hash ON licenses(signup_ip_hash)`);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_abuse_flag ON licenses(abuse_flag)`);
   for (const row of featureInserts("template", TEMPLATE_FEATURES)) {
     await db.run(row.sql, row.params);
   }
@@ -423,8 +432,9 @@ export function createShared(db, options) {
           id, plan_tier, updates_until, channel, addons_json, notify_prefs_json,
           status, internal, wrapped_data_key, kek_version, dek_version, created_at,
           trial_started_at, trial_ends_at, plan_status, downgraded_at, paid_tier,
-          stripe_price_id, legacy_plan, trial_notice_sent
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          stripe_price_id, legacy_plan, trial_notice_sent,
+          email, canonical_email, signup_ip_hash, signup_ua_hash, abuse_flag
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           row.id, row.plan_tier, row.updates_until || null, row.channel,
           row.addons_json || "{}", row.notify_prefs_json || "{}",
@@ -433,6 +443,8 @@ export function createShared(db, options) {
           row.trial_started_at || null, row.trial_ends_at || null, row.plan_status || null,
           row.downgraded_at || null, row.paid_tier || null, row.stripe_price_id || null,
           row.legacy_plan || null, row.trial_notice_sent || null,
+          row.email || null, row.canonical_email || null, row.signup_ip_hash || null,
+          row.signup_ua_hash || null, row.abuse_flag || null,
         ],
       );
     },
@@ -710,6 +722,79 @@ export function createShared(db, options) {
         [licenseId],
       );
       return rows[0] || null;
+    },
+
+    async stampSignupIdentity(licenseId, identity) {
+      const snap = identity || {};
+      await db.run(
+        `UPDATE licenses SET
+          email = COALESCE(email, ?),
+          canonical_email = COALESCE(canonical_email, ?),
+          signup_ip_hash = COALESCE(signup_ip_hash, ?),
+          signup_ua_hash = COALESCE(signup_ua_hash, ?)
+         WHERE id = ?`,
+        [
+          snap.email || null,
+          snap.canonical_email || null,
+          snap.signup_ip_hash || null,
+          snap.signup_ua_hash || null,
+          licenseId,
+        ],
+      );
+    },
+
+    async findLicenseBySignupEmail(email, canonical) {
+      const rows = await db.all(
+        `SELECT id, email, canonical_email, status, plan_status, created_at,
+                trial_ends_at, downgraded_at, signup_ip_hash, abuse_flag, current_key_hash
+         FROM licenses
+         WHERE (email IS NOT NULL AND email = ?)
+            OR (canonical_email IS NOT NULL AND canonical_email = ?)
+            OR (email IS NOT NULL AND email = ?)
+            OR (canonical_email IS NOT NULL AND canonical_email = ?)
+         ORDER BY created_at ASC
+         LIMIT 1`,
+        [email || "", canonical || "", canonical || "", email || ""],
+      );
+      return rows[0] || null;
+    },
+
+    async listLicensesByIpHash(ipHash) {
+      if (!ipHash) return [];
+      return db.all(
+        `SELECT id, email, canonical_email, status, plan_status, created_at,
+                trial_started_at, trial_ends_at, downgraded_at, signup_ip_hash, abuse_flag
+         FROM licenses
+         WHERE signup_ip_hash = ?
+         ORDER BY created_at ASC`,
+        [ipHash],
+      );
+    },
+
+    async setAbuseFlag(licenseId, flag) {
+      if (!licenseId || !flag) return;
+      await db.run(
+        `UPDATE licenses SET abuse_flag = ? WHERE id = ? AND (abuse_flag IS NULL OR abuse_flag = '')`,
+        [flag, licenseId],
+      );
+    },
+
+    async listAbuseFlags() {
+      return db.all(
+        `SELECT id, email, canonical_email, abuse_flag, plan_status, created_at, signup_ip_hash
+         FROM licenses
+         WHERE abuse_flag IS NOT NULL AND abuse_flag != ''
+         ORDER BY created_at ASC`,
+      );
+    },
+
+    async countLicensesByIpHash(ipHash) {
+      if (!ipHash) return 0;
+      const rows = await db.all(
+        `SELECT COUNT(*) AS n FROM licenses WHERE signup_ip_hash = ?`,
+        [ipHash],
+      );
+      return Number(rows[0] && rows[0].n || 0);
     },
 
     async pingHashFor(licenseId, connectionId) {
