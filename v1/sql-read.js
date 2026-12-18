@@ -46,6 +46,31 @@ export const BLOCKED_COLUMNS = new Set([
   "token",
 ]);
 
+// Free-text columns sealed with the license enc: envelope. Keyword operators
+// cannot match the ciphertext, so search belongs on tasks.search / kb.
+export const ENCRYPTED_TEXT_COLUMNS = new Set([
+  "request",
+  "prompt",
+  "result_md",
+  "body_md",
+  "content",
+  "report_md",
+  "spec_md",
+  "notes",
+  "name",
+  "definition",
+  "filename",
+  "account_label",
+  "capability_tags",
+  "external_ref",
+  "required_tags",
+  "style",
+]);
+
+export const QUERY_TEXT_NOTE = "Text columns (prompts, results, notes, entries) are encrypted at rest: `query.sql` returns them decrypted in SELECT output, while keyword/full-text search over text columns should use `tasks.search` or `kb` search.";
+
+export const QUERY_TEXT_SEARCH_HINT = "Keyword matching on encrypted text should use tasks.search or kb search.";
+
 const FORBIDDEN_WORDS = [
   "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "ATTACH", "DETACH",
   "PRAGMA", "VACUUM", "REINDEX", "BEGIN", "COMMIT", "ROLLBACK", "GRANT",
@@ -229,6 +254,15 @@ function userCteNames(sql) {
   return names;
 }
 
+export function historyScopedTableSql(table, cutoff) {
+  const name = String(table || "");
+  const cte = WINDOW_CTES.find(row => row.name === name);
+  if (!cte || !cutoff || !cte.cutoff) {
+    return { sql: "SELECT * FROM " + name, params: [] };
+  }
+  return { sql: cte.sql, params: [cutoff] };
+}
+
 export function applyHistoryWindow(sql, cutoff) {
   if (!cutoff) return { sql, params: [] };
   const names = new Set(userCteNames(sql));
@@ -287,6 +321,15 @@ export function encodeSqlResult(rows) {
     );
   }
   return text;
+}
+
+export function usesEncryptedTextSearch(sql) {
+  const stripped = stripSqlNoise(sql);
+  if (!/\b(LIKE|INSTR|GLOB)\b/i.test(stripped)) return false;
+  for (const column of ENCRYPTED_TEXT_COLUMNS) {
+    if (hasWord(stripped, column)) return true;
+  }
+  return false;
 }
 
 export function isQueryableTable(name) {

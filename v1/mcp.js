@@ -295,7 +295,7 @@ export function toolDefinitions() {
     { name: "maintenance", description: "Health check for this license's store.", actions: ["show"], fields: [] },
     { name: "help", description: withCue("Tool and alias index."), actions: ["show", "all"], fields: [] },
     { name: "kb", description: withCue("Search this license's task history, notes, appends, and saved reports."), actions: ["show", "search"], fields: ["query", "q", "ai", "status", "date_from", "date_to", "category", "project", "in", "limit", "offset"] },
-    { name: "query", description: withCue("Read-only schema discovery and SQL over this license's isolated store."), actions: ["schema", "sql"], fields: ["sql", "query", "params", "limit"] },
+    { name: "query", description: withCue("Read-only schema discovery and SQL over this license's isolated store. Text columns (prompts, results, notes, entries) are encrypted at rest: `query.sql` returns them decrypted in SELECT output, while keyword/full-text search over text columns should use `tasks.search` or `kb` search."), actions: ["schema", "sql"], fields: ["sql", "query", "params", "limit"] },
   ].map(tool => ({
     name: tool.name,
     description: tool.description,
