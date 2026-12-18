@@ -34,6 +34,7 @@ import {
 import { isPingToken, issuePingToken, pingRateLimited } from "./ping.js";
 import { buildMetric } from "./metrics.js";
 import { purgeOauthResidue } from "./oauth.js";
+import { billingDrift, billingSnapshot } from "./plans.js";
 
 const OAUTH_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const OAUTH_CAP = 10;
@@ -65,6 +66,55 @@ export async function ensureShared(env) {
 }
 
 const EXPLICIT_END = new Set(["revoked", "expired", "refunded", "disputed"]);
+
+function billingRecordFromAuth(row) {
+  return {
+    status: "active",
+    plan: row.plan_tier,
+    plan_tier: row.plan_tier,
+    plan_status: row.plan_status,
+    trial_started_at: row.trial_started_at,
+    trial_ends_at: row.trial_ends_at,
+    downgraded_at: row.downgraded_at,
+    paid_tier: row.paid_tier,
+    stripe_price_id: row.stripe_price_id,
+    legacy_plan: row.legacy_plan,
+    trial_notice_sent: row.trial_notice_sent,
+  };
+}
+
+async function applyBillingSnapshot(shared, row, record) {
+  if (!shared || !row || !record) return;
+  const snap = billingSnapshot(record, new Date());
+  if (billingDrift(row, snap)) await shared.syncBilling(row.license_id, snap);
+  row.plan_tier = snap.plan_tier;
+  row.plan_status = snap.plan_status;
+  row.trial_started_at = snap.trial_started_at;
+  row.trial_ends_at = snap.trial_ends_at;
+  row.downgraded_at = snap.downgraded_at;
+  row.paid_tier = snap.paid_tier;
+  row.stripe_price_id = snap.stripe_price_id;
+  row.legacy_plan = snap.legacy_plan;
+  row.trial_notice_sent = snap.trial_notice_sent;
+}
+
+async function rememberLicensePointer(env, licenseId, key) {
+  if (!env || !env.LICENSES || !licenseId || !key) return;
+  try {
+    await env.LICENSES.put("license-id:" + licenseId, key);
+  } catch (e) { /* the pointer lets OAuth and connection keys reread KV */ }
+}
+
+async function kvRecordForLicense(env, licenseId, loadLicense) {
+  if (!env || !env.LICENSES || !licenseId || typeof loadLicense !== "function") return null;
+  let key;
+  try { key = await env.LICENSES.get("license-id:" + licenseId); } catch (e) { return null; }
+  if (!key) return null;
+  let found;
+  try { found = await loadLicense(key); } catch (e) { return null; }
+  if (!found || found.unknown || !found.record || found.record.status !== "active") return null;
+  return found.record;
+}
 
 function unavailable(message) {
   const err = new Error(message || "unavailable");
@@ -133,10 +183,16 @@ export async function resolveCredential(shared, token, loadLicense, env) {
       row.ended_at = null;
       row.license_status = "active";
     }
-    if (found && found.record && found.record.plan && found.record.plan !== row.plan_tier) {
-      await shared.setPlanTier(row.license_id, found.record.plan);
-      row.plan_tier = found.record.plan;
+    // Effective tier is computed on every read. A live trial is Premium
+    // until trial_ends_at; after that it is Free even if the nightly cron
+    // has not stamped the row yet. Legacy keys keep their existing plan.
+    if (found && found.record && found.record.status === "active") {
+      await applyBillingSnapshot(shared, row, found.record);
+      await rememberLicensePointer(env, row.license_id, token);
     }
+  } else if (row.kind === "oauth" || row.kind === "connection") {
+    const kvRecord = await kvRecordForLicense(env, row.license_id, loadLicense);
+    await applyBillingSnapshot(shared, row, kvRecord || billingRecordFromAuth(row));
   }
   row.channel = row.key_channel || row.channel || "stable";
   row.dek_version = row.dek_version || 1;
@@ -628,11 +684,15 @@ async function forgetEmptyLicense(shared, licenseId) {
 
 // Same license and license_key rows as admin register. A concurrent first
 // request loses on api_keys.key_hash, drops its empty license, and re-reads.
-async function provisionLicenseKey(shared, env, key, found, options) {
+export async function provisionLicenseKey(shared, env, key, found, options) {
   const keyHash = await sha256Hex(key);
   const existing = await shared.getAuth(keyHash);
-  if (existing) return { row: existing, created: false };
+  if (existing) {
+    await rememberLicensePointer(env, existing.license_id, key);
+    return { row: existing, created: false };
+  }
   const now = new Date().toISOString();
+  const billing = billingSnapshot(found && found.record, new Date());
   let wrapped = null;
   if (env && env.DATA_KEY_MASTER) {
     wrapped = await wrapDataKey(await generateDataKey(), env.DATA_KEY_MASTER);
@@ -643,7 +703,7 @@ async function provisionLicenseKey(shared, env, key, found, options) {
   try {
     await shared.insertLicense({
       id,
-      plan_tier: found.record.plan || "template",
+      plan_tier: billing.plan_tier || (found.record && found.record.plan) || "template",
       updates_until: found.record.updates_until || null,
       channel,
       addons_json: JSON.stringify(extras.addons && typeof extras.addons === "object" ? extras.addons : {}),
@@ -653,7 +713,15 @@ async function provisionLicenseKey(shared, env, key, found, options) {
       wrapped_data_key: wrapped,
       kek_version: 1,
       dek_version: 1,
-      created_at: now,
+      created_at: found.record.trial_started_at || now,
+      trial_started_at: billing.trial_started_at,
+      trial_ends_at: billing.trial_ends_at,
+      plan_status: billing.plan_status,
+      downgraded_at: billing.downgraded_at,
+      paid_tier: billing.paid_tier,
+      stripe_price_id: billing.stripe_price_id,
+      legacy_plan: billing.legacy_plan,
+      trial_notice_sent: billing.trial_notice_sent,
     });
     await shared.insertKey({
       key_hash: keyHash,
@@ -678,6 +746,7 @@ async function provisionLicenseKey(shared, env, key, found, options) {
   }
   const row = await shared.getAuth(keyHash);
   if (!row || row.kind !== "license_key" || row.connection_id) throw unavailable("d1_unavailable");
+  await rememberLicensePointer(env, row.license_id, key);
   return { row, created: true };
 }
 

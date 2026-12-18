@@ -11,6 +11,7 @@ import { writeOpenCounts } from "./counts.js";
 import { utf8 } from "./backup.js";
 import { formatEt, plainReply, quotaLine, QUOTA_LEGEND, rosterLines, taskLegend, taskRowLine, wrapPlain } from "./reply.js";
 import { issuePingToken } from "./ping.js";
+import { monthStartIso, PLAN_CAPS, slotUpgradeMessage, taskUpgradeMessage, FULL_RETENTION_DAYS, FREE_HISTORY_DAYS, FREE_HISTORY_NOTE } from "./plans.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -32,7 +33,7 @@ const CONNECTION_OPEN_CAP = 50;
 const CONNECTION_CHAIN_MAX = 3;
 const CONNECTION_QUEUE_FIELDS = new Set(["action", "request", "prompt", "assigned_ai", "category", "type"]);
 const VENDOR_ENUM = new Set(["claude", "chatgpt", "muse", "grok", "grok-bot"]);
-const PLAN_ENUM = new Set(["template", "membership", "free", "pro", "plus"]);
+const PLAN_ENUM = new Set(["template", "membership", "free", "pro", "plus", "premium", "ultra"]);
 
 function metricToken(value, allowed) {
   const text = String(value || "").trim().toLowerCase().replace(/\s+/g, "-");
@@ -42,6 +43,87 @@ function metricToken(value, allowed) {
 
 export function metricVendor(value) { return metricToken(value, VENDOR_ENUM); }
 export function metricPlan(value) { return metricToken(value, PLAN_ENUM); }
+
+async function enforcedCap(ctx, featureKey) {
+  const tier = String(ctx.license && ctx.license.plan_tier || "").trim().toLowerCase();
+  const caps = PLAN_CAPS[tier];
+  if (!caps) return { tier, enforced: false, limit: null };
+  const fallback = featureKey === "ai.slots" ? caps.aiSlots : caps.tasksMonth;
+  let limit = fallback;
+  if (ctx.shared && typeof ctx.shared.featureLimitOrNull === "function") {
+    const stored = await ctx.shared.featureLimitOrNull(tier, featureKey);
+    if (stored !== undefined) limit = stored;
+  }
+  return { tier, enforced: true, limit };
+}
+
+function isFreeTier(ctx) {
+  return String(ctx.license && ctx.license.plan_tier || "").trim().toLowerCase() === "free";
+}
+
+function storageRetentionDays(ctx) {
+  if (isFreeTier(ctx)) return FULL_RETENTION_DAYS;
+  return Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS);
+}
+
+function historyCutoffIso(ctx) {
+  if (!isFreeTier(ctx)) return null;
+  return addDaysIso(ctx.now(), -FREE_HISTORY_DAYS);
+}
+
+function taskInsideHistory(ctx, row) {
+  const cutoff = historyCutoffIso(ctx);
+  if (!cutoff) return true;
+  return String(row && row.created_at || "") >= cutoff;
+}
+
+function hiddenTaskCount(ctx, cutoff, statusList, vendor) {
+  const rows = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM tasks
+     WHERE status IN ${statusList}
+       AND created_at < ?
+       AND (? IS NULL OR lower(assigned_ai) = lower(?))`,
+    [cutoff, vendor, vendor],
+  );
+  return Number(rows[0] && rows[0].n || 0);
+}
+
+function historyLockedReply(taskNo) {
+  return spoken(taskNo ? "Task #" + taskNo : "Tasks", [FREE_HISTORY_NOTE], {
+    read: true,
+    data: { task_no: taskNo || null, history_locked: true },
+  });
+}
+
+function activeSlotCount(ctx) {
+  const rows = ctx.sql.all(`SELECT COUNT(*) AS n FROM connections WHERE status = 'active'`);
+  return Number(rows[0] && rows[0].n || 0);
+}
+
+function monthlyTaskCount(ctx) {
+  const start = monthStartIso(ctx.now());
+  const rows = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM tasks WHERE parent_task_id IS NULL AND created_at >= ?`,
+    [start],
+  );
+  return Number(rows[0] && rows[0].n || 0);
+}
+
+async function assertAiSlotAvailable(ctx) {
+  const cap = await enforcedCap(ctx, "ai.slots");
+  if (!cap.enforced || cap.limit == null) return;
+  if (activeSlotCount(ctx) >= cap.limit) {
+    throw new SiloError("upgrade_required", slotUpgradeMessage(cap.tier, cap.limit));
+  }
+}
+
+async function assertMonthlyTaskCap(ctx) {
+  const cap = await enforcedCap(ctx, "tasks.month");
+  if (!cap.enforced || cap.limit == null) return;
+  if (monthlyTaskCount(ctx) >= cap.limit) {
+    throw new SiloError("upgrade_required", taskUpgradeMessage(cap.tier, cap.limit));
+  }
+}
 
 function dekVersion(ctx) {
   return Number(ctx.license && ctx.license.dek_version || 1);
@@ -328,21 +410,25 @@ async function listTasks(ctx, args) {
   }
   if (ctx.actor.kind === "connection") return listConnectionTasks(ctx);
   const vendor = args.vendor || args.ai || null;
+  const cutoff = historyCutoffIso(ctx);
   const rows = ctx.sql.all(
     `SELECT id, task_no, request, status, assigned_ai, mode, round, category, created_at
      FROM tasks
      WHERE status IN ('inbox', 'working', 'needs_approval')
+       AND (? IS NULL OR created_at >= ?)
        AND (? IS NULL OR lower(assigned_ai) = lower(?))
      ORDER BY created_at
      LIMIT 20`,
-    [vendor, vendor],
+    [cutoff, cutoff, vendor, vendor],
   );
   for (const row of rows) row.request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
   const who = vendor || "the fleet";
   const summary = rows.length
     ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who
     : "0 tasks for " + who;
-  return spoken("My Tasks", rows.length ? taskLines(rows) : ["Nothing is open."], {
+  const lines = rows.length ? taskLines(rows) : ["Nothing is open."];
+  if (cutoff && hiddenTaskCount(ctx, cutoff, "('inbox', 'working', 'needs_approval')", vendor)) lines.push(FREE_HISTORY_NOTE);
+  return spoken("My Tasks", lines, {
     summary,
     read: true,
     footer: "Next: say claim #N or get #N",
@@ -354,14 +440,16 @@ async function listTasks(ctx, args) {
 async function resultTasks(ctx, args) {
   if (taskLookup(args)) return oneResult(ctx, args);
   const vendor = ctx.actor.kind === "connection" ? ctx.actor.vendor : null;
+  const cutoff = historyCutoffIso(ctx);
   const rows = ctx.sql.all(
-    `SELECT id, task_no, request, status, assigned_ai, result_md, completed_at
+    `SELECT id, task_no, request, status, assigned_ai, result_md, completed_at, created_at
      FROM tasks
      WHERE status = 'done'
+       AND (? IS NULL OR created_at >= ?)
        AND (? IS NULL OR lower(assigned_ai) = lower(?))
      ORDER BY completed_at DESC
      LIMIT 20`,
-    [vendor, vendor],
+    [cutoff, cutoff, vendor, vendor],
   );
   for (const row of rows) {
     row.result_md = await openText(ctx, "tasks:" + row.id + ":result_md", row.result_md);
@@ -370,9 +458,11 @@ async function resultTasks(ctx, args) {
   const summary = rows.length
     ? rows.length + " done task" + (rows.length === 1 ? "" : "s")
     : "0 done tasks";
-  return spoken("Results", rows.length
+  const lines = rows.length
     ? taskLines(rows, row => row.result_md || row.request)
-    : ["Nothing finished yet."], {
+    : ["Nothing finished yet."];
+  if (cutoff && hiddenTaskCount(ctx, cutoff, "('done')", vendor)) lines.push(FREE_HISTORY_NOTE);
+  return spoken("Results", lines, {
     summary,
     read: true,
     footer: "Next: say results #N or get #N for the full report",
@@ -384,6 +474,7 @@ async function getTask(ctx, args) {
   requireActor(ctx);
   const task = requireTask(ctx, args);
   assertTaskReadable(ctx, task);
+  if (!taskInsideHistory(ctx, task)) return historyLockedReply(task.task_no);
   const promptText = await taskPrompt(ctx, task);
   const notes = await taskNotes(ctx, task);
   const resultText = task.status === "done" ? await taskResult(ctx, task) : "";
@@ -416,6 +507,7 @@ async function oneResult(ctx, args) {
   requireActor(ctx);
   const task = requireTask(ctx, args);
   assertTaskReadable(ctx, task);
+  if (!taskInsideHistory(ctx, task)) return historyLockedReply(task.task_no);
   const promptText = await taskPrompt(ctx, task);
   const resultText = await taskResult(ctx, task);
   const who = task.assigned_ai || "inbox";
@@ -548,6 +640,7 @@ async function queueTask(ctx, args) {
       });
     }
   }
+  await assertMonthlyTaskCap(ctx);
   const now = ctx.now();
   const scheduled = args.next_run_at && String(args.next_run_at) > now;
   const needsApproval = !!args.needs_approval;
@@ -577,7 +670,7 @@ async function queueTask(ctx, args) {
     external_ref: args.external_ref ? clip(args.external_ref, 200) : null,
     channel: ctx.license.channel,
     prompt_len: prompt.length,
-    retain_until: addDaysIso(now, Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS)),
+    retain_until: addDaysIso(now, storageRetentionDays(ctx)),
   };
 
   if (mode === "panel") {
@@ -622,19 +715,21 @@ async function queueTask(ctx, args) {
 
 async function listConnectionTasks(ctx) {
   const vendor = ctx.actor.vendor;
+  const cutoff = historyCutoffIso(ctx);
   const rows = ctx.sql.all(
     `SELECT t.id, t.task_no, t.request, t.status, t.assigned_ai, t.mode, t.round, t.category, t.created_at,
             t.created_by_connection, c.vendor AS created_by_vendor
      FROM tasks t
      LEFT JOIN connections c ON c.id = t.created_by_connection
      WHERE t.status IN ('inbox', 'working', 'needs_approval')
+       AND (? IS NULL OR t.created_at >= ?)
        AND (
          t.assigned_connection = ?
          OR (t.assigned_connection IS NULL AND lower(t.assigned_ai) = lower(?))
        )
      ORDER BY t.created_at
      LIMIT 20`,
-    [ctx.actor.connection_id, vendor],
+    [cutoff, cutoff, ctx.actor.connection_id, vendor],
   );
   for (const row of rows) row.request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
   bumpChecks(ctx, rows.length === 0);
@@ -642,7 +737,21 @@ async function listConnectionTasks(ctx) {
   const summary = rows.length
     ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who
     : "0 tasks for " + who;
-  return spoken("My Tasks", rows.length ? taskLines(rows) : ["Nothing is open."], {
+  const lines = rows.length ? taskLines(rows) : ["Nothing is open."];
+  if (cutoff) {
+    const hidden = ctx.sql.all(
+      `SELECT COUNT(*) AS n FROM tasks
+       WHERE status IN ('inbox', 'working', 'needs_approval')
+         AND created_at < ?
+         AND (
+           assigned_connection = ?
+           OR (assigned_connection IS NULL AND lower(assigned_ai) = lower(?))
+         )`,
+      [cutoff, ctx.actor.connection_id, vendor],
+    );
+    if (Number(hidden[0] && hidden[0].n || 0) > 0) lines.push(FREE_HISTORY_NOTE);
+  }
+  return spoken("My Tasks", lines, {
     summary,
     read: true,
     footer: "Next: say claim #N or get #N",
@@ -981,6 +1090,7 @@ async function queueTaskFromConnection(ctx, args) {
       data: { task_no: existing[0].task_no, id: existing[0].id, deduped: true },
     });
   }
+  await assertMonthlyTaskCap(ctx);
   if (connectionOpenTasks(ctx) >= CONNECTION_OPEN_CAP) {
     throw new SiloError("open_cap", "A connection can have " + CONNECTION_OPEN_CAP + " open tasks.");
   }
@@ -1014,7 +1124,7 @@ async function queueTaskFromConnection(ctx, args) {
     external_ref: null,
     channel: ctx.license.channel,
     prompt_len: prompt.length,
-    retain_until: addDaysIso(now, Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS)),
+    retain_until: addDaysIso(now, storageRetentionDays(ctx)),
     assigned_ai: clip(assignee.vendor, 80),
     assigned_connection: assignee.id,
     created_by_connection: ctx.actor.connection_id,
@@ -1054,6 +1164,7 @@ async function claimTask(ctx, args) {
     throw new SiloError("connection_only", "Pass connection_id, or use the AI's connection key.");
   }
   const task = requireTask(ctx, args);
+  if (!taskInsideHistory(ctx, task)) throw new SiloError("history_window", FREE_HISTORY_NOTE);
   if (task.status !== "inbox") throw new SiloError("not_claimable", await notClaimableMessage(ctx, task));
   if (task.needs_approval && !task.approved_at) throw new SiloError("needs_approval", "That task is waiting for approval.");
   if (task.assigned_connection) {
@@ -1064,7 +1175,7 @@ async function claimTask(ctx, args) {
     throw new SiloError("not_assigned", await assignedElsewhereMessage(ctx, task));
   }
   const now = ctx.now();
-  const days = Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS);
+  const days = storageRetentionDays(ctx);
   const before = {
     status: task.status,
     assigned_ai: task.assigned_ai,
@@ -1437,6 +1548,7 @@ async function issueConnectionPing(ctx, args) {
 }
 
 async function onboard(ctx, args) {
+  await assertAiSlotAvailable(ctx);
   const vendor = clip(requiredText(args.vendor || args.ai || args.name, "vendor_required", "Name the AI to onboard."), 80);
   const now = ctx.now();
   const id = ulid(Date.parse(now));
@@ -1526,6 +1638,7 @@ async function rotateConnection(ctx, args) {
 
 async function setConnectionActive(ctx, args, active) {
   const row = requireConnection(ctx, args);
+  if (active && row.status !== "active") await assertAiSlotAvailable(ctx);
   const status = active ? "active" : "inactive";
   updateRow(ctx.sql, "connections", row.id, { status });
   await ctx.shared.setConnectionStatus(ctx.license.id, row.id, status);
@@ -1561,6 +1674,7 @@ async function updateConnection(ctx, args) {
     patch.schedule_json = await sealText(ctx, "connections:" + row.id + ":schedule_json", JSON.stringify(args.schedule));
   }
   if (args.status === "active" || args.status === "inactive") patch.status = args.status;
+  if (patch.status === "active" && row.status !== "active") await assertAiSlotAvailable(ctx);
   updateRow(ctx.sql, "connections", row.id, patch);
   const updated = ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [row.id])[0];
   await ctx.shared.upsertConnection({
@@ -1880,7 +1994,41 @@ export async function sweepLicense(ctx, options) {
       }
     }
   }
-  if (opts.retention) {
+  if (opts.retention && isFreeTier(ctx)) {
+    const cutoff = addDaysIso(now, -FULL_RETENTION_DAYS);
+    if (cutoff) {
+      for (;;) {
+        const due = ctx.sql.all(
+          `SELECT id, result_r2_key, created_at FROM tasks
+           WHERE created_at IS NOT NULL AND created_at <= ? AND status != 'expired'
+           ORDER BY id LIMIT ?`,
+          [cutoff, SWEEP_PAGE],
+        );
+        if (!due.length) break;
+        for (const task of due) {
+          const attachments = ctx.sql.all(`SELECT r2_key FROM attachments WHERE task_id = ?`, [task.id]);
+          const entries = ctx.sql.all(`SELECT r2_key FROM entries WHERE task_id = ? AND r2_key IS NOT NULL`, [task.id]);
+          if (task.result_r2_key) blobs += await deleteBlobKey(ctx, task.result_r2_key);
+          for (const row of attachments) blobs += await deleteBlobKey(ctx, row.r2_key);
+          for (const row of entries) blobs += await deleteBlobKey(ctx, row.r2_key);
+          ctx.sql.run(`DELETE FROM entries WHERE task_id = ?`, [task.id]);
+          ctx.sql.run(`DELETE FROM notes WHERE task_id = ?`, [task.id]);
+          ctx.sql.run(`DELETE FROM attachments WHERE task_id = ?`, [task.id]);
+          updateRow(ctx.sql, "tasks", task.id, {
+            request: null,
+            prompt: null,
+            result_md: null,
+            result_r2_key: null,
+            external_ref: null,
+            required_tags: null,
+            request_hash: null,
+            status: "expired",
+          });
+          expired += 1;
+        }
+      }
+    }
+  } else if (opts.retention) {
     const warnUntil = addDaysIso(now, RETENTION_WARNING_DAYS);
     for (;;) {
       const dueWarn = ctx.sql.all(
@@ -1941,10 +2089,11 @@ export async function describeTask(ctx, taskNo) {
     return plainReply("My Tasks", ["Nothing is open."], { summary: "0 tasks" });
   }
   const rows = ctx.sql.all(
-    `SELECT id, task_no, status, assigned_ai, request FROM tasks WHERE task_no = ?`,
+    `SELECT id, task_no, status, assigned_ai, request, created_at FROM tasks WHERE task_no = ?`,
     [Number(taskNo)],
   );
   if (!rows[0]) return plainReply("My Tasks", ["That task is not here."]);
+  if (!taskInsideHistory(ctx, rows[0])) return plainReply("My Tasks", [FREE_HISTORY_NOTE]);
   const request = await openText(ctx, "tasks:" + rows[0].id + ":request", rows[0].request);
   return plainReply("My Tasks", [taskRowLine({
     status: rows[0].status,
@@ -2683,7 +2832,7 @@ async function materializeImport(ctx, task, staged) {
     expanded_by: "import",
     needs_approval: 0,
     approved_at: task.created_at,
-    retain_until: addDaysIso(task.created_at, Number(ctx.retentionDays || RETENTION_FALLBACK_DAYS)),
+    retain_until: addDaysIso(task.created_at, storageRetentionDays(ctx)),
   };
   if (cols.has("updated_at") && task.updated_at) row.updated_at = task.updated_at;
   if (cols.has("priority") && task.priority != null && String(task.priority).trim()) {
