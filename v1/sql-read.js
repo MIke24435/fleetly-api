@@ -24,6 +24,7 @@ const QUERYABLE_SET = new Set(QUERYABLE_TABLES);
 export const BLOCKED_TABLES = new Set([
   "settings",
   "notify_log",
+  "headless_jobs",
   "content_hash_meta",
   "schema_version",
   "migration_log",

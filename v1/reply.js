@@ -41,6 +41,7 @@ const TASK_STATE = {
   archived: { dot: "⚪", label: "archived" },
   scheduled: { dot: "🔵", label: "scheduled" },
   expired: { dot: "⚪", label: "expired" },
+  blocked: { dot: "🔴", label: "blocked" },
 };
 
 export const QUOTA_LEGEND = "🟢 <70% · 🟡 70–89% · 🔴 90%+ · ⚪ stale";
@@ -138,7 +139,7 @@ export function taskRowLine({ status, taskNo, title, who, from }) {
 }
 
 export function taskLegend(statuses) {
-  const order = ["inbox", "working", "needs_approval", "done", "archived", "scheduled", "expired"];
+  const order = ["inbox", "working", "needs_approval", "blocked", "done", "archived", "scheduled", "expired"];
   const seen = new Set(statuses || []);
   const known = order.filter(state => seen.has(state));
   const extra = [];

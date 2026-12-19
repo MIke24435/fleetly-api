@@ -52,6 +52,13 @@ FLEETLY_PUBLIC_BASE = "https://mcp.fleetlybots.com"
 # Secrets (values never belong in this file):
 # wrangler secret put DATA_KEY_MASTER
 # wrangler secret put METRICS_PEPPER
+#
+# Headless Workers AI (Stage 2a). Bind only after a production deploy.
+# Empty HEADLESS_AI_ALLOWED_LICENSES disables headless execution for every license.
+# [ai]
+# binding = "AI"
+# HEADLESS_AI_ALLOWED_LICENSES is a comma-separated license-id allowlist.
+# Do not commit license ids.
 
 [[ratelimits]]
 name = "RL_BEARER"

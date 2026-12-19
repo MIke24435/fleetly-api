@@ -27,6 +27,7 @@ import {
   safeDisplay,
   sendNotifyEmail,
 } from "./notify.js";
+import { maybeEnqueueHeadless, runHeadlessAlarm } from "./headless.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -451,7 +452,7 @@ async function listTasks(ctx, args) {
   const rows = ctx.sql.all(
     `SELECT id, task_no, request, status, assigned_ai, mode, round, category, created_at
      FROM tasks
-     WHERE status IN ('inbox', 'working', 'needs_approval')
+     WHERE status IN ('inbox', 'working', 'needs_approval', 'blocked')
        AND (? IS NULL OR created_at >= ?)
        AND (? IS NULL OR lower(assigned_ai) = lower(?))
      ORDER BY created_at
@@ -464,7 +465,7 @@ async function listTasks(ctx, args) {
     ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who
     : "0 tasks for " + who;
   const lines = rows.length ? taskLines(rows) : ["Nothing is open."];
-  if (cutoff && hiddenTaskCount(ctx, cutoff, "('inbox', 'working', 'needs_approval')", vendor)) lines.push(FREE_HISTORY_NOTE);
+  if (cutoff && hiddenTaskCount(ctx, cutoff, "('inbox', 'working', 'needs_approval', 'blocked')", vendor)) lines.push(FREE_HISTORY_NOTE);
   return spoken("My Tasks", lines, {
     summary,
     read: true,
@@ -725,6 +726,7 @@ async function queueTask(ctx, args) {
       const children = childPrepared.map(row => commitTask(ctx, row));
       return { parent, children };
     });
+    for (const child of created.children) await maybeEnqueueHeadless(ctx, child);
     return spoken("Queued", [
       "Queued panel task " + created.parent.task_no + " for " + assignees.join(", ") + ".",
     ], {
@@ -734,10 +736,11 @@ async function queueTask(ctx, args) {
     });
   }
 
-  const assignment = await ownerAssignment(ctx, args.assigned_ai || args.ai || args.vendor || null);
+  const assignment = await ownerAssignment(ctx, args.assigned_ai || args.assigned_to || args.ai || args.vendor || null);
   const prepared = await prepareTask(ctx, Object.assign({}, base, assignment));
   const task = commitTask(ctx, prepared);
   await addEntry(ctx, task, "request", request);
+  await maybeEnqueueHeadless(ctx, task);
   return spoken("Queued", [
     "Queued task " + task.task_no + (task.assigned_ai ? " for " + task.assigned_ai : "") + ".",
   ], {
@@ -1183,6 +1186,7 @@ async function queueTaskFromConnection(ctx, args) {
     throw err;
   }
   const stored = reload(ctx, task.id);
+  await maybeEnqueueHeadless(ctx, stored);
   return spoken("Queued", [
     "Queued task " + stored.task_no + (stored.assigned_ai ? " for " + stored.assigned_ai : "") + ".",
   ], {
@@ -1282,6 +1286,9 @@ async function notClaimableMessage(ctx, task) {
   if (status === "expired") {
     return "That task is not waiting to be claimed. It is expired. Queue a new task.";
   }
+  if (status === "blocked") {
+    return "That task is not waiting to be claimed. It is blocked. Read the note, then update or queue a new task.";
+  }
   return "That task is not waiting to be claimed. It is " + status + ".";
 }
 
@@ -1304,7 +1311,7 @@ async function claimedByOtherMessage(ctx, task) {
   return "Another connection claimed that task" + named + ". That AI can complete it. The owner can complete it on that AI's behalf.";
 }
 
-async function completeTask(ctx, args) {
+export async function completeTask(ctx, args) {
   complexityPatch(args);
   const task = requireTask(ctx, args);
   const acting = actingFor(ctx);
@@ -2417,7 +2424,7 @@ export async function shredSilo(ctx) {
   if (ctx.license) ctx.license.wrapped_data_key = null;
   setSetting(ctx.sql, "shred_progress", "key_dropped");
   if (ctx.blobs && ctx.blobs.deletePrefix) await ctx.blobs.deletePrefix(ctx.license.id + "/");
-  for (const table of ["tasks", "entries", "task_entries", "task_audit", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments", "connection_queue_attempts", "notify_log"]) {
+  for (const table of ["tasks", "entries", "task_entries", "task_audit", "connections", "usage_snapshots", "notes", "saved_reports", "saved_queries", "attachments", "connection_queue_attempts", "notify_log", "headless_jobs"]) {
     ctx.sql.run(`DELETE FROM ${table}`);
   }
   ctx.sql.run(`DELETE FROM settings WHERE key != 'shredded' AND key != 'license_id' AND key != 'shred_progress'`);
@@ -3254,8 +3261,8 @@ async function updateTask(ctx, args) {
   rejectImmutable(args, task);
   if (!taskInsideHistory(ctx, task)) throw new SiloError("history_window", FREE_HISTORY_NOTE);
   const patch = {};
-  if (args.assigned_ai != null || args.ai != null) {
-    const assignment = await ownerAssignment(ctx, args.assigned_ai || args.ai);
+  if (args.assigned_ai != null || args.assigned_to != null || args.ai != null) {
+    const assignment = await ownerAssignment(ctx, args.assigned_ai || args.assigned_to || args.ai);
     patch.assigned_ai = assignment.assigned_ai;
     patch.assigned_connection = assignment.assigned_connection;
   }
@@ -3290,6 +3297,7 @@ async function updateTask(ctx, args) {
     created_at: now,
   });
   const updated = reload(ctx, task.id);
+  await maybeEnqueueHeadless(ctx, updated);
   return spoken("Updated", ["Updated task " + updated.task_no + "."], {
     data: {
       task_no: updated.task_no,
@@ -3323,8 +3331,8 @@ async function reopenTask(ctx, args) {
     retrieved_at: null,
     updated_at: now,
   };
-  if (args.assigned_ai != null || args.ai != null) {
-    const assignment = await ownerAssignment(ctx, args.assigned_ai || args.ai);
+  if (args.assigned_ai != null || args.assigned_to != null || args.ai != null) {
+    const assignment = await ownerAssignment(ctx, args.assigned_ai || args.assigned_to || args.ai);
     patch.assigned_ai = assignment.assigned_ai;
     patch.assigned_connection = assignment.assigned_connection;
   }
@@ -3342,6 +3350,7 @@ async function reopenTask(ctx, args) {
   if (updated.result_md !== originalResult || updated.completed_at !== originalCompletedAt || updated.completed_by !== originalCompletedBy) {
     throw new SiloError("reopen_integrity", "Reopen kept the prior result.");
   }
+  await maybeEnqueueHeadless(ctx, updated);
   return spoken("Reopened", [
     "Reopened task " + updated.task_no + (updated.assigned_ai ? " for " + updated.assigned_ai : "") + ".",
   ], {
@@ -3621,6 +3630,49 @@ export function storedLicense(sql, fallback) {
     dek_version: Number(getSetting(sql, "dek_version") || (fallback && fallback.dek_version) || 1),
     shredded: getSetting(sql, "shredded") === "1",
   };
+}
+
+export async function readHeadlessTaskBundle(ctx, task) {
+  const request = await openTaskField(ctx, task, "request");
+  const prompt = await openTaskField(ctx, task, "prompt");
+  const notes = await taskNotes(ctx, task);
+  const appends = await taskAppends(ctx, task);
+  return { request, prompt, notes, appends };
+}
+
+export async function writeHeadlessNote(ctx, task, body) {
+  const noteId = ulid(Date.parse(ctx.now()));
+  insertRow(ctx.sql, "notes", {
+    id: noteId,
+    task_id: task.id,
+    author: "CloudDeepSeek",
+    body_md: await sealText(ctx, "notes:" + noteId + ":body_md", clip(body, 8000)),
+    created_at: ctx.now(),
+  });
+}
+
+export async function completeHeadlessTask(ctx, task, resultMd) {
+  const current = reload(ctx, task.id);
+  if (!current) throw new SiloError("not_found", "No task with that task_no.");
+  if (current.status === "inbox") {
+    const now = ctx.now();
+    updateRow(ctx.sql, "tasks", current.id, {
+      status: "working",
+      started_at: current.started_at || now,
+      retrieved_at: current.retrieved_at || now,
+    });
+  }
+  const result = await completeTask(ctx, { id: current.id, result_md: resultMd });
+  await persistSideEffects(ctx, result, 0);
+  return result;
+}
+
+export async function runLicenseHeadlessAlarm(ctx) {
+  return runHeadlessAlarm(ctx, {
+    readTaskBundle: readHeadlessTaskBundle,
+    completeTask: completeHeadlessTask,
+    writeNote: writeHeadlessNote,
+  });
 }
 
 export async function persistSideEffects(ctx, result, elapsedMs = 0) {

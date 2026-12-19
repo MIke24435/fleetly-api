@@ -1,0 +1,445 @@
+// Owner-only headless Workers AI execution. Allowlisting comes only from
+// Worker env bindings. Non-allowed licenses never enqueue work or call AI.run.
+
+import { insertRow, updateRow } from "./schema.js";
+import { ulid } from "./ulid.js";
+
+export const DEFAULT_HEADLESS_NAME = "CloudDeepSeek";
+export const DEFAULT_HEADLESS_MODEL = "@cf/deepseek-ai/deepseek-v4.1-flash-1214";
+export const DEFAULT_HEADLESS_MAX_TOKENS = 48000;
+export const MIN_HEADLESS_MAX_TOKENS = 1024;
+export const MAX_HEADLESS_MAX_TOKENS = 48000;
+export const DEFAULT_MONTHLY_TASK_CAP = 100;
+export const DEFAULT_PROMPT_CHAR_CAP = 60000;
+export const HEADLESS_ALARM_ENQUEUE_MS = 500;
+export const HEADLESS_ALARM_CONTINUE_MS = 1000;
+export const HEADLESS_STALE_MS = 15 * 60 * 1000;
+
+const SYSTEM_PROMPT = [
+  "You are CloudDeepSeek, Fleetly's headless AI worker.",
+  "Return ONLY the final deliverable.",
+  "Do not include workflow headers such as \"Status: Done\" or agent labels.",
+].join(" ");
+
+function envText(env, key) {
+  if (!env || env[key] == null) return "";
+  return String(env[key]);
+}
+
+function parsePositiveInt(value, fallback) {
+  if (value == null || String(value).trim() === "") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.floor(n);
+}
+
+function timingSafeEqualText(left, right) {
+  const a = String(left);
+  const b = String(right);
+  const len = Math.max(a.length, b.length);
+  let diff = a.length === b.length ? 0 : 1;
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+export function headlessAiNames(env) {
+  const raw = envText(env, "HEADLESS_AI_NAMES").trim();
+  const source = raw || DEFAULT_HEADLESS_NAME;
+  const names = source.split(",").map(item => item.trim().toLowerCase()).filter(Boolean);
+  return names.length ? names : [DEFAULT_HEADLESS_NAME.toLowerCase()];
+}
+
+export function isHeadlessAssignee(env, assigned) {
+  const name = String(assigned || "").trim().toLowerCase();
+  if (!name) return false;
+  return headlessAiNames(env).includes(name);
+}
+
+export function allowedLicenseIds(env) {
+  return envText(env, "HEADLESS_AI_ALLOWED_LICENSES")
+    .split(",")
+    .map(item => item.trim())
+    .filter(Boolean);
+}
+
+// Gate stays in one helper so a later Ultra+ tier check can land here
+// without rewriting the worker.
+export function isHeadlessAllowed(env, licenseId) {
+  if (!env || !env.AI || typeof env.AI.run !== "function") return false;
+  const id = String(licenseId || "").trim();
+  if (!id) return false;
+  const allowed = allowedLicenseIds(env);
+  if (!allowed.length) return false;
+  let matched = false;
+  for (const item of allowed) {
+    if (timingSafeEqualText(item, id)) matched = true;
+  }
+  return matched;
+}
+
+export function headlessModel(env) {
+  const raw = envText(env, "HEADLESS_AI_MODEL").trim();
+  return raw || DEFAULT_HEADLESS_MODEL;
+}
+
+export function headlessMaxTokens(env) {
+  const parsed = parsePositiveInt(env && env.HEADLESS_AI_MAX_TOKENS, DEFAULT_HEADLESS_MAX_TOKENS);
+  return Math.min(MAX_HEADLESS_MAX_TOKENS, Math.max(MIN_HEADLESS_MAX_TOKENS, parsed));
+}
+
+export function monthlyTaskCap(env) {
+  const parsed = parsePositiveInt(env && env.HEADLESS_AI_MONTHLY_TASK_CAP, DEFAULT_MONTHLY_TASK_CAP);
+  return parsed > 0 ? parsed : DEFAULT_MONTHLY_TASK_CAP;
+}
+
+export function promptCharCap(env) {
+  const parsed = parsePositiveInt(env && env.HEADLESS_AI_PROMPT_CHAR_CAP, DEFAULT_PROMPT_CHAR_CAP);
+  return parsed > 0 ? parsed : DEFAULT_PROMPT_CHAR_CAP;
+}
+
+export function utcMonthStartIso(nowIso) {
+  const date = new Date(nowIso || Date.now());
+  if (Number.isNaN(date.getTime())) {
+    const fallback = new Date();
+    return new Date(Date.UTC(fallback.getUTCFullYear(), fallback.getUTCMonth(), 1)).toISOString();
+  }
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)).toISOString();
+}
+
+export function stripThinkWrappers(text) {
+  return String(text || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+export function parseHeadlessResponse(raw) {
+  const empty = { text: "", finishReason: null, inputTokens: null, outputTokens: null };
+  if (raw == null) return empty;
+  if (typeof raw === "string") {
+    return { text: stripThinkWrappers(raw), finishReason: null, inputTokens: null, outputTokens: null };
+  }
+  if (typeof raw !== "object") return empty;
+
+  let content = "";
+  let finishReason = null;
+  if (Array.isArray(raw.choices) && raw.choices[0]) {
+    const choice = raw.choices[0];
+    const message = choice.message || {};
+    if (message.content != null) content = String(message.content);
+    else if (choice.text != null) content = String(choice.text);
+    finishReason = choice.finish_reason || raw.finish_reason || null;
+  } else if (raw.response != null) {
+    content = String(raw.response);
+    finishReason = raw.finish_reason || null;
+  } else if (raw.result && typeof raw.result === "object" && raw.result.response != null) {
+    content = String(raw.result.response);
+  }
+
+  const usage = raw.usage || (raw.result && raw.result.usage) || {};
+  const inputTokens = numberOrNull(usage.prompt_tokens != null ? usage.prompt_tokens : usage.input_tokens);
+  const outputTokens = numberOrNull(usage.completion_tokens != null ? usage.completion_tokens : usage.output_tokens);
+  return {
+    text: stripThinkWrappers(content),
+    finishReason: finishReason ? String(finishReason) : null,
+    inputTokens,
+    outputTokens,
+  };
+}
+
+function numberOrNull(value) {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function hasHeadlessTable(ctx) {
+  try {
+    return ctx.sql.all(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'headless_jobs'`).length > 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+function activeJobForTask(ctx, taskId) {
+  return ctx.sql.all(
+    `SELECT id FROM headless_jobs
+     WHERE task_id = ? AND status IN ('queued', 'running')
+     LIMIT 1`,
+    [taskId],
+  )[0] || null;
+}
+
+export async function maybeEnqueueHeadless(ctx, task) {
+  if (!ctx || !task || !task.id) return false;
+  const env = ctx.env || {};
+  const licenseId = ctx.license && ctx.license.id;
+  if (!isHeadlessAllowed(env, licenseId)) return false;
+  if (!isHeadlessAssignee(env, task.assigned_ai)) return false;
+  if (task.status !== "inbox" && task.status !== "working") return false;
+  if (!hasHeadlessTable(ctx)) return false;
+  if (activeJobForTask(ctx, task.id)) return false;
+
+  const now = ctx.now();
+  insertRow(ctx.sql, "headless_jobs", {
+    id: ulid(Date.parse(now) || Date.now()),
+    task_id: task.id,
+    status: "queued",
+    model: headlessModel(env),
+    input_tokens: null,
+    output_tokens: null,
+    latency_ms: null,
+    error: null,
+    created_at: now,
+    started_at: null,
+    completed_at: null,
+  });
+  if (typeof ctx.scheduleAlarm === "function") {
+    await ctx.scheduleAlarm(HEADLESS_ALARM_ENQUEUE_MS);
+  }
+  return true;
+}
+
+async function recoverStaleJobs(ctx, nowIso, hooks) {
+  const cutoff = new Date(Date.parse(nowIso) - HEADLESS_STALE_MS).toISOString();
+  const stale = ctx.sql.all(
+    `SELECT * FROM headless_jobs
+     WHERE status = 'running' AND started_at IS NOT NULL AND started_at <= ?`,
+    [cutoff],
+  );
+  for (const job of stale) {
+    updateRow(ctx.sql, "headless_jobs", job.id, {
+      status: "failed",
+      error: "stale_timeout",
+      completed_at: nowIso,
+    });
+    const task = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [job.task_id])[0];
+    if (task && task.status !== "done" && task.status !== "archived") {
+      await blockTask(ctx, task, "Headless run timed out after 15 minutes.", hooks);
+    }
+  }
+}
+
+function monthlyUsage(ctx, nowIso) {
+  const start = utcMonthStartIso(nowIso);
+  const rows = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM headless_jobs
+     WHERE status IN ('done', 'running') AND created_at >= ?`,
+    [start],
+  );
+  return Number(rows[0] && rows[0].n || 0);
+}
+
+function claimOldestQueued(ctx, nowIso) {
+  const job = ctx.sql.all(
+    `SELECT * FROM headless_jobs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1`,
+  )[0];
+  if (!job) return null;
+  updateRow(ctx.sql, "headless_jobs", job.id, {
+    status: "running",
+    started_at: nowIso,
+    error: null,
+  });
+  return ctx.sql.all(`SELECT * FROM headless_jobs WHERE id = ?`, [job.id])[0];
+}
+
+function queuedRemain(ctx) {
+  const rows = ctx.sql.all(`SELECT COUNT(*) AS n FROM headless_jobs WHERE status = 'queued'`);
+  return Number(rows[0] && rows[0].n || 0) > 0;
+}
+
+function failJob(ctx, job, code, nowIso) {
+  updateRow(ctx.sql, "headless_jobs", job.id, {
+    status: "failed",
+    error: String(code || "headless_failed").slice(0, 120),
+    completed_at: nowIso,
+  });
+}
+
+async function blockTask(ctx, task, explanation, hooks) {
+  if (!task || !task.id) return;
+  const now = ctx.now();
+  updateRow(ctx.sql, "tasks", task.id, {
+    status: "blocked",
+    updated_at: now,
+    claimed_by_connection: null,
+  });
+  if (hooks && typeof hooks.writeNote === "function") {
+    try {
+      await hooks.writeNote(ctx, task, String(explanation || "Headless run failed.").slice(0, 8000));
+    } catch (e) { /* a missing note must not hide the blocked status */ }
+  }
+}
+
+function startTaskIfPending(ctx, task) {
+  if (!task || task.status !== "inbox") return task;
+  const now = ctx.now();
+  updateRow(ctx.sql, "tasks", task.id, {
+    status: "working",
+    started_at: now,
+    retrieved_at: now,
+    updated_at: now,
+  });
+  return ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [task.id])[0];
+}
+
+function buildUserPrompt(bundle) {
+  const parts = [];
+  if (bundle.request) parts.push("Title: " + bundle.request);
+  if (bundle.prompt && bundle.prompt !== bundle.request) {
+    parts.push("Instructions: " + bundle.prompt);
+  } else if (!bundle.request && bundle.prompt) {
+    parts.push("Instructions: " + bundle.prompt);
+  }
+  if (bundle.notes && bundle.notes.length) {
+    parts.push("Notes:\n" + bundle.notes.map(note => "- " + note).join("\n"));
+  }
+  if (bundle.appends && bundle.appends.length) {
+    parts.push("Appended notes:\n" + bundle.appends.map(item => {
+      const subject = item.subject ? item.subject + ": " : "";
+      return "- " + subject + (item.content || "");
+    }).join("\n"));
+  }
+  return parts.join("\n\n");
+}
+
+async function failAndBlock(ctx, job, task, code, explanation, nowIso, hooks) {
+  failJob(ctx, job, code, nowIso);
+  if (task && task.status !== "done" && task.status !== "archived") {
+    await blockTask(ctx, task, explanation, hooks);
+  }
+}
+
+export async function runHeadlessAlarm(ctx, hooks) {
+  const env = ctx.env || {};
+  const licenseId = ctx.license && ctx.license.id;
+  if (!hasHeadlessTable(ctx)) return { ran: false };
+  if (!isHeadlessAllowed(env, licenseId)) return { ran: false };
+
+  const nowIso = ctx.now();
+  await recoverStaleJobs(ctx, nowIso, hooks);
+
+  const job = claimOldestQueued(ctx, nowIso);
+  if (!job) return { ran: false };
+
+  let task = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [job.task_id])[0] || null;
+  try {
+    if (!task) {
+      failJob(ctx, job, "task_missing", ctx.now());
+      return { ran: true };
+    }
+    if (!isHeadlessAssignee(env, task.assigned_ai) || (task.status !== "inbox" && task.status !== "working")) {
+      failJob(ctx, job, "task_not_runnable", ctx.now());
+      return { ran: true };
+    }
+
+    if (monthlyUsage(ctx, ctx.now()) > monthlyTaskCap(env)) {
+      await failAndBlock(
+        ctx, job, task, "monthly_headless_cap_reached",
+        "Headless monthly task cap reached. This task was blocked without calling the model.",
+        ctx.now(),
+        hooks,
+      );
+      return { ran: true };
+    }
+
+    const bundle = await hooks.readTaskBundle(ctx, task);
+    const userPrompt = buildUserPrompt(bundle);
+    if (userPrompt.length > promptCharCap(env)) {
+      await failAndBlock(
+        ctx, job, task, "prompt_too_large",
+        "Headless prompt exceeded the input character cap. This task was blocked without calling the model.",
+        ctx.now(),
+        hooks,
+      );
+      return { ran: true };
+    }
+    if (String(bundle.request || "").startsWith("enc:") || String(bundle.prompt || "").startsWith("enc:")) {
+      await failAndBlock(
+        ctx, job, task, "decrypt_failed",
+        "Headless run could not decrypt the task prompt.",
+        ctx.now(),
+        hooks,
+      );
+      return { ran: true };
+    }
+
+    task = startTaskIfPending(ctx, task);
+    const model = job.model || headlessModel(env);
+    const maxTokens = headlessMaxTokens(env);
+    const started = Date.now();
+    let raw;
+    try {
+      raw = await env.AI.run(model, {
+        messages: [
+          { role: "system", content: SYSTEM_PROMPT },
+          { role: "user", content: userPrompt },
+        ],
+        max_tokens: maxTokens,
+      });
+    } catch (err) {
+      await failAndBlock(
+        ctx, job, task, "ai_run_failed",
+        "Headless model call failed. The task was blocked.",
+        ctx.now(),
+        hooks,
+      );
+      return { ran: true };
+    }
+    const latency = Math.max(0, Date.now() - started);
+    const parsed = parseHeadlessResponse(raw);
+    if (parsed.finishReason === "length") {
+      updateRow(ctx.sql, "headless_jobs", job.id, {
+        input_tokens: parsed.inputTokens,
+        output_tokens: parsed.outputTokens,
+        latency_ms: latency,
+      });
+      await failAndBlock(
+        ctx, job, task, "truncated_max_tokens",
+        "Headless model output was truncated at max_tokens. The task was blocked and not marked done.",
+        ctx.now(),
+        hooks,
+      );
+      return { ran: true };
+    }
+    if (!parsed.text) {
+      updateRow(ctx.sql, "headless_jobs", job.id, {
+        input_tokens: parsed.inputTokens,
+        output_tokens: parsed.outputTokens,
+        latency_ms: latency,
+      });
+      await failAndBlock(
+        ctx, job, task, "empty_response",
+        "Headless model returned an empty answer. The task was blocked and not marked done.",
+        ctx.now(),
+        hooks,
+      );
+      return { ran: true };
+    }
+
+    await hooks.completeTask(ctx, task, parsed.text);
+    updateRow(ctx.sql, "headless_jobs", job.id, {
+      status: "done",
+      input_tokens: parsed.inputTokens,
+      output_tokens: parsed.outputTokens,
+      latency_ms: latency,
+      error: null,
+      completed_at: ctx.now(),
+    });
+    return { ran: true };
+  } catch (err) {
+    const current = ctx.sql.all(`SELECT * FROM headless_jobs WHERE id = ?`, [job.id])[0];
+    if (current && current.status === "running") {
+      await failAndBlock(
+        ctx, current, task, "headless_exception",
+        "Headless run failed unexpectedly. The task was blocked.",
+        ctx.now(),
+        hooks,
+      );
+    }
+    return { ran: true };
+  } finally {
+    if (queuedRemain(ctx) && typeof ctx.scheduleAlarm === "function") {
+      await ctx.scheduleAlarm(HEADLESS_ALARM_CONTINUE_MS);
+    }
+  }
+}

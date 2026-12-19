@@ -22,6 +22,7 @@ import {
   storedLicense,
   fireScheduled,
   persistSideEffects,
+  runLicenseHeadlessAlarm,
   shredSilo,
   sweepLicense,
   describeTask,
@@ -406,7 +407,34 @@ export class LicenseSilo {
       resendApiKey: this.env && this.env.RESEND_API_KEY || "",
       fetch: this.env && typeof this.env.fetch === "function" ? this.env.fetch : fetch,
       waitUntil: typeof this.ctx.waitUntil === "function" ? this.ctx.waitUntil.bind(this.ctx) : null,
+      env: this.env,
+      scheduleAlarm: delayMs => this.scheduleAlarm(delayMs),
     };
+  }
+
+  async scheduleAlarm(delayMs) {
+    const storage = this.ctx && this.ctx.storage;
+    if (!storage || typeof storage.setAlarm !== "function") return;
+    const when = Date.now() + Math.max(0, Number(delayMs) || 0);
+    let existing = null;
+    if (typeof storage.getAlarm === "function") {
+      existing = await storage.getAlarm();
+    }
+    if (existing != null && Number(existing) <= when) return;
+    await storage.setAlarm(when);
+  }
+
+  async alarm() {
+    await this.ready;
+    const license = storedLicense(this.sql, {});
+    if (!license || license.shredded) return;
+    migrateDo(this.sql, license.id);
+    const ctx = await this.context(license, {});
+    await migrateContentHashes(ctx);
+    await runLicenseHeadlessAlarm(ctx);
+    if (ctx.notifyPending && ctx.notifyPending.length) {
+      await Promise.all(ctx.notifyPending.splice(0, ctx.notifyPending.length));
+    }
   }
 }
 
