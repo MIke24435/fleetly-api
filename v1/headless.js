@@ -109,7 +109,10 @@ export function utcMonthStartIso(nowIso) {
 }
 
 export function stripThinkWrappers(text) {
-  return String(text || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  return String(text || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<think>[\s\S]*$/gi, "")
+    .trim();
 }
 
 export function parseHeadlessResponse(raw) {
@@ -302,11 +305,27 @@ function buildUserPrompt(bundle) {
   return parts.join("\n\n");
 }
 
+function reloadTask(ctx, taskId) {
+  if (!taskId) return null;
+  return ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId])[0] || null;
+}
+
+function taskChangedMidflight(env, task) {
+  if (!task) return true;
+  if (task.status === "done" || task.status === "archived") return true;
+  if (!isHeadlessAssignee(env, task.assigned_ai)) return true;
+  return false;
+}
+
 async function failAndBlock(ctx, job, task, code, explanation, nowIso, hooks) {
-  failJob(ctx, job, code, nowIso);
-  if (task && task.status !== "done" && task.status !== "archived") {
-    await blockTask(ctx, task, explanation, hooks);
+  const current = reloadTask(ctx, task && task.id);
+  if (taskChangedMidflight(ctx.env || {}, current)) {
+    failJob(ctx, job, "task_changed_midflight", nowIso);
+    return current;
   }
+  failJob(ctx, job, code, nowIso);
+  await blockTask(ctx, current, explanation, hooks);
+  return current;
 }
 
 export async function runHeadlessAlarm(ctx, hooks) {
@@ -385,6 +404,11 @@ export async function runHeadlessAlarm(ctx, hooks) {
       );
       return { ran: true };
     }
+    task = reloadTask(ctx, task.id);
+    if (taskChangedMidflight(env, task)) {
+      failJob(ctx, job, "task_changed_midflight", ctx.now());
+      return { ran: true };
+    }
     const latency = Math.max(0, Date.now() - started);
     const parsed = parseHeadlessResponse(raw);
     if (parsed.finishReason === "length") {
@@ -429,8 +453,9 @@ export async function runHeadlessAlarm(ctx, hooks) {
   } catch (err) {
     const current = ctx.sql.all(`SELECT * FROM headless_jobs WHERE id = ?`, [job.id])[0];
     if (current && current.status === "running") {
+      const code = err && err.code === "task_changed_midflight" ? "task_changed_midflight" : "headless_exception";
       await failAndBlock(
-        ctx, current, task, "headless_exception",
+        ctx, current, task, code,
         "Headless run failed unexpectedly. The task was blocked.",
         ctx.now(),
         hooks,

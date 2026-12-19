@@ -27,7 +27,7 @@ import {
   safeDisplay,
   sendNotifyEmail,
 } from "./notify.js";
-import { maybeEnqueueHeadless, runHeadlessAlarm } from "./headless.js";
+import { isHeadlessAssignee, maybeEnqueueHeadless, runHeadlessAlarm } from "./headless.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -3653,7 +3653,13 @@ export async function writeHeadlessNote(ctx, task, body) {
 
 export async function completeHeadlessTask(ctx, task, resultMd) {
   const current = reload(ctx, task.id);
-  if (!current) throw new SiloError("not_found", "No task with that task_no.");
+  if (!current) throw new SiloError("task_changed_midflight", "The task changed while CloudDeepSeek was running.");
+  if (current.status === "done" || current.status === "archived") {
+    throw new SiloError("task_changed_midflight", "The task changed while CloudDeepSeek was running.");
+  }
+  if (!isHeadlessAssignee(ctx.env || {}, current.assigned_ai)) {
+    throw new SiloError("task_changed_midflight", "The task changed while CloudDeepSeek was running.");
+  }
   if (current.status === "inbox") {
     const now = ctx.now();
     updateRow(ctx.sql, "tasks", current.id, {

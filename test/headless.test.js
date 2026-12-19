@@ -101,6 +101,8 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     assert.equal(headlessMaxTokens({ HEADLESS_AI_MAX_TOKENS: "12" }), 1024);
     assert.equal(headlessMaxTokens({ HEADLESS_AI_MAX_TOKENS: "999999" }), 48000);
     assert.equal(stripThinkWrappers("<think>secret</think>\nAnswer"), "Answer");
+    assert.equal(stripThinkWrappers("<think>reasoning without closing tag"), "");
+    assert.equal(stripThinkWrappers("Keep this\n<THINK>truncated"), "Keep this");
     const parsed = parseHeadlessResponse({
       choices: [{ message: { content: "<think>x</think>\nDone work", reasoning_content: "nope" }, finish_reason: "stop" }],
       usage: { prompt_tokens: 3, completion_tokens: 4 },
@@ -297,6 +299,71 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     const job = sql.all("SELECT status, error FROM headless_jobs")[0];
     assert.equal(job.status, "failed");
     assert.equal(job.error, "ai_run_failed");
+  });
+
+  it("fails unclosed think-only output as empty_response and blocks the task", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+    env.AI = mockAi(() => ({
+      choices: [{
+        message: { content: "<think>reasoning without closing tag" },
+        finish_reason: "stop",
+      }],
+    }));
+    await mcp(env, KEY, "tasks", { action: "queue", request: "Unclosed think", assigned_ai: "CloudDeepSeek" });
+    await fireAlarm(silos, created.license_id);
+    const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "blocked");
+    const job = sql.all("SELECT status, error FROM headless_jobs")[0];
+    assert.equal(job.status, "failed");
+    assert.equal(job.error, "empty_response");
+    assert.equal(sql.all("SELECT status FROM tasks WHERE status = 'done'").length, 0);
+  });
+
+  it("does not clobber a task archived or reassigned during AI.run", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+
+    env.AI = mockAi(async () => {
+      const archived = await mcp(env, KEY, "tasks", { action: "archive", task_no: 1 });
+      assert.equal(archived.isError, false, archived.text);
+      return {
+        choices: [{ message: { content: "Should not be saved" }, finish_reason: "stop" }],
+      };
+    });
+    await mcp(env, KEY, "tasks", { action: "queue", request: "Archive mid success", assigned_ai: "CloudDeepSeek" });
+    const sql = sqlOf(silos, created.license_id);
+    await fireAlarm(silos, created.license_id);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "archived");
+    assert.equal(sql.all("SELECT error FROM headless_jobs WHERE task_id = (SELECT id FROM tasks WHERE task_no = 1)")[0].error, "task_changed_midflight");
+
+    env.AI = mockAi(async () => {
+      const archived = await mcp(env, KEY, "tasks", { action: "archive", task_no: 2 });
+      assert.equal(archived.isError, false, archived.text);
+      throw new Error("provider_down");
+    });
+    await mcp(env, KEY, "tasks", { action: "queue", request: "Archive mid failure", assigned_ai: "CloudDeepSeek", force: true });
+    await fireAlarm(silos, created.license_id);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 2")[0].status, "archived");
+    assert.equal(sql.all("SELECT error FROM headless_jobs WHERE task_id = (SELECT id FROM tasks WHERE task_no = 2)")[0].error, "task_changed_midflight");
+
+    env.AI = mockAi(async () => {
+      const moved = await mcp(env, KEY, "tasks", { action: "update", task_no: 3, assigned_ai: "Muse" });
+      assert.equal(moved.isError, false, moved.text);
+      return {
+        choices: [{ message: { content: "CloudDeepSeek should not complete this" }, finish_reason: "stop" }],
+      };
+    });
+    await mcp(env, KEY, "tasks", { action: "queue", request: "Reassign midflight", assigned_ai: "CloudDeepSeek", force: true });
+    await fireAlarm(silos, created.license_id);
+    const reassigned = sql.all("SELECT status, assigned_ai, result_md FROM tasks WHERE task_no = 3")[0];
+    assert.equal(reassigned.assigned_ai, "Muse");
+    assert.notEqual(reassigned.status, "done");
+    assert.notEqual(reassigned.status, "blocked");
+    assert.equal(reassigned.result_md, null);
+    assert.equal(sql.all("SELECT error FROM headless_jobs WHERE task_id = (SELECT id FROM tasks WHERE task_no = 3)")[0].error, "task_changed_midflight");
   });
 
   it("does not let license B inherit license A's allowlist", async () => {
