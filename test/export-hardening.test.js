@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import worker from "../worker.js";
 import { ADMIN, ADMIN_KEY, makeEnv, sqlOf } from "../v1/harness.js";
-import { exportLicense, restoreLicense, exportZip, readZipJson, readZipTasksJson } from "../v1/backup.js";
+import { EXPORT_TABLES, exportLicense, restoreLicense, exportZip, readZipJson, readZipTasksJson } from "../v1/backup.js";
 
 const DAY = 24 * 60 * 60 * 1000;
 const INTERNAL_LEAKS = [
@@ -265,4 +265,93 @@ describe("buyer export and admin backup", { concurrency: false }, () => {
     restoreLicense(sql, library);
     assert.equal(sql.all("SELECT request FROM tasks WHERE task_no = 1")[0].request, sealed);
   });
+
+  it("rejects incomplete admin restores before deleting any workspace tables", async () => {
+    const { env, silos } = await makeEnv();
+    const key = "FL-EXP04-BADB";
+    const created = await register(env, key);
+    const { claudeKey } = await seedFleet(env, key);
+    await finishTask(env, key, claudeKey, "Keep this backup prompt", "Keep this backup result");
+    const sql = sqlOf(silos, created.license_id);
+    const before = snapshotWorkspace(sql);
+    const valid = exportLicense(sql);
+
+    const cors = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "OPTIONS",
+    }), env);
+    assert.equal(String(cors.headers.get("access-control-allow-headers") || "").includes("x-admin-secret"), false);
+
+    const limited = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-secret": ADMIN },
+      body: JSON.stringify({ license_id: created.license_id, backup: valid }),
+    }), Object.assign({}, env, { RL_ADMIN: { async limit() { return { success: false }; } } }));
+    assert.equal(limited.status, 429);
+
+    const cases = [
+      { format: "fleetly-license-backup" },
+      { format: "fleetly-license-backup", tables: {} },
+      { format: "fleetly-license-backup", tables: "x" },
+      omitTable(valid, "notes"),
+    ];
+    for (const backup of cases) {
+      const res = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/restore", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-admin-secret": ADMIN },
+        body: JSON.stringify({ license_id: created.license_id, backup }),
+      }), env);
+      assert.equal(res.status, 400, JSON.stringify(backup.tables));
+      assert.equal((await res.json()).error, "bad_backup");
+      assert.deepEqual(snapshotWorkspace(sql), before);
+    }
+
+    const restored = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-secret": ADMIN },
+      body: JSON.stringify({ license_id: created.license_id, backup: valid }),
+    }), env);
+    assert.equal(restored.status, 200);
+    assert.equal((await restored.json()).restored, true);
+    assert.deepEqual(snapshotWorkspace(sql), before);
+  });
+
+  it("rejects restoring license A into license B and leaves B intact", async () => {
+    const { env, silos } = await makeEnv();
+    const keyA = "FL-EXP05-AAAA";
+    const keyB = "FL-EXP05-BBBB";
+    const createdA = await register(env, keyA);
+    const createdB = await register(env, keyB);
+    const fleetA = await seedFleet(env, keyA);
+    const fleetB = await seedFleet(env, keyB);
+    await finishTask(env, keyA, fleetA.claudeKey, "License A prompt", "License A result");
+    await finishTask(env, keyB, fleetB.claudeKey, "License B prompt", "License B result");
+    const sqlA = sqlOf(silos, createdA.license_id);
+    const sqlB = sqlOf(silos, createdB.license_id);
+    const backupA = exportLicense(sqlA);
+    const beforeB = snapshotWorkspace(sqlB);
+
+    const res = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-secret": ADMIN },
+      body: JSON.stringify({ license_id: createdB.license_id, backup: backupA }),
+    }), env);
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error, "license_mismatch");
+    assert.deepEqual(snapshotWorkspace(sqlB), beforeB);
+    assert.equal(sqlB.all("SELECT value FROM settings WHERE key = 'license_id'")[0].value, createdB.license_id);
+  });
 });
+
+function omitTable(backup, name) {
+  const copy = JSON.parse(JSON.stringify(backup));
+  delete copy.tables[name];
+  return copy;
+}
+
+function snapshotWorkspace(sql) {
+  const snap = {};
+  for (const name of EXPORT_TABLES) {
+    snap[name] = sql.all(`SELECT * FROM ${name}`);
+  }
+  return snap;
+}

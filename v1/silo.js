@@ -3446,8 +3446,8 @@ export function exportAdminBackup(sql) {
   return exportLicense(sql);
 }
 
-export function restoreAdminBackup(sql, backup) {
-  restoreLicense(sql, backup);
+export function restoreAdminBackup(sql, backup, targetLicenseId) {
+  restoreLicense(sql, backup, targetLicenseId);
 }
 
 function taskLookup(args) {
