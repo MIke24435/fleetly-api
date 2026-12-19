@@ -376,7 +376,7 @@ describe("task completion notifications", { concurrency: false }, () => {
     assert.equal(view.text.includes("https://hooks.example/changed"), false);
   });
 
-  it("rejects SSRF webhook saves and keeps secrets out of reads and query.sql", async () => {
+  it("rejects SSRF webhook saves and keeps secrets out of reads and disabled query", async () => {
     const { env, silos } = await makeEnv();
     const created = await register(env, KEY);
     const museKey = await onboard(env, "Muse");
@@ -422,14 +422,17 @@ describe("task completion notifications", { concurrency: false }, () => {
     assert.equal(fieldRead.text.includes("Claude"), false);
 
     const sql = await mcp(env, KEY, "query", { action: "sql", sql: "SELECT * FROM connections" });
-    assert.equal(sql.isError, false, sql.text);
+    assert.equal(sql.isError, true, sql.text);
+    assert.match(sql.text, /query_disabled/);
     assert.equal(sql.text.includes("webhook_secret"), false);
     assert.equal(sql.text.includes("notify_email"), false);
     assert.equal(sql.text.includes(secret), false);
     const blocked = await mcp(env, KEY, "query", { action: "sql", sql: "SELECT webhook_secret FROM connections" });
     assert.equal(blocked.isError, true, blocked.text);
+    assert.match(blocked.text, /query_disabled/);
     const log = await mcp(env, KEY, "query", { action: "sql", sql: "SELECT * FROM notify_log" });
     assert.equal(log.isError, true, log.text);
+    assert.match(log.text, /query_disabled/);
     const stored = sqlOf(silos, created.license_id).all(
       "SELECT webhook_url, webhook_secret, notify_email FROM connections WHERE vendor = ?",
       ["Muse"],

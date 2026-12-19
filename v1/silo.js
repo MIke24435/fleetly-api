@@ -8,26 +8,11 @@ import { ulid } from "./ulid.js";
 import { sha256Hex, hmacHex, encryptBytes, decryptBytes, contentAad, bytesToB64, b64ToBytes, contentHashHex, CONTENT_HASH_INFO } from "./crypto.js";
 import { buildMetric } from "./metrics.js";
 import { writeOpenCounts } from "./counts.js";
-import { utf8 } from "./backup.js";
+import { utf8, exportLicense, restoreLicense } from "./backup.js";
 import { formatEt, formatEtDate, plainReply, quotaLine, QUOTA_LEGEND, rosterLines, taskLegend, taskRowLine, wrapPlain } from "./reply.js";
 import { issuePingToken } from "./ping.js";
 import { monthStartIso, PLAN_CAPS, slotUpgradeMessage, taskUpgradeMessage, FULL_RETENTION_DAYS, FREE_HISTORY_DAYS, FREE_HISTORY_NOTE } from "./plans.js";
-import {
-  BLOCKED_COLUMNS,
-  QUERY_TEXT_NOTE,
-  QUERY_TEXT_SEARCH_HINT,
-  QUERYABLE_TABLES,
-  SqlReadError,
-  applyHistoryWindow,
-  assertReadOnlySql,
-  discoverSchema,
-  encodeSqlResult,
-  historyScopedTableSql,
-  rowLimit,
-  stripBlockedColumns,
-  usesEncryptedTextSearch,
-  wrapLimitedSql,
-} from "./sql-read.js";
+import { QUERY_DISABLED_CODE, QUERY_DISABLED_MESSAGE } from "./mcp.js";
 import {
   NotifyError,
   assertSafeEmail,
@@ -330,6 +315,9 @@ export function featuresFor(tool, action, args) {
 
 export async function runTool(ctx, tool, action, args) {
   assertWritable(ctx);
+  if (tool === "query") {
+    throw new SiloError(QUERY_DISABLED_CODE, QUERY_DISABLED_MESSAGE);
+  }
   if (tool === "tasks" && TASK_GET_ALIASES[action]) action = TASK_GET_ALIASES[action];
   const started = performance.now();
   if (tool === "tasks" && action === "queue" && ctx.actor && ctx.actor.kind === "connection") {
@@ -379,7 +367,6 @@ async function perform(ctx, tool, action, args) {
   }
   if (tool === "help" && (action === "show" || action === "all")) return helpText(action, args);
   if (tool === "kb") return performKb(ctx, action, args);
-  if (tool === "query") return performQuery(ctx, action, args);
   throw new SiloError("unknown_action", "Unknown action.");
 }
 
@@ -408,7 +395,6 @@ const HELP_MORE = [
   "14. append · add a follow-up entry",
   "15. update · change task fields",
   "16. reopen · send a done task back",
-  "17. query · schema and read-only SQL",
 ];
 
 function helpWantsAll(action, args) {
@@ -3379,153 +3365,89 @@ async function performKb(ctx, action, args) {
   ], { read: true });
 }
 
-function sqlParams(args) {
-  if (!args || args.params == null || args.params === "") return [];
-  if (Array.isArray(args.params)) return args.params;
-  if (typeof args.params === "string") {
-    try {
-      const parsed = JSON.parse(args.params);
-      if (Array.isArray(parsed)) return parsed;
-    } catch (e) { /* fall through */ }
-  }
-  throw new SiloError("bad_params", "params must be an array.");
-}
-
-function quoteSqlIdent(name) {
-  return '"' + String(name || "").replace(/"/g, '""') + '"';
-}
-
-function sealedSqlIndex(ctx, cutoff) {
-  const index = new Map();
-  for (const table of QUERYABLE_TABLES) {
-    let columns;
-    try {
-      columns = [...tableColumns(ctx.sql, table)];
-    } catch (e) {
-      continue;
-    }
-    if (!columns.includes("id")) continue;
-    const readable = columns.filter(column => !BLOCKED_COLUMNS.has(String(column || "").toLowerCase()));
-    const scoped = historyScopedTableSql(table, cutoff);
-    let stored;
-    try {
-      stored = ctx.sql.all(
-        "SELECT " + readable.map(quoteSqlIdent).join(", ") + " FROM (" + scoped.sql + ") AS fleetly_idx",
-        scoped.params,
-      );
-    } catch (e) {
-      continue;
-    }
-    for (const row of stored) {
-      const id = row && row.id != null ? String(row.id) : "";
-      if (!id) continue;
-      for (const column of readable) {
-        if (column === "id") continue;
-        const value = row[column];
-        if (value == null || !String(value).startsWith("enc:")) continue;
-        index.set(String(value), { table, id, column });
-      }
-    }
-  }
-  return index;
-}
-
-async function openSqlCell(ctx, value, record) {
-  if (!record) return null;
-  try {
-    return await openText(ctx, record.table + ":" + record.id + ":" + record.column, value);
-  } catch (e) {
-    return null;
-  }
-}
-
-async function decryptSqlRows(ctx, rows, cutoff) {
-  const pending = (rows || []).some(row =>
-    Object.values(row || {}).some(value => value != null && String(value).startsWith("enc:")),
-  );
-  const index = pending ? sealedSqlIndex(ctx, cutoff) : null;
-  const out = [];
-  for (const row of rows || []) {
-    const copy = {};
-    for (const [column, value] of Object.entries(row || {})) {
-      if (BLOCKED_COLUMNS.has(String(column || "").toLowerCase())) continue;
-      if (value == null || !String(value).startsWith("enc:")) {
-        copy[column] = value;
-        continue;
-      }
-      copy[column] = await openSqlCell(ctx, value, index && index.get(String(value)));
-    }
-    out.push(copy);
-  }
-  return out;
-}
-
-async function performQuery(ctx, action, args) {
+export async function exportBuyerTasks(ctx) {
   requireOwner(ctx);
-  if (action === "schema") {
-    const tables = discoverSchema(ctx.sql);
-    const lines = tables.map(table => table.name + " · " + table.columns.map(col => col.name).join(", "));
-    lines.push(QUERY_TEXT_NOTE);
-    historyNoteLines(ctx, lines);
-    return spoken("Schema", lines, {
-      read: true,
-      data: { tables, history_days: historyCutoffIso(ctx) ? FREE_HISTORY_DAYS : null },
+  const cutoff = historyCutoffIso(ctx);
+  const rows = ctx.sql.all(
+    `SELECT id, task_no, status, assigned_ai, category, priority, project, tags,
+            request, prompt, result_md, result_r2_key, created_at, completed_at, due_at
+     FROM tasks
+     WHERE (? IS NULL OR created_at >= ?)
+     ORDER BY task_no`,
+    [cutoff, cutoff],
+  );
+  const tasks = [];
+  for (const row of rows) {
+    tasks.push(await exportBuyerTask(ctx, row));
+  }
+  return {
+    format: "fleetly-tasks-export",
+    exported_at: ctx.now(),
+    tasks,
+  };
+}
+
+async function exportBuyerTask(ctx, task) {
+  const request = await taskPrompt(ctx, task);
+  const result = (task.result_md || task.result_r2_key) ? await taskResult(ctx, task) : "";
+  const notes = await exportBuyerNotes(ctx, task);
+  return {
+    task_no: task.task_no,
+    status: task.status || null,
+    assigned_ai: task.assigned_ai || null,
+    category: task.category || null,
+    priority: task.priority || null,
+    project: task.project || null,
+    tags: task.tags || null,
+    request: request || "",
+    result: result || "",
+    notes,
+    created_at: task.created_at || null,
+    completed_at: task.completed_at || null,
+    due_at: task.due_at || null,
+  };
+}
+
+async function exportBuyerNotes(ctx, task) {
+  const notes = [];
+  const noteRows = ctx.sql.all(
+    `SELECT id, author, body_md, created_at FROM notes WHERE task_id = ? ORDER BY created_at, id`,
+    [task.id],
+  );
+  for (const row of noteRows) {
+    const content = await openText(ctx, "notes:" + row.id + ":body_md", row.body_md);
+    notes.push({
+      author: row.author || "owner",
+      ai: null,
+      subject: "Note",
+      content: content || "",
+      created_at: row.created_at || null,
     });
   }
-  const rawSql = args.sql || args.query || args.statement || args.q;
-  if (!rawSql) return performQuery(ctx, "schema", args);
-  let statement;
-  try {
-    statement = assertReadOnlySql(rawSql);
-  } catch (err) {
-    if (err instanceof SqlReadError) throw new SiloError(err.code, err.message);
-    throw err;
+  const entryRows = ctx.sql.all(
+    `SELECT id, subject, ai, content, created_at FROM task_entries WHERE task_id = ? ORDER BY created_at, id`,
+    [task.id],
+  );
+  for (const row of entryRows) {
+    const content = await openText(ctx, "task_entries:" + row.id + ":content", row.content);
+    notes.push({
+      author: row.ai || "AI",
+      ai: row.ai || null,
+      subject: row.subject || "Follow-up",
+      content: content || "",
+      created_at: row.created_at || null,
+    });
   }
-  const cutoff = historyCutoffIso(ctx);
-  let windowed;
-  try {
-    windowed = applyHistoryWindow(statement, cutoff);
-  } catch (err) {
-    if (err instanceof SqlReadError) throw new SiloError(err.code, err.message);
-    throw err;
-  }
-  const limit = rowLimit(args.limit);
-  const wrapped = wrapLimitedSql(windowed.sql, limit);
-  const params = windowed.params.concat(sqlParams(args));
-  let rows;
-  try {
-    rows = ctx.sql.all(wrapped, params);
-  } catch (err) {
-    throw new SiloError("sql_error", "The query could not run. Check table and column names.");
-  }
-  const truncated = rows.length > limit;
-  if (truncated) rows = rows.slice(0, limit);
-  const stripped = stripBlockedColumns(rows);
-  const opened = await decryptSqlRows(ctx, stripped, cutoff);
-  try {
-    encodeSqlResult(opened);
-  } catch (err) {
-    if (err instanceof SqlReadError) throw new SiloError(err.code, err.message);
-    throw err;
-  }
-  const lines = [opened.length + " row" + (opened.length === 1 ? "" : "s")];
-  if (truncated) lines.push("Row cap reached. Add LIMIT or narrow the query.");
-  if (!opened.length && usesEncryptedTextSearch(statement)) lines.push(QUERY_TEXT_SEARCH_HINT);
-  lines.push(QUERY_TEXT_NOTE);
-  historyNoteLines(ctx, lines);
-  for (const row of opened.slice(0, 12)) {
-    lines.push(Object.keys(row).map(key => key + "=" + clip(row[key] == null ? "" : String(row[key]), 40)).join(" · "));
-  }
-  return spoken("Query", lines, {
-    read: true,
-    preserve: true,
-    data: {
-      rows: opened,
-      row_count: opened.length,
-      truncated,
-      history_days: cutoff ? FREE_HISTORY_DAYS : null,
-    },
-  });
+  notes.sort((left, right) => String(left.created_at || "").localeCompare(String(right.created_at || "")));
+  return notes;
+}
+
+export function exportAdminBackup(sql) {
+  return exportLicense(sql);
+}
+
+export function restoreAdminBackup(sql, backup, targetLicenseId) {
+  restoreLicense(sql, backup, targetLicenseId);
 }
 
 function taskLookup(args) {

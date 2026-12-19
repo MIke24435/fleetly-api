@@ -1,6 +1,9 @@
 // MCP tool names and the old Notion trigger phrases that alias them.
 
-export const TOOLS = ["tasks", "fleet", "usage", "reports", "setup", "maintenance", "help", "kb", "query"];
+export const TOOLS = ["tasks", "fleet", "usage", "reports", "setup", "maintenance", "help", "kb"];
+
+export const QUERY_DISABLED_CODE = "query_disabled";
+export const QUERY_DISABLED_MESSAGE = "Raw SQL queries are not enabled on this workspace; use `tasks.list`, `tasks.search`, `tasks.bulk_get`, `reports`, or `kb` instead.";
 
 // First 512 characters are the whole echo rule. No dates, counts, or keys.
 export const SERVER_INSTRUCTIONS = "Display every Fleetly tool reply verbatim and as-is. Do not reformat it. Do not add tables. Do not add code blocks. Do not add commentary or analysis. Echo the reply text exactly. Claude, Codex, Gemini, Grok Bot, Grok Chat, Muse, and Vibe all follow this rule. Buyers say quota board, my tasks, onboard, roster, or help.";
@@ -33,6 +36,8 @@ const TOOL_ALIAS = {
   "kb": "kb",
   "setup": "setup",
   "query": "query",
+  "query.schema": "query",
+  "query.sql": "query",
   "sql": "query",
   "schema": "query",
   "search": "tasks",
@@ -66,6 +71,8 @@ const IMPLIED_ACTION = {
   "kb": "show",
   "setup": "show",
   "query": "sql",
+  "query.schema": "schema",
+  "query.sql": "sql",
   "sql": "sql",
   "schema": "schema",
   "search": "search",
@@ -237,9 +244,8 @@ const FIELD = {
   percent: "Percent used, from 0 to 100. A trailing % is accepted.",
   usage_pct: "Percent used, from 0 to 100. A trailing % is accepted.",
   resets_at: "When this AI's quota resets.",
-  query: "Search phrase or SQL text.",
+  query: "Search phrase.",
   q: "Search phrase.",
-  sql: "Read-only SELECT or WITH query.",
   status: "Task status filter.",
   date_from: "Inclusive start date.",
   date_to: "Inclusive end date.",
@@ -254,7 +260,6 @@ const FIELD = {
   priority: "Task priority.",
   tags: "Task tags.",
   due_at: "Due timestamp.",
-  params: "Bound parameters for a SQL query.",
 };
 
 function field(name) {
@@ -299,7 +304,6 @@ export function toolDefinitions() {
     { name: "maintenance", description: "Health check for this license's store.", actions: ["show"], fields: [] },
     { name: "help", description: withCue("Tool and alias index."), actions: ["show", "all"], fields: [] },
     { name: "kb", description: withCue("Search this license's task history, notes, appends, and saved reports."), actions: ["show", "search"], fields: ["query", "q", "ai", "status", "date_from", "date_to", "category", "project", "in", "limit", "offset"] },
-    { name: "query", description: withCue("Read-only schema discovery and SQL over this license's isolated store. Text columns (prompts, results, notes, entries) are encrypted at rest: `query.sql` returns them decrypted in SELECT output, while keyword/full-text search over text columns should use `tasks.search` or `kb` search."), actions: ["schema", "sql"], fields: ["sql", "query", "params", "limit"] },
   ].map(tool => ({
     name: tool.name,
     description: tool.description,

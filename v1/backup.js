@@ -3,10 +3,51 @@
 
 import { TABLES } from "./schema.js";
 
-const EXPORT_TABLES = [
+export const EXPORT_TABLES = [
   "tasks", "entries", "task_entries", "task_audit", "connections", "usage_snapshots", "notes",
   "saved_reports", "saved_queries", "attachments", "settings",
 ];
+
+function isPlainObject(value) {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function validateLicenseBackup(backup) {
+  if (!backup || backup.format !== "fleetly-license-backup") {
+    throw new Error("bad_backup");
+  }
+  const tables = backup.tables;
+  if (!isPlainObject(tables)) throw new Error("bad_backup");
+  for (const name of EXPORT_TABLES) {
+    if (!Object.prototype.hasOwnProperty.call(tables, name)) throw new Error("bad_backup");
+    const rows = tables[name];
+    if (!Array.isArray(rows)) throw new Error("bad_backup");
+    for (const row of rows) {
+      if (!isPlainObject(row)) throw new Error("bad_backup");
+    }
+  }
+}
+
+export function backupLicenseId(backup) {
+  validateLicenseBackup(backup);
+  for (const row of backup.tables.settings) {
+    if (row && row.key === "license_id" && row.value != null && String(row.value).trim()) {
+      return String(row.value);
+    }
+  }
+  return "";
+}
+
+function currentLicenseId(sql) {
+  try {
+    const rows = sql.all(`SELECT value FROM settings WHERE key = 'license_id'`);
+    return rows[0] && rows[0].value != null ? String(rows[0].value) : "";
+  } catch (e) {
+    return "";
+  }
+}
 
 export function exportLicense(sql) {
   const versionRows = sql.all(`SELECT version FROM schema_version WHERE id = 1`);
@@ -25,14 +66,17 @@ export function exportLicense(sql) {
   };
 }
 
-export function restoreLicense(sql, backup) {
-  if (!backup || backup.format !== "fleetly-license-backup") {
-    throw new Error("bad_backup");
+export function restoreLicense(sql, backup, targetLicenseId) {
+  validateLicenseBackup(backup);
+  const target = String(targetLicenseId || currentLicenseId(sql) || "").trim();
+  const source = backupLicenseId(backup);
+  if (!target || !source || source !== target) {
+    throw new Error("license_mismatch");
   }
   sql.transaction(() => {
     for (const name of EXPORT_TABLES) {
       sql.run(`DELETE FROM ${name}`);
-      const rows = (backup.tables && backup.tables[name]) || [];
+      const rows = backup.tables[name];
       for (const row of rows) {
         const keys = Object.keys(row).filter(key => row[key] !== undefined);
         if (!keys.length) continue;
@@ -53,10 +97,21 @@ export function exportZip(backup) {
   return zipStore([{ name: "license.json", data: utf8(JSON.stringify(backup)) }]);
 }
 
+export function exportTasksZip(payload) {
+  return zipStore([{ name: "tasks.json", data: utf8(JSON.stringify(payload)) }]);
+}
+
 export function readZipJson(bytes) {
   const files = unzipStore(bytes);
   const file = files.find(item => item.name === "license.json");
   if (!file) throw new Error("zip missing license.json");
+  return JSON.parse(new TextDecoder().decode(file.data));
+}
+
+export function readZipTasksJson(bytes) {
+  const files = unzipStore(bytes);
+  const file = files.find(item => item.name === "tasks.json");
+  if (!file) throw new Error("zip missing tasks.json");
   return JSON.parse(new TextDecoder().decode(file.data));
 }
 

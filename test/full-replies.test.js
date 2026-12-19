@@ -251,6 +251,7 @@ describe("full task text and reply polish", { concurrency: false }, () => {
       assert.match(all.text, /log usage/);
       assert.match(all.text, /reports · save or load a report/);
       assert.match(all.text, /health check/);
+      assert.equal(all.text.includes("query"), false);
       assert.equal(all.text.includes("1. quota board"), false);
       for (const line of phoneLines(all.text)) assert.ok(charLen(line) <= 60, line);
     }
