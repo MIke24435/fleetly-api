@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 export const TABLES = new Set([
   "tasks",
@@ -18,6 +18,7 @@ export const TABLES = new Set([
   "task_entries",
   "task_audit",
   "notify_log",
+  "headless_jobs",
 ]);
 
 const V1 = [
@@ -271,6 +272,25 @@ const V11 = [
   `CREATE INDEX idx_notify_log_created ON notify_log(created_at)`,
 ];
 
+// Headless Workers AI jobs. One active queued/running row per task.
+const V12 = [
+  `CREATE TABLE IF NOT EXISTS headless_jobs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    latency_ms INTEGER,
+    error TEXT,
+    created_at TEXT,
+    started_at TEXT,
+    completed_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_headless_jobs_status_created ON headless_jobs(status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_headless_jobs_task_status ON headless_jobs(task_id, status)`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
@@ -283,6 +303,7 @@ export const MIGRATIONS = [
   { version: 9, statements: V9 },
   { version: 10, statements: V10 },
   { version: 11, statements: V11 },
+  { version: 12, statements: V12 },
 ];
 
 export function ensureMeta(sql) {

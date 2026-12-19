@@ -65,6 +65,10 @@ function fakeCtx(db) {
         },
       },
       transactionSync(fn) { return sync.transaction(fn); },
+      alarmAt: null,
+      async setAlarm(when) { this.alarmAt = Number(when); },
+      async getAlarm() { return this.alarmAt; },
+      async deleteAlarm() { this.alarmAt = null; },
     },
     blockConcurrencyWhile(fn) { return Promise.resolve(fn()); },
     pending: [],
@@ -127,6 +131,9 @@ export async function makeEnv() {
         fetch(request) {
           fetches.n += 1;
           return silo.fetch(request);
+        },
+        alarm() {
+          return silo.alarm();
         },
       };
     },
