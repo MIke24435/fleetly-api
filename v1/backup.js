@@ -53,10 +53,21 @@ export function exportZip(backup) {
   return zipStore([{ name: "license.json", data: utf8(JSON.stringify(backup)) }]);
 }
 
+export function exportTasksZip(payload) {
+  return zipStore([{ name: "tasks.json", data: utf8(JSON.stringify(payload)) }]);
+}
+
 export function readZipJson(bytes) {
   const files = unzipStore(bytes);
   const file = files.find(item => item.name === "license.json");
   if (!file) throw new Error("zip missing license.json");
+  return JSON.parse(new TextDecoder().decode(file.data));
+}
+
+export function readZipTasksJson(bytes) {
+  const files = unzipStore(bytes);
+  const file = files.find(item => item.name === "tasks.json");
+  if (!file) throw new Error("zip missing tasks.json");
   return JSON.parse(new TextDecoder().decode(file.data));
 }
 

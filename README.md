@@ -58,6 +58,14 @@ database. The worker creates those tables if they are missing. Neither file
 is a migration for the update-send database. `GET /oauth/diagnostics` reads
 the rejection log and accepts only an `x-admin-key` operator.
 
+Customer MCP `tools/list` does not include `query`. `query`, `query.schema`,
+`query.sql`, and the `/api/v1/query` and `/api/v1/schema` routes return
+`query_disabled`. Buyers export decrypted tasks and results from
+`GET /api/v1/export` (JSON, or a zip with `tasks.json` when `format=zip`).
+The full 11-table backup and restore stay on `/api/v1/admin/backup` and
+`/api/v1/admin/restore` and require `ADMIN_SECRET` (`x-admin-secret`).
+A license key or OAuth token cannot call those routes.
+
 Each license is one Durable Object (`LicenseSilo`) with its own SQLite
 database. The class is a wrangler export, reached as `ctx.exports.LicenseSilo`,
 so a pull-request version upload does not need a migration tag production

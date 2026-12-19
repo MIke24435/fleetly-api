@@ -2,7 +2,7 @@
 // from a bearer key or OAuth token, then calls that license's Durable Object.
 // Tool arguments never select the license.
 
-import { secretsMatch, licenseEnding } from "../licensing.js";
+import { secretsMatch, licenseEnding, adminAuthorized } from "../licensing.js";
 import { clearPurgeRetry, coordinatorUsedByActiveLicense, forgetUpdateLicense, getUpdateLicense, purgeUpdateSendsForLicense } from "../update-sends.js";
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
@@ -12,7 +12,8 @@ import { ulid } from "./ulid.js";
 import { blobsFromR2, blobsFromS3, encryptingBlobs } from "./blobs.js";
 import { kvFromBinding, readOpenCounts, formatOpenSummary, deleteOpenCounts } from "./counts.js";
 import { versionFor, formatToolText, STABLE_VERSION } from "./version.js";
-import { normalizeCall, publicArgs, toolDefinitions, SERVER_INSTRUCTIONS } from "./mcp.js";
+import { normalizeCall, publicArgs, toolDefinitions, SERVER_INSTRUCTIONS, QUERY_DISABLED_CODE, QUERY_DISABLED_MESSAGE } from "./mcp.js";
+import { exportZip, exportTasksZip, readZipJson } from "./backup.js";
 import { plainReply } from "./reply.js";
 import {
   SiloError,
@@ -28,6 +29,9 @@ import {
   metricVendor,
   countClaimableTasks,
   importLicenseTasks,
+  exportBuyerTasks,
+  exportAdminBackup,
+  restoreAdminBackup,
   RETENTION_FALLBACK_DAYS,
   KEY_ENDED_RETENTION_DAYS,
 } from "./silo.js";
@@ -312,6 +316,19 @@ export class LicenseSilo {
           placeholder: true,
         });
       }
+      if (body.op === "export-tasks") {
+        const exported = await exportBuyerTasks(ctx);
+        return siloJson({ ok: true, export: exported });
+      }
+      if (body.op === "export-license") {
+        if (body.admin_backup !== true) return siloJson({ ok: false, error: "unauthorized" }, 403);
+        return siloJson({ ok: true, backup: exportAdminBackup(this.sql) });
+      }
+      if (body.op === "restore-license") {
+        if (body.admin_backup !== true) return siloJson({ ok: false, error: "unauthorized" }, 403);
+        restoreAdminBackup(this.sql, body.backup);
+        return siloJson({ ok: true, restored: true });
+      }
       const result = await runTool(ctx, body.tool, body.action, body.args || {});
       return siloJson({
         ok: true,
@@ -511,6 +528,16 @@ export async function handleV1Request(request, env, deps) {
     if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
     return adminPingToken(request, env, shared);
   }
+  if (path === "/api/v1/admin/backup" || path === "/api/v1/admin/export") {
+    if (request.method !== "GET" && request.method !== "POST") {
+      return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    }
+    return adminBackupRoute(request, env, shared);
+  }
+  if (path === "/api/v1/admin/restore") {
+    if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    return adminRestoreRoute(request, env, shared);
+  }
 
   const token = credentialFrom(request);
   let auth;
@@ -569,7 +596,35 @@ export async function handleV1Request(request, env, deps) {
   if (path === "/api/v1/notifications" && (request.method === "GET" || request.method === "POST")) {
     return handleNotifications(request, env, shared, auth, deps && deps.loadLicense);
   }
+  if (isCustomerQueryPath(path)) {
+    return v1Json({
+      ok: false,
+      error: QUERY_DISABLED_CODE,
+      message: QUERY_DISABLED_MESSAGE,
+    }, 403);
+  }
+  if (path === "/api/v1/export" || path === "/api/v1/backup") {
+    if (request.method !== "GET" && request.method !== "POST") {
+      return v1Json({ ok: false, error: "method" }, 405);
+    }
+    return buyerExportRoute(request, env, auth);
+  }
+  if (path === "/api/v1/restore") {
+    return v1Json({
+      ok: false,
+      error: "restore_admin_only",
+      message: "Full workspace restore is admin-only.",
+    }, 403);
+  }
   return v1Json({ ok: false, error: "not_found" }, 404);
+}
+
+function isCustomerQueryPath(path) {
+  return path === "/api/v1/query"
+    || path === "/api/v1/schema"
+    || path === "/api/v1/query/sql"
+    || path === "/api/v1/query/schema"
+    || path === "/api/v1/sql";
 }
 
 async function ownerSignupEmail(env, shared, auth, loadLicense) {
@@ -646,6 +701,17 @@ async function handleMcp(request, env, execCtx, shared, auth, loadLicense) {
     if (!normalized) {
       return rpc(message.id, {
         content: [{ type: "text", text: formatToolText({ summary: "Unknown tool.", version, elapsedMs: 0 }) }],
+        isError: true,
+      });
+    }
+    if (normalized.tool === "query") {
+      const text = formatToolText({
+        summary: QUERY_DISABLED_CODE + ": " + QUERY_DISABLED_MESSAGE,
+        version,
+        elapsedMs: 0,
+      });
+      return rpc(message.id, {
+        content: [{ type: "text", text }],
         isError: true,
       });
     }
@@ -1115,6 +1181,151 @@ async function adminPingToken(request, env, shared) {
   if (outcome.exists) payload.exists = true;
   if (outcome.rotated) payload.rotated = true;
   return v1Json(payload, 200, { admin: true });
+}
+
+function presentedAdminSecret(request) {
+  const header = request.headers.get("x-admin-secret") || "";
+  if (header) return header;
+  const auth = request.headers.get("authorization") || "";
+  const match = auth.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : "";
+}
+
+async function requireAdminSecret(request, env) {
+  const secret = env && env.ADMIN_SECRET ? String(env.ADMIN_SECRET) : "";
+  const presented = presentedAdminSecret(request);
+  if (!secret || !presented || !(await adminAuthorized(presented, secret))) {
+    return { ok: false, status: 401, body: { ok: false, error: "unauthorized" } };
+  }
+  return { ok: true };
+}
+
+function wantsZip(request, body) {
+  const url = new URL(request.url);
+  const format = String((body && body.format) || url.searchParams.get("format") || "").trim().toLowerCase();
+  if (format === "zip") return true;
+  const accept = String(request.headers.get("accept") || "").toLowerCase();
+  return accept.includes("application/zip");
+}
+
+function zipResponse(bytes, filename, admin) {
+  const headers = {
+    "Content-Type": "application/zip",
+    "Content-Disposition": "attachment; filename=\"" + filename + "\"",
+    "Cache-Control": "no-store",
+  };
+  if (!admin) {
+    headers["Access-Control-Allow-Origin"] = "*";
+    headers["Access-Control-Allow-Headers"] = "authorization, content-type, x-fleetly-key, x-admin-key, x-admin-secret";
+    headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+  }
+  return new Response(bytes, { status: 200, headers });
+}
+
+async function readAdminBody(request) {
+  const type = String(request.headers.get("content-type") || "").toLowerCase();
+  if (type.includes("application/zip") || type.includes("application/octet-stream")) {
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    return { zip: bytes };
+  }
+  if (request.method === "GET") return {};
+  try {
+    const body = await request.json();
+    return body && typeof body === "object" ? body : {};
+  } catch (e) {
+    return { bad_json: true };
+  }
+}
+
+async function adminBackupRoute(request, env, shared) {
+  const gate = await requireAdminSecret(request, env);
+  if (!gate.ok) return v1Json(gate.body, gate.status, { admin: true });
+  const body = await readAdminBody(request);
+  if (body.bad_json) {
+    await writeAudit(request, env, shared, { name: "admin-secret" }, "backup", "", "bad_json");
+    return v1Json({ ok: false, error: "bad_json" }, 400, { admin: true });
+  }
+  const url = new URL(request.url);
+  const licenseId = String(body.license_id || url.searchParams.get("license_id") || "").trim();
+  if (!licenseId) {
+    await writeAudit(request, env, shared, { name: "admin-secret" }, "backup", "", "license_id_required");
+    return v1Json({ ok: false, error: "license_id_required" }, 400, { admin: true });
+  }
+  const license = await shared.getLicense(licenseId);
+  if (!license) {
+    await writeAudit(request, env, shared, { name: "admin-secret" }, "backup", licenseId, "not_found");
+    return v1Json({ ok: false, error: "not_found" }, 404, { admin: true });
+  }
+  const result = await callLicenseDo(env, license, { op: "export-license", admin_backup: true });
+  if (!result.body || result.body.ok !== true || !result.body.backup) {
+    await writeAudit(request, env, shared, { name: "admin-secret" }, "backup", licenseId, "failed");
+    return v1Json({ ok: false, error: (result.body && result.body.error) || "backup_failed" }, result.status >= 400 ? result.status : 500, { admin: true });
+  }
+  await writeAudit(request, env, shared, { name: "admin-secret" }, "backup", licenseId, "ok");
+  if (wantsZip(request, body)) return zipResponse(exportZip(result.body.backup), "license.zip", true);
+  return v1Json({ ok: true, backup: result.body.backup }, 200, { admin: true });
+}
+
+async function adminRestoreRoute(request, env, shared) {
+  const gate = await requireAdminSecret(request, env);
+  if (!gate.ok) return v1Json(gate.body, gate.status, { admin: true });
+  const body = await readAdminBody(request);
+  if (body.bad_json) {
+    await writeAudit(request, env, shared, { name: "admin-secret" }, "restore", "", "bad_json");
+    return v1Json({ ok: false, error: "bad_json" }, 400, { admin: true });
+  }
+  let backup = body.backup || null;
+  if (body.zip) {
+    try { backup = readZipJson(body.zip); } catch (e) {
+      await writeAudit(request, env, shared, { name: "admin-secret" }, "restore", "", "bad_zip");
+      return v1Json({ ok: false, error: "bad_zip" }, 400, { admin: true });
+    }
+  }
+  const url = new URL(request.url);
+  const licenseId = String(body.license_id || url.searchParams.get("license_id") || "").trim();
+  if (!licenseId) {
+    await writeAudit(request, env, shared, { name: "admin-secret" }, "restore", "", "license_id_required");
+    return v1Json({ ok: false, error: "license_id_required" }, 400, { admin: true });
+  }
+  if (!backup || backup.format !== "fleetly-license-backup") {
+    await writeAudit(request, env, shared, { name: "admin-secret" }, "restore", licenseId, "bad_backup");
+    return v1Json({ ok: false, error: "bad_backup" }, 400, { admin: true });
+  }
+  const license = await shared.getLicense(licenseId);
+  if (!license) {
+    await writeAudit(request, env, shared, { name: "admin-secret" }, "restore", licenseId, "not_found");
+    return v1Json({ ok: false, error: "not_found" }, 404, { admin: true });
+  }
+  const result = await callLicenseDo(env, license, {
+    op: "restore-license",
+    admin_backup: true,
+    backup,
+  });
+  if (!result.body || result.body.ok !== true) {
+    await writeAudit(request, env, shared, { name: "admin-secret" }, "restore", licenseId, "failed");
+    return v1Json({ ok: false, error: (result.body && result.body.error) || "restore_failed" }, result.status >= 400 ? result.status : 500, { admin: true });
+  }
+  await writeAudit(request, env, shared, { name: "admin-secret" }, "restore", licenseId, "ok");
+  return v1Json({ ok: true, restored: true }, 200, { admin: true });
+}
+
+async function buyerExportRoute(request, env, auth) {
+  if (auth.connection_id) {
+    return v1Json({ ok: false, error: "owner_only", message: "Only the license owner can export tasks." }, 403);
+  }
+  let body = {};
+  if (request.method === "POST") {
+    try { body = await request.json(); } catch (e) { body = {}; }
+  }
+  const result = await callSilo(env, auth, { op: "export-tasks" });
+  const payload = result.body || {};
+  if (!payload.ok || !payload.export) {
+    const code = payload.error || "failed";
+    const status = code === "owner_only" || code === "unauthorized" ? 403 : (result.status || 400);
+    return v1Json({ ok: false, error: code, message: payload.text || "" }, status);
+  }
+  if (wantsZip(request, body)) return zipResponse(exportTasksZip(payload.export), "tasks.zip", false);
+  return v1Json(payload.export);
 }
 
 async function issueOauth(request, env, shared, auth) {
@@ -1647,7 +1858,7 @@ function v1Json(data, status, options) {
   };
   if (!admin) {
     headers["Access-Control-Allow-Origin"] = "*";
-    headers["Access-Control-Allow-Headers"] = "authorization, content-type, x-fleetly-key, x-admin-key";
+    headers["Access-Control-Allow-Headers"] = "authorization, content-type, x-fleetly-key, x-admin-key, x-admin-secret";
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
   }
   if (options && options.timing) headers["X-Fleetly-Timing"] = options.timing;
