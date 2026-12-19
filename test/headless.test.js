@@ -3,7 +3,10 @@ import { describe, it } from "node:test";
 import worker from "../worker.js";
 import { flushSilo, makeEnv, sqlOf, ADMIN_KEY } from "../v1/harness.js";
 import {
+  canonicalHostedName,
+  headlessModel,
   isHeadlessAllowed,
+  isHeadlessAssignee,
   parseHeadlessResponse,
   stripThinkWrappers,
   headlessMaxTokens,
@@ -110,6 +113,46 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     assert.equal(parsed.text, "Done work");
     assert.equal(parsed.inputTokens, 3);
     assert.equal(parseHeadlessResponse({ response: "legacy" }).text, "legacy");
+    assert.equal(canonicalHostedName("glm"), "CloudGLM");
+    assert.equal(canonicalHostedName("CGLM"), "CloudGLM");
+    assert.equal(canonicalHostedName("cds"), "CloudDeepSeek");
+    assert.equal(canonicalHostedName("CDeepSeek"), "CloudDeepSeek");
+    assert.equal(canonicalHostedName("Claude"), "Claude");
+    assert.equal(isHeadlessAssignee({}, "GLM"), true);
+    assert.equal(isHeadlessAssignee({}, "cds"), true);
+    assert.equal(isHeadlessAssignee({ HEADLESS_AI_NAMES: "CloudDeepSeek" }, "CloudGLM"), false);
+    assert.equal(headlessModel({}, "CloudDeepSeek"), "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+    assert.equal(headlessModel({ HEADLESS_AI_MODEL: "@cf/custom/deepseek" }, "CDS"), "@cf/custom/deepseek");
+    assert.equal(headlessModel({ HEADLESS_AI_MODEL: "@cf/custom/deepseek" }, "CloudGLM"), "@cf/zai-org/glm-5.3-flash");
+    const glmParsed = parseHeadlessResponse({
+      choices: [{
+        message: {
+          content: "<think>hidden</think>\nGLM deliverable",
+          reasoning_content: "glm reasoning must never be saved",
+          reasoning: "also hidden",
+          thinking: "still hidden",
+        },
+        finish_reason: "stop",
+      }],
+      usage: { prompt_tokens: 11, completion_tokens: 5, reasoning_tokens: 9 },
+    });
+    assert.equal(glmParsed.text, "GLM deliverable");
+    assert.equal(glmParsed.inputTokens, 11);
+    assert.equal(parseHeadlessResponse({
+      choices: [{
+        message: {
+          content: [
+            { type: "reasoning", text: "chain of thought" },
+            { type: "text", text: "Visible GLM answer" },
+          ],
+          reasoning_content: "nope",
+        },
+        finish_reason: "stop",
+      }],
+    }).text, "Visible GLM answer");
+    assert.equal(parseHeadlessResponse({
+      choices: [{ message: { content: "", reasoning_content: "only reasoning" }, finish_reason: "stop" }],
+    }).text, "");
   });
 
   it("does not enqueue or call AI.run for a non-allowed license", async () => {
@@ -377,5 +420,186 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     assert.equal(sqlOf(silos, b.license_id).all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
     await fireAlarm(silos, b.license_id);
     assert.equal(ai.calls.length, 0);
+  });
+
+  it("runs CloudGLM on the shared runner and ignores GLM reasoning fields", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    const ai = mockAi(() => ({
+      id: "chatcmpl_glm",
+      object: "chat.completion",
+      model: "@cf/zai-org/glm-5.3-flash",
+      choices: [{
+        index: 0,
+        message: {
+          role: "assistant",
+          content: "<think>internal glm reasoning</think>\nGLM final deliverable",
+          reasoning_content: "glm reasoning must never be saved",
+        },
+        finish_reason: "stop",
+      }],
+      usage: { prompt_tokens: 18, completion_tokens: 7, reasoning_tokens: 12 },
+    }));
+    env.AI = ai;
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+    const fetches = captureFetch(env);
+    await mcp(env, KEY, "fleet", {
+      action: "set_notifications",
+      fallback_method: "email",
+      fallback_email: "alerts@example.com",
+    });
+
+    const queued = await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "GLM-TITLE",
+      prompt: "GLM-INSTRUCTIONS",
+      assigned_ai: "CloudGLM",
+    });
+    assert.equal(queued.isError, false, queued.text);
+    const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT assigned_ai FROM tasks WHERE task_no = 1")[0].assigned_ai, "CloudGLM");
+    const jobs = sql.all("SELECT * FROM headless_jobs");
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].model, "@cf/zai-org/glm-5.3-flash");
+
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 1);
+    assert.equal(ai.calls[0].model, "@cf/zai-org/glm-5.3-flash");
+    const system = ai.calls[0].input.messages.find(msg => msg.role === "system").content;
+    assert.match(system, /CloudGLM/);
+    assert.match(system, /ONLY the final deliverable/);
+
+    const done = sql.all("SELECT status, result_md, completed_by FROM tasks WHERE task_no = 1")[0];
+    assert.equal(done.status, "done");
+    assert.equal(String(done.result_md).startsWith("enc:"), true);
+    const job = sql.all("SELECT * FROM headless_jobs")[0];
+    assert.equal(job.status, "done");
+    assert.equal(job.input_tokens, 18);
+    assert.equal(job.output_tokens, 7);
+
+    const read = await mcp(env, KEY, "tasks", { action: "get", task_no: 1 });
+    assert.match(read.text, /GLM final deliverable/);
+    assert.equal(read.text.includes("internal glm reasoning"), false);
+    assert.equal(read.text.includes("glm reasoning must never be saved"), false);
+    assert.ok(fetches.some(call => String(call.url).includes("resend")), JSON.stringify(fetches));
+  });
+
+  it("shares one monthly hosted cap across CloudDeepSeek and CloudGLM", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    const ai = mockAi();
+    env.AI = ai;
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+    env.HEADLESS_AI_MONTHLY_TASK_CAP = "1";
+
+    await mcp(env, KEY, "tasks", { action: "queue", request: "DeepSeek first", assigned_ai: "CloudDeepSeek" });
+    await fireAlarm(silos, created.license_id);
+    const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+    assert.equal(ai.calls.length, 1);
+    assert.equal(ai.calls[0].model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+
+    await mcp(env, KEY, "tasks", { action: "queue", request: "GLM over shared cap", assigned_ai: "CloudGLM" });
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 1);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 2")[0].status, "blocked");
+    assert.equal(sql.all("SELECT error FROM headless_jobs WHERE task_id = (SELECT id FROM tasks WHERE task_no = 2)")[0].error, "monthly_headless_cap_reached");
+
+    env.HEADLESS_AI_MONTHLY_TASK_CAP = "2";
+    await mcp(env, KEY, "tasks", { action: "queue", request: "GLM under raised cap", assigned_ai: "GLM", force: true });
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 2);
+    assert.equal(ai.calls[1].model, "@cf/zai-org/glm-5.3-flash");
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 3")[0].status, "done");
+  });
+
+  it("maps GLM, CGLM, CDS, and CDeepSeek aliases when queueing, listing, and searching", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.AI = mockAi();
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+
+    const glm = await mcp(env, KEY, "tasks", { action: "queue", request: "Alias GLM task", assigned_ai: "glm" });
+    assert.equal(glm.isError, false, glm.text);
+    const cglm = await mcp(env, KEY, "tasks", { action: "queue", request: "Alias CGLM task", assigned_to: "CGLM", force: true });
+    assert.equal(cglm.isError, false, cglm.text);
+    const cds = await mcp(env, KEY, "tasks", { action: "queue", request: "Alias CDS task", assigned_ai: "CDS", force: true });
+    assert.equal(cds.isError, false, cds.text);
+    const cdeep = await mcp(env, KEY, "tasks", { action: "queue", request: "Alias CDeepSeek task", ai: "cdeepseek", force: true });
+    assert.equal(cdeep.isError, false, cdeep.text);
+
+    const sql = sqlOf(silos, created.license_id);
+    assert.deepEqual(
+      sql.all("SELECT assigned_ai FROM tasks ORDER BY task_no").map(row => row.assigned_ai),
+      ["CloudGLM", "CloudGLM", "CloudDeepSeek", "CloudDeepSeek"],
+    );
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 4);
+    assert.deepEqual(
+      sql.all("SELECT model FROM headless_jobs ORDER BY created_at, id").map(row => row.model),
+      [
+        "@cf/zai-org/glm-5.3-flash",
+        "@cf/zai-org/glm-5.3-flash",
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+      ],
+    );
+
+    const listGlm = await mcp(env, KEY, "tasks", { action: "search", query: "Alias", ai: "CGLM" });
+    assert.equal(listGlm.isError, false, listGlm.text);
+    assert.match(listGlm.text, /Alias GLM task/);
+    assert.match(listGlm.text, /Alias CGLM task/);
+    assert.equal(listGlm.text.includes("Alias CDS task"), false);
+
+    const searchCds = await mcp(env, KEY, "tasks", { action: "search", query: "Alias", ai: "CDeepSeek" });
+    assert.equal(searchCds.isError, false, searchCds.text);
+    assert.match(searchCds.text, /Alias CDS task/);
+    assert.match(searchCds.text, /Alias CDeepSeek task/);
+    assert.equal(searchCds.text.includes("Alias GLM task"), false);
+
+    const updated = await mcp(env, KEY, "tasks", { action: "update", task_no: 1, assigned_ai: "cds" });
+    assert.equal(updated.isError, false, updated.text);
+    assert.equal(sql.all("SELECT assigned_ai FROM tasks WHERE task_no = 1")[0].assigned_ai, "CloudDeepSeek");
+  });
+
+  it("onboards CloudGLM beside CloudDeepSeek and rejects alias duplicate roster rows", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.AI = mockAi();
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+
+    const deepseek = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "CloudDeepSeek" });
+    assert.equal(deepseek.isError, false, deepseek.text);
+    assert.match(deepseek.text, /Onboarded CloudDeepSeek/);
+    const glm = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "glm" });
+    assert.equal(glm.isError, false, glm.text);
+    assert.match(glm.text, /Onboarded CloudGLM/);
+
+    const roster = await mcp(env, KEY, "fleet", { action: "roster" });
+    assert.equal(roster.isError, false, roster.text);
+    assert.match(roster.text, /CloudDeepSeek/);
+    assert.match(roster.text, /CloudGLM/);
+    const sql = sqlOf(silos, created.license_id);
+    const vendors = sql.all("SELECT vendor FROM connections WHERE status = 'active' ORDER BY vendor").map(row => row.vendor);
+    assert.deepEqual(vendors, ["CloudDeepSeek", "CloudGLM"]);
+
+    const duplicate = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "CGLM" });
+    assert.equal(duplicate.isError, true, duplicate.text);
+    assert.match(duplicate.text, /already on the roster/);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM connections WHERE status = 'active'")[0].n, 2);
+
+    const queued = await mcp(env, KEY, "tasks", { action: "queue", request: "Roster GLM job", assigned_ai: "CGLM" });
+    assert.equal(queued.isError, false, queued.text);
+    assert.equal(sql.all("SELECT assigned_ai FROM tasks WHERE task_no = 1")[0].assigned_ai, "CloudGLM");
+    const listed = await mcp(env, KEY, "tasks", { action: "list", vendor: "CGLM" });
+    assert.equal(listed.isError, false, listed.text);
+    assert.match(listed.text, /Roster GLM job/);
+    await fireAlarm(silos, created.license_id);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+
+    const cdsQueue = await mcp(env, KEY, "tasks", { action: "queue", request: "Roster CDS job", assigned_ai: "CDS", force: true });
+    assert.equal(cdsQueue.isError, false, cdsQueue.text);
+    await fireAlarm(silos, created.license_id);
+    assert.equal(sql.all("SELECT status, assigned_ai FROM tasks WHERE task_no = 2")[0].assigned_ai, "CloudDeepSeek");
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 2")[0].status, "done");
   });
 });

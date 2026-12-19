@@ -59,6 +59,8 @@ FLEETLY_PUBLIC_BASE = "https://mcp.fleetlybots.com"
 # binding = "AI"
 # HEADLESS_AI_ALLOWED_LICENSES is a comma-separated license-id allowlist.
 # Do not commit license ids.
+# Default hosted names: CloudDeepSeek, CloudGLM. HEADLESS_AI_MODEL still
+# overrides CloudDeepSeek only. CloudGLM uses @cf/zai-org/glm-5.3-flash.
 
 [[ratelimits]]
 name = "RL_BEARER"

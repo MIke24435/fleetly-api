@@ -27,7 +27,15 @@ import {
   safeDisplay,
   sendNotifyEmail,
 } from "./notify.js";
-import { isHeadlessAssignee, maybeEnqueueHeadless, runHeadlessAlarm } from "./headless.js";
+import {
+  canonicalHostedName,
+  hostedModelFor,
+  hostedNameVariants,
+  hostedNamesMatch,
+  isHeadlessAssignee,
+  maybeEnqueueHeadless,
+  runHeadlessAlarm,
+} from "./headless.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -93,13 +101,19 @@ function taskInsideHistory(ctx, row) {
   return String(row && row.created_at || "") >= cutoff;
 }
 
+function assignedAiFilterName(vendor) {
+  if (vendor == null || vendor === "") return null;
+  return canonicalHostedName(vendor) || String(vendor);
+}
+
 function hiddenTaskCount(ctx, cutoff, statusList, vendor) {
+  const filter = assignedAiFilterName(vendor);
   const rows = ctx.sql.all(
     `SELECT COUNT(*) AS n FROM tasks
      WHERE status IN ${statusList}
        AND created_at < ?
        AND (? IS NULL OR lower(assigned_ai) = lower(?))`,
-    [cutoff, vendor, vendor],
+    [cutoff, filter, filter],
   );
   return Number(rows[0] && rows[0].n || 0);
 }
@@ -447,7 +461,7 @@ async function listTasks(ctx, args) {
     return listConnectionTasks(ctx);
   }
   if (ctx.actor.kind === "connection") return listConnectionTasks(ctx);
-  const vendor = args.vendor || args.ai || null;
+  const vendor = assignedAiFilterName(args.vendor || args.ai || null);
   const cutoff = historyCutoffIso(ctx);
   const rows = ctx.sql.all(
     `SELECT id, task_no, request, status, assigned_ai, mode, round, category, created_at
@@ -477,7 +491,7 @@ async function listTasks(ctx, args) {
 
 async function resultTasks(ctx, args) {
   if (taskLookup(args)) return oneResult(ctx, args);
-  const vendor = ctx.actor.kind === "connection" ? ctx.actor.vendor : null;
+  const vendor = ctx.actor.kind === "connection" ? assignedAiFilterName(ctx.actor.vendor) : null;
   const cutoff = historyCutoffIso(ctx);
   const rows = ctx.sql.all(
     `SELECT id, task_no, request, status, assigned_ai, result_md, completed_at, created_at
@@ -752,6 +766,7 @@ async function queueTask(ctx, args) {
 
 async function listConnectionTasks(ctx) {
   const vendor = ctx.actor.vendor;
+  const assignedName = assignedAiFilterName(vendor);
   const cutoff = historyCutoffIso(ctx);
   const rows = ctx.sql.all(
     `SELECT t.id, t.task_no, t.request, t.status, t.assigned_ai, t.mode, t.round, t.category, t.created_at,
@@ -766,7 +781,7 @@ async function listConnectionTasks(ctx) {
        )
      ORDER BY t.created_at
      LIMIT 20`,
-    [cutoff, cutoff, ctx.actor.connection_id, vendor],
+    [cutoff, cutoff, ctx.actor.connection_id, assignedName],
   );
   for (const row of rows) row.request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
   bumpChecks(ctx, rows.length === 0);
@@ -784,7 +799,7 @@ async function listConnectionTasks(ctx) {
            assigned_connection = ?
            OR (assigned_connection IS NULL AND lower(assigned_ai) = lower(?))
          )`,
-      [cutoff, ctx.actor.connection_id, vendor],
+      [cutoff, ctx.actor.connection_id, assignedName],
     );
     if (Number(hidden[0] && hidden[0].n || 0) > 0) lines.push(FREE_HISTORY_NOTE);
   }
@@ -838,9 +853,9 @@ async function ownerAssignment(ctx, raw) {
     [text],
   )[0];
   if (byId && await connectionOnThisLicense(ctx, byId)) {
-    return { assigned_ai: clip(byId.vendor, 80), assigned_connection: byId.id };
+    return { assigned_ai: clip(canonicalHostedName(byId.vendor) || byId.vendor, 80), assigned_connection: byId.id };
   }
-  return { assigned_ai: clip(text, 80), assigned_connection: null };
+  return { assigned_ai: clip(canonicalHostedName(text), 80), assigned_connection: null };
 }
 
 async function connectionOnThisLicense(ctx, row) {
@@ -865,10 +880,7 @@ async function resolveAssignee(ctx, raw) {
     if (await connectionOnThisLicense(ctx, byId)) return { assignee: byId };
     return { error: "assigned_ai must be an active connection id on this license.", reason: "other_license" };
   }
-  const named = ctx.sql.all(
-    `SELECT id, vendor, status FROM connections WHERE lower(vendor) = lower(?) ORDER BY id`,
-    [text],
-  );
+  const named = connectionRowsForName(ctx, canonicalHostedName(text) || text);
   const matches = [];
   for (const row of named) {
     if (await connectionOnThisLicense(ctx, row)) matches.push(row);
@@ -1015,13 +1027,29 @@ async function connectionLabel(ctx, connectionId) {
   return { id: row.id, vendor: row.vendor || "AI" };
 }
 
+function connectionRowsForName(ctx, vendor) {
+  const names = hostedNameVariants(vendor);
+  const source = names.length ? names : [String(vendor || "").trim()].filter(Boolean);
+  const rows = [];
+  const seen = new Set();
+  for (const name of source) {
+    const found = ctx.sql.all(
+      `SELECT id, vendor, status FROM connections WHERE lower(vendor) = lower(?) ORDER BY id`,
+      [name],
+    );
+    for (const row of found) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
 async function uniqueNamedConnection(ctx, vendor) {
   const text = String(vendor || "").trim();
   if (!text) return null;
-  const named = ctx.sql.all(
-    `SELECT id, vendor, status FROM connections WHERE lower(vendor) = lower(?) ORDER BY id`,
-    [text],
-  );
+  const named = connectionRowsForName(ctx, text);
   const matches = [];
   for (const row of named) {
     if (await connectionOnThisLicense(ctx, row)) matches.push(row);
@@ -1209,7 +1237,7 @@ async function claimTask(ctx, args) {
     if (task.assigned_connection !== acting.id) {
       throw new SiloError("not_assigned", await assignedElsewhereMessage(ctx, task));
     }
-  } else if (task.assigned_ai && task.assigned_ai.toLowerCase() !== String(acting.vendor || "").toLowerCase()) {
+  } else if (task.assigned_ai && !namesMatch(task.assigned_ai, acting.vendor)) {
     throw new SiloError("not_assigned", await assignedElsewhereMessage(ctx, task));
   }
   const now = ctx.now();
@@ -1597,7 +1625,13 @@ async function issueConnectionPing(ctx, args) {
 
 async function onboard(ctx, args) {
   await assertAiSlotAvailable(ctx);
-  const vendor = clip(requiredText(args.vendor || args.ai || args.name, "vendor_required", "Name the AI to onboard."), 80);
+  const vendor = clip(canonicalHostedName(requiredText(args.vendor || args.ai || args.name, "vendor_required", "Name the AI to onboard.")), 80);
+  if (hostedModelFor(vendor)) {
+    const existing = connectionRowsForName(ctx, vendor).filter(row => row.status === "active");
+    if (existing.length) {
+      throw new SiloError("already_onboarded", vendor + " is already on the roster.");
+    }
+  }
   const now = ctx.now();
   const id = ulid(Date.parse(now));
   const rawKey = makeConnectionKey();
@@ -2906,7 +2940,7 @@ function panelAssignees(ctx, args) {
   if (!names.length) {
     names = ctx.sql.all(`SELECT vendor FROM connections WHERE status = 'active' ORDER BY vendor`).map(row => row.vendor);
   }
-  names = [...new Set(names.map(name => String(name).trim()).filter(Boolean))];
+  names = [...new Set(names.map(name => canonicalHostedName(name)).filter(Boolean))];
   if (names.length < 2) throw new SiloError("panel_needs_two", "Panel mode needs two or more AIs.");
   return names;
 }
@@ -3065,7 +3099,7 @@ async function searchCorpus(ctx, task, scope) {
 async function searchTasks(ctx, args) {
   requireActor(ctx);
   const query = String(args.query || args.q || "").trim();
-  const vendor = args.ai || args.assigned_ai || args.vendor || (ctx.actor.kind === "connection" ? ctx.actor.vendor : null);
+  const vendor = assignedAiFilterName(args.ai || args.assigned_ai || args.vendor || (ctx.actor.kind === "connection" ? ctx.actor.vendor : null));
   const status = args.status ? String(args.status).trim().toLowerCase() : null;
   const category = args.category || args.project || null;
   const scope = String(args.in || "all").trim().toLowerCase();
@@ -3546,6 +3580,11 @@ function requireConnection(ctx, args) {
   if (vendor) {
     const rows = ctx.sql.all(`SELECT * FROM connections WHERE lower(vendor) = lower(?)`, [String(vendor)]);
     if (rows[0]) return rows[0];
+    const hosted = connectionRowsForName(ctx, vendor);
+    if (hosted[0]) {
+      const full = ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [hosted[0].id])[0];
+      if (full) return full;
+    }
   }
   throw new SiloError("not_found", "No AI with that name.");
 }
@@ -3571,8 +3610,9 @@ export function countClaimableTasks(sql, connectionId) {
        AND (
          assigned_connection = ?
          OR (assigned_connection IS NULL AND lower(assigned_ai) = lower(?))
+         OR (assigned_connection IS NULL AND lower(assigned_ai) = lower(?))
        )`,
-    [id, conn.vendor || ""],
+    [id, conn.vendor || "", canonicalHostedName(conn.vendor) || conn.vendor || ""],
   );
   return Number(rows[0] && rows[0].n || 0);
 }
@@ -3645,7 +3685,7 @@ export async function writeHeadlessNote(ctx, task, body) {
   insertRow(ctx.sql, "notes", {
     id: noteId,
     task_id: task.id,
-    author: "CloudDeepSeek",
+    author: canonicalHostedName(task && task.assigned_ai) || "headless",
     body_md: await sealText(ctx, "notes:" + noteId + ":body_md", clip(body, 8000)),
     created_at: ctx.now(),
   });
@@ -3653,12 +3693,13 @@ export async function writeHeadlessNote(ctx, task, body) {
 
 export async function completeHeadlessTask(ctx, task, resultMd) {
   const current = reload(ctx, task.id);
-  if (!current) throw new SiloError("task_changed_midflight", "The task changed while CloudDeepSeek was running.");
+  const worker = canonicalHostedName(current && current.assigned_ai) || "the headless worker";
+  if (!current) throw new SiloError("task_changed_midflight", "The task changed while " + worker + " was running.");
   if (current.status === "done" || current.status === "archived") {
-    throw new SiloError("task_changed_midflight", "The task changed while CloudDeepSeek was running.");
+    throw new SiloError("task_changed_midflight", "The task changed while " + worker + " was running.");
   }
   if (!isHeadlessAssignee(ctx.env || {}, current.assigned_ai)) {
-    throw new SiloError("task_changed_midflight", "The task changed while CloudDeepSeek was running.");
+    throw new SiloError("task_changed_midflight", "The task changed while " + worker + " was running.");
   }
   if (current.status === "inbox") {
     const now = ctx.now();
@@ -3730,6 +3771,7 @@ function numberOrNull(value) {
 }
 
 function namesMatch(left, right) {
+  if (hostedNamesMatch(left, right)) return true;
   return String(left || "").trim().toLowerCase() === String(right || "").trim().toLowerCase();
 }
 
@@ -3738,10 +3780,7 @@ function namesMatch(left, right) {
 function activeConnectionIdForVendor(ctx, vendor) {
   const name = vendor == null ? "" : String(vendor);
   if (!name) return null;
-  const rows = ctx.sql.all(
-    `SELECT id FROM connections WHERE lower(vendor) = lower(?) AND status = 'active'`,
-    [name],
-  );
+  const rows = connectionRowsForName(ctx, name).filter(row => row.status === "active");
   return rows.length === 1 ? rows[0].id : null;
 }
 
@@ -3832,7 +3871,7 @@ async function importAssignment(ctx, raw) {
     if (resolved.assignee) {
       return { assigned_ai: clip(resolved.assignee.vendor, 80), assigned_connection: resolved.assignee.id };
     }
-    return { assigned_ai: clip(name, 80), assigned_connection: null };
+    return { assigned_ai: clip(canonicalHostedName(name) || name, 80), assigned_connection: null };
   }
   return { assigned_ai: null, assigned_connection: null };
 }
