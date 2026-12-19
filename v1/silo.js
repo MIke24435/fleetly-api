@@ -29,6 +29,7 @@ import {
 } from "./notify.js";
 import {
   canonicalHostedName,
+  headlessModel,
   hostedModelFor,
   hostedNameVariants,
   hostedNamesMatch,
@@ -3699,6 +3700,13 @@ export async function completeHeadlessTask(ctx, task, resultMd) {
     throw new SiloError("task_changed_midflight", "The task changed while " + worker + " was running.");
   }
   if (!isHeadlessAssignee(ctx.env || {}, current.assigned_ai)) {
+    throw new SiloError("task_changed_midflight", "The task changed while " + worker + " was running.");
+  }
+  const running = ctx.sql.all(
+    `SELECT * FROM headless_jobs WHERE task_id = ? AND status = 'running' ORDER BY started_at DESC, id DESC LIMIT 1`,
+    [current.id],
+  )[0];
+  if (running && running.model && headlessModel(ctx.env || {}, current.assigned_ai) !== running.model) {
     throw new SiloError("task_changed_midflight", "The task changed while " + worker + " was running.");
   }
   if (current.status === "inbox") {

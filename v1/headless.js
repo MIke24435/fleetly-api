@@ -7,7 +7,7 @@ import { ulid } from "./ulid.js";
 export const DEFAULT_HEADLESS_NAME = "CloudDeepSeek";
 export const CLOUD_GLM_NAME = "CloudGLM";
 export const DEFAULT_HEADLESS_MODEL = "@cf/deepseek-ai/deepseek-v4.1-flash-1214";
-export const CLOUD_GLM_MODEL = "@cf/zai-org/glm-5.3-flash";
+export const CLOUD_GLM_MODEL = "@cf/zai-org/glm-5.3";
 export const DEFAULT_HEADLESS_MAX_TOKENS = 48000;
 export const MIN_HEADLESS_MAX_TOKENS = 1024;
 export const MAX_HEADLESS_MAX_TOKENS = 48000;
@@ -31,7 +31,7 @@ export const HOSTED_MODELS = [
     name: CLOUD_GLM_NAME,
     aliases: ["glm", "cglm"],
     defaultModel: CLOUD_GLM_MODEL,
-    modelEnv: null,
+    modelEnv: "HEADLESS_AI_GLM_MODEL",
   },
 ];
 
@@ -139,6 +139,11 @@ export function headlessModel(env, assigned) {
   return raw || DEFAULT_HEADLESS_MODEL;
 }
 
+export function modelForHeadlessAssignee(env, assigned) {
+  if (!isHeadlessAssignee(env, assigned)) return null;
+  return headlessModel(env, assigned);
+}
+
 export function headlessMaxTokens(env) {
   const parsed = parsePositiveInt(env && env.HEADLESS_AI_MAX_TOKENS, DEFAULT_HEADLESS_MAX_TOKENS);
   return Math.min(MAX_HEADLESS_MAX_TOKENS, Math.max(MIN_HEADLESS_MAX_TOKENS, parsed));
@@ -176,7 +181,9 @@ function isReasoningPart(part) {
   return type === "reasoning" || type === "thinking" || type === "think" || type === "reasoning_content";
 }
 
-function textFromContent(content) {
+function textFromContent(content, depth) {
+  const level = depth || 0;
+  if (level > 8) return "";
   if (content == null) return "";
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -185,16 +192,21 @@ function textFromContent(content) {
       if (!part || typeof part !== "object") return "";
       if (isReasoningPart(part)) return "";
       if (part.text != null) return String(part.text);
-      if (part.content != null) return String(part.content);
+      if (part.content != null) return textFromContent(part.content, level + 1);
       return "";
     }).join("");
   }
   if (typeof content === "object") {
     if (isReasoningPart(content)) return "";
     if (content.text != null) return String(content.text);
-    if (content.content != null) return textFromContent(content.content);
+    if (content.content != null) return textFromContent(content.content, level + 1);
   }
   return String(content);
+}
+
+function isTruncatedFinish(reason) {
+  const value = String(reason || "").trim().toLowerCase();
+  return value === "length" || value === "max_tokens";
 }
 
 export function parseHeadlessResponse(raw) {
@@ -210,7 +222,7 @@ export function parseHeadlessResponse(raw) {
   if (Array.isArray(raw.choices) && raw.choices[0]) {
     const choice = raw.choices[0];
     const message = choice.message || {};
-    // GLM-5.3-Flash returns the deliverable in message.content and keeps
+    // GLM returns the deliverable in message.content and keeps
     // chain-of-thought in reasoning_content / reasoning / thinking. Those
     // fields are ignored even when content is empty.
     if (message.content != null) content = textFromContent(message.content);
@@ -250,11 +262,20 @@ function hasHeadlessTable(ctx) {
 
 function activeJobForTask(ctx, taskId) {
   return ctx.sql.all(
-    `SELECT id FROM headless_jobs
+    `SELECT * FROM headless_jobs
      WHERE task_id = ? AND status IN ('queued', 'running')
+     ORDER BY created_at, id
      LIMIT 1`,
     [taskId],
   )[0] || null;
+}
+
+function jobMatchesAssignee(env, job, task) {
+  if (!job || !task) return false;
+  const currentModel = modelForHeadlessAssignee(env, task.assigned_ai);
+  if (!currentModel) return false;
+  const queuedModel = job.model || currentModel;
+  return currentModel === queuedModel;
 }
 
 function systemPromptFor(assigned) {
@@ -271,17 +292,26 @@ export async function maybeEnqueueHeadless(ctx, task) {
   const env = ctx.env || {};
   const licenseId = ctx.license && ctx.license.id;
   if (!isHeadlessAllowed(env, licenseId)) return false;
-  if (!isHeadlessAssignee(env, task.assigned_ai)) return false;
   if (task.status !== "inbox" && task.status !== "working") return false;
   if (!hasHeadlessTable(ctx)) return false;
-  if (activeJobForTask(ctx, task.id)) return false;
+
+  const wantedModel = modelForHeadlessAssignee(env, task.assigned_ai);
+  const active = activeJobForTask(ctx, task.id);
+  if (active) {
+    if (active.status === "queued" && (!wantedModel || active.model !== wantedModel)) {
+      failJob(ctx, active, "task_changed_midflight", ctx.now());
+    } else {
+      return false;
+    }
+  }
+  if (!wantedModel) return false;
 
   const now = ctx.now();
   insertRow(ctx.sql, "headless_jobs", {
     id: ulid(Date.parse(now) || Date.now()),
     task_id: task.id,
     status: "queued",
-    model: headlessModel(env, task.assigned_ai),
+    model: wantedModel,
     input_tokens: null,
     output_tokens: null,
     latency_ms: null,
@@ -404,17 +434,27 @@ function reloadTask(ctx, taskId) {
   return ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId])[0] || null;
 }
 
-function taskChangedMidflight(env, task) {
+function taskChangedMidflight(env, task, job) {
   if (!task) return true;
   if (task.status === "done" || task.status === "archived") return true;
   if (!isHeadlessAssignee(env, task.assigned_ai)) return true;
+  if (job && !jobMatchesAssignee(env, job, task)) return true;
   return false;
+}
+
+async function requeueIfReassignedHeadless(ctx, task) {
+  const current = reloadTask(ctx, task && task.id);
+  if (!current) return false;
+  if (current.status !== "inbox" && current.status !== "working") return false;
+  if (!isHeadlessAssignee(ctx.env || {}, current.assigned_ai)) return false;
+  return maybeEnqueueHeadless(ctx, current);
 }
 
 async function failAndBlock(ctx, job, task, code, explanation, nowIso, hooks) {
   const current = reloadTask(ctx, task && task.id);
-  if (taskChangedMidflight(ctx.env || {}, current)) {
+  if (taskChangedMidflight(ctx.env || {}, current, job)) {
     failJob(ctx, job, "task_changed_midflight", nowIso);
+    await requeueIfReassignedHeadless(ctx, current);
     return current;
   }
   failJob(ctx, job, code, nowIso);
@@ -438,6 +478,12 @@ export async function runHeadlessAlarm(ctx, hooks) {
   try {
     if (!task) {
       failJob(ctx, job, "task_missing", ctx.now());
+      return { ran: true };
+    }
+    if (isHeadlessAssignee(env, task.assigned_ai) && !jobMatchesAssignee(env, job, task)
+      && (task.status === "inbox" || task.status === "working")) {
+      failJob(ctx, job, "task_changed_midflight", ctx.now());
+      await requeueIfReassignedHeadless(ctx, task);
       return { ran: true };
     }
     if (!isHeadlessAssignee(env, task.assigned_ai) || (task.status !== "inbox" && task.status !== "working")) {
@@ -499,13 +545,14 @@ export async function runHeadlessAlarm(ctx, hooks) {
       return { ran: true };
     }
     task = reloadTask(ctx, task.id);
-    if (taskChangedMidflight(env, task)) {
+    if (taskChangedMidflight(env, task, job)) {
       failJob(ctx, job, "task_changed_midflight", ctx.now());
+      await requeueIfReassignedHeadless(ctx, task);
       return { ran: true };
     }
     const latency = Math.max(0, Date.now() - started);
     const parsed = parseHeadlessResponse(raw);
-    if (parsed.finishReason === "length") {
+    if (isTruncatedFinish(parsed.finishReason)) {
       updateRow(ctx.sql, "headless_jobs", job.id, {
         input_tokens: parsed.inputTokens,
         output_tokens: parsed.outputTokens,

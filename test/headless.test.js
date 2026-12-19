@@ -123,7 +123,16 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     assert.equal(isHeadlessAssignee({ HEADLESS_AI_NAMES: "CloudDeepSeek" }, "CloudGLM"), false);
     assert.equal(headlessModel({}, "CloudDeepSeek"), "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
     assert.equal(headlessModel({ HEADLESS_AI_MODEL: "@cf/custom/deepseek" }, "CDS"), "@cf/custom/deepseek");
-    assert.equal(headlessModel({ HEADLESS_AI_MODEL: "@cf/custom/deepseek" }, "CloudGLM"), "@cf/zai-org/glm-5.3-flash");
+    assert.equal(headlessModel({ HEADLESS_AI_MODEL: "@cf/custom/deepseek" }, "CloudGLM"), "@cf/zai-org/glm-5.3");
+    assert.equal(headlessModel({ HEADLESS_AI_GLM_MODEL: "@cf/zai-org/glm-5.3-flash" }, "GLM"), "@cf/zai-org/glm-5.3-flash");
+    assert.equal(parseHeadlessResponse({
+      choices: [{ message: { content: "partial" }, finish_reason: "LENGTH" }],
+    }).finishReason, "LENGTH");
+    let nested = { text: "too deep" };
+    for (let i = 0; i < 10; i++) nested = { content: nested };
+    assert.equal(parseHeadlessResponse({
+      choices: [{ message: { content: nested }, finish_reason: "stop" }],
+    }).text, "");
     const glmParsed = parseHeadlessResponse({
       choices: [{
         message: {
@@ -428,7 +437,7 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     const ai = mockAi(() => ({
       id: "chatcmpl_glm",
       object: "chat.completion",
-      model: "@cf/zai-org/glm-5.3-flash",
+      model: "@cf/zai-org/glm-5.3",
       choices: [{
         index: 0,
         message: {
@@ -460,11 +469,11 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     assert.equal(sql.all("SELECT assigned_ai FROM tasks WHERE task_no = 1")[0].assigned_ai, "CloudGLM");
     const jobs = sql.all("SELECT * FROM headless_jobs");
     assert.equal(jobs.length, 1);
-    assert.equal(jobs[0].model, "@cf/zai-org/glm-5.3-flash");
+    assert.equal(jobs[0].model, "@cf/zai-org/glm-5.3");
 
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 1);
-    assert.equal(ai.calls[0].model, "@cf/zai-org/glm-5.3-flash");
+    assert.equal(ai.calls[0].model, "@cf/zai-org/glm-5.3");
     const system = ai.calls[0].input.messages.find(msg => msg.role === "system").content;
     assert.match(system, /CloudGLM/);
     assert.match(system, /ONLY the final deliverable/);
@@ -509,7 +518,7 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     await mcp(env, KEY, "tasks", { action: "queue", request: "GLM under raised cap", assigned_ai: "GLM", force: true });
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 2);
-    assert.equal(ai.calls[1].model, "@cf/zai-org/glm-5.3-flash");
+    assert.equal(ai.calls[1].model, "@cf/zai-org/glm-5.3");
     assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 3")[0].status, "done");
   });
 
@@ -537,8 +546,8 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     assert.deepEqual(
       sql.all("SELECT model FROM headless_jobs ORDER BY created_at, id").map(row => row.model),
       [
-        "@cf/zai-org/glm-5.3-flash",
-        "@cf/zai-org/glm-5.3-flash",
+        "@cf/zai-org/glm-5.3",
+        "@cf/zai-org/glm-5.3",
         "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
         "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
       ],
@@ -601,5 +610,148 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     await fireAlarm(silos, created.license_id);
     assert.equal(sql.all("SELECT status, assigned_ai FROM tasks WHERE task_no = 2")[0].assigned_ai, "CloudDeepSeek");
     assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 2")[0].status, "done");
+  });
+
+  it("G1 discards CloudDeepSeek output after mid-flight reassignment to CloudGLM", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+    env.AI = mockAi(async (model, input, n) => {
+      if (n === 1) {
+        const moved = await mcp(env, KEY, "tasks", { action: "update", task_no: 1, assigned_ai: "CloudGLM" });
+        assert.equal(moved.isError, false, moved.text);
+        return { choices: [{ message: { content: "DeepSeek output must be discarded" }, finish_reason: "stop" }] };
+      }
+      return { choices: [{ message: { content: "CloudGLM completed the reassigned task" }, finish_reason: "stop" }] };
+    });
+    await mcp(env, KEY, "tasks", { action: "queue", request: "G1 reassign on success", assigned_ai: "CloudDeepSeek" });
+    const sql = sqlOf(silos, created.license_id);
+    await fireAlarm(silos, created.license_id);
+    const afterFirst = sql.all("SELECT status, assigned_ai, result_md, completed_by FROM tasks WHERE task_no = 1")[0];
+    assert.equal(afterFirst.assigned_ai, "CloudGLM");
+    assert.notEqual(afterFirst.status, "done");
+    assert.notEqual(afterFirst.status, "blocked");
+    assert.equal(afterFirst.result_md, null);
+    const jobsAfterFirst = sql.all("SELECT status, model, error FROM headless_jobs ORDER BY created_at, id");
+    assert.equal(jobsAfterFirst[0].status, "failed");
+    assert.equal(jobsAfterFirst[0].error, "task_changed_midflight");
+    assert.equal(jobsAfterFirst[1].status, "queued");
+    assert.equal(jobsAfterFirst[1].model, "@cf/zai-org/glm-5.3");
+
+    await fireAlarm(silos, created.license_id);
+    const done = sql.all("SELECT status, assigned_ai, completed_by FROM tasks WHERE task_no = 1")[0];
+    assert.equal(done.status, "done");
+    assert.equal(done.assigned_ai, "CloudGLM");
+    assert.equal(done.completed_by, "CloudGLM");
+    const read = await mcp(env, KEY, "tasks", { action: "get", task_no: 1 });
+    assert.match(read.text, /CloudGLM completed the reassigned task/);
+    assert.equal(read.text.includes("DeepSeek output must be discarded"), false);
+  });
+
+  it("G2 discards CloudGLM output after mid-flight reassignment to CDS", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+    env.AI = mockAi(async (model, input, n) => {
+      if (n === 1) {
+        const moved = await mcp(env, KEY, "tasks", { action: "update", task_no: 1, assigned_ai: "CDS" });
+        assert.equal(moved.isError, false, moved.text);
+        return { choices: [{ message: { content: "GLM output must be discarded" }, finish_reason: "stop" }] };
+      }
+      return { choices: [{ message: { content: "CloudDeepSeek completed the reassigned task" }, finish_reason: "stop" }] };
+    });
+    await mcp(env, KEY, "tasks", { action: "queue", request: "G2 reassign on success", assigned_ai: "CloudGLM" });
+    const sql = sqlOf(silos, created.license_id);
+    await fireAlarm(silos, created.license_id);
+    const afterFirst = sql.all("SELECT status, assigned_ai, result_md FROM tasks WHERE task_no = 1")[0];
+    assert.equal(afterFirst.assigned_ai, "CloudDeepSeek");
+    assert.notEqual(afterFirst.status, "done");
+    assert.notEqual(afterFirst.status, "blocked");
+    assert.equal(afterFirst.result_md, null);
+    await fireAlarm(silos, created.license_id);
+    const done = sql.all("SELECT status, assigned_ai, completed_by FROM tasks WHERE task_no = 1")[0];
+    assert.equal(done.status, "done");
+    assert.equal(done.completed_by, "CloudDeepSeek");
+    const read = await mcp(env, KEY, "tasks", { action: "get", task_no: 1 });
+    assert.match(read.text, /CloudDeepSeek completed the reassigned task/);
+    assert.equal(read.text.includes("GLM output must be discarded"), false);
+  });
+
+  it("G3 does not block when CloudDeepSeek throws after reassignment to glm", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+    env.AI = mockAi(async (model, input, n) => {
+      if (n === 1) {
+        const moved = await mcp(env, KEY, "tasks", { action: "update", task_no: 1, assigned_ai: "glm" });
+        assert.equal(moved.isError, false, moved.text);
+        throw new Error("provider_down");
+      }
+      return { choices: [{ message: { content: "CloudGLM recovered the task" }, finish_reason: "stop" }] };
+    });
+    await mcp(env, KEY, "tasks", { action: "queue", request: "G3 reassign on throw", assigned_ai: "CloudDeepSeek" });
+    const sql = sqlOf(silos, created.license_id);
+    await fireAlarm(silos, created.license_id);
+    const afterFirst = sql.all("SELECT status, assigned_ai FROM tasks WHERE task_no = 1")[0];
+    assert.equal(afterFirst.assigned_ai, "CloudGLM");
+    assert.notEqual(afterFirst.status, "blocked");
+    assert.notEqual(afterFirst.status, "done");
+    assert.equal(sql.all("SELECT error FROM headless_jobs WHERE status = 'failed'")[0].error, "task_changed_midflight");
+    await fireAlarm(silos, created.license_id);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+    const read = await mcp(env, KEY, "tasks", { action: "get", task_no: 1 });
+    assert.match(read.text, /CloudGLM recovered the task/);
+  });
+
+  it("G4 does not block when CloudDeepSeek returns empty after reassignment to CGLM", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+    env.AI = mockAi(async (model, input, n) => {
+      if (n === 1) {
+        const moved = await mcp(env, KEY, "tasks", { action: "update", task_no: 1, assigned_ai: "CGLM" });
+        assert.equal(moved.isError, false, moved.text);
+        return { choices: [{ message: { content: "   " }, finish_reason: "stop" }] };
+      }
+      return { choices: [{ message: { content: "CloudGLM finished after empty DeepSeek" }, finish_reason: "stop" }] };
+    });
+    await mcp(env, KEY, "tasks", { action: "queue", request: "G4 reassign on empty", assigned_ai: "CloudDeepSeek" });
+    const sql = sqlOf(silos, created.license_id);
+    await fireAlarm(silos, created.license_id);
+    const afterFirst = sql.all("SELECT status, assigned_ai FROM tasks WHERE task_no = 1")[0];
+    assert.equal(afterFirst.assigned_ai, "CloudGLM");
+    assert.notEqual(afterFirst.status, "blocked");
+    assert.equal(sql.all("SELECT error FROM headless_jobs WHERE status = 'failed'")[0].error, "task_changed_midflight");
+    await fireAlarm(silos, created.license_id);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+    const read = await mcp(env, KEY, "tasks", { action: "get", task_no: 1 });
+    assert.match(read.text, /CloudGLM finished after empty DeepSeek/);
+  });
+
+  it("G7 cancels a queued CloudDeepSeek job when reassigned to CloudGLM before the alarm", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.HEADLESS_AI_ALLOWED_LICENSES = created.license_id;
+    env.AI = mockAi((model) => ({
+      choices: [{ message: { content: "Ran on " + model }, finish_reason: "stop" }],
+    }));
+    await mcp(env, KEY, "tasks", { action: "queue", request: "G7 queued reassignment", assigned_ai: "CloudDeepSeek" });
+    const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT status, model FROM headless_jobs")[0].model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+    const moved = await mcp(env, KEY, "tasks", { action: "update", task_no: 1, assigned_ai: "CloudGLM" });
+    assert.equal(moved.isError, false, moved.text);
+    const jobs = sql.all("SELECT status, model, error FROM headless_jobs ORDER BY created_at, id");
+    assert.equal(jobs.length, 2);
+    assert.equal(jobs[0].status, "failed");
+    assert.equal(jobs[0].error, "task_changed_midflight");
+    assert.equal(jobs[0].model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+    assert.equal(jobs[1].status, "queued");
+    assert.equal(jobs[1].model, "@cf/zai-org/glm-5.3");
+    await fireAlarm(silos, created.license_id);
+    assert.equal(sql.all("SELECT status, assigned_ai, completed_by FROM tasks WHERE task_no = 1")[0].completed_by, "CloudGLM");
+    const read = await mcp(env, KEY, "tasks", { action: "get", task_no: 1 });
+    assert.match(read.text, /Ran on @cf\/zai-org\/glm-5.3/);
+    assert.equal(env.AI.calls.length, 1);
+    assert.equal(env.AI.calls[0].model, "@cf/zai-org/glm-5.3");
   });
 });
