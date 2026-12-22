@@ -4421,6 +4421,7 @@ export async function dashboardSnapshot(ctx) {
 export async function dashboardUpdateQuotas(ctx, rows) {
   requireOwner(ctx);
   const list = Array.isArray(rows) ? rows : [];
+  if (list.length > 50) throw new SiloError("too_many_rows", "Update at most 50 quota rows at a time.");
   const updated = [];
   for (const item of list) {
     if (!item || typeof item !== "object") continue;

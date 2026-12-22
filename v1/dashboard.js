@@ -3,7 +3,8 @@
 // go into URLs, HTML, logs, or localStorage.
 
 import { timedEqual } from "../licensing.js";
-import { decodeMasterKey, hmacHex, randomBytes, bytesToHex } from "./crypto.js";
+import { decodeMasterKey, deriveDashboardSessionKey, randomBytes, bytesToHex } from "./crypto.js";
+import { effectiveTier } from "./plans.js";
 import { DASHBOARD_CSS, DASHBOARD_JS } from "./dashboard-assets.js";
 import { FLEETLYBOTS_LOCKUP_SVG } from "./dashboard-lockup.js";
 
@@ -12,6 +13,7 @@ const CSRF_COOKIE = "__Host-fleetly_dash_csrf";
 const SESSION_TTL_SEC = 12 * 60 * 60;
 const CSRF_TTL_SEC = 60 * 60;
 const APP_HOST = "app.fleetlybots.com";
+const QUOTA_ROW_CAP = 50;
 const BILLING_FAQ = "https://fleetlybots.com/#pricing";
 const SUPPORT_FAQ = "https://fleetlybots.com";
 
@@ -145,32 +147,37 @@ function parseB64urlJson(text) {
   }
 }
 
-async function signingSecret(env) {
-  if (!env || !env.DATA_KEY_MASTER) return "";
+async function dashboardSessionKey(env) {
+  if (!env || !env.DATA_KEY_MASTER) return null;
   try {
     const raw = decodeMasterKey(env.DATA_KEY_MASTER);
-    if (!raw) return "";
-    return bytesToHex(raw);
+    if (!raw) return null;
+    return deriveDashboardSessionKey(raw);
   } catch (e) {
-    return "";
+    return null;
   }
 }
 
+async function hmacWithSessionKey(env, message) {
+  const key = await dashboardSessionKey(env);
+  if (!key) return "";
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(String(message)));
+  return bytesToHex(new Uint8Array(sig));
+}
+
 async function signPayload(env, payload) {
-  const secret = await signingSecret(env);
-  if (!secret) return "";
   const body = b64urlJson(payload);
-  const sig = await hmacHex(secret, body);
+  const sig = await hmacWithSessionKey(env, body);
+  if (!sig) return "";
   return body + "." + sig;
 }
 
 async function readSigned(env, token) {
-  const secret = await signingSecret(env);
-  if (!secret || !token) return null;
+  if (!token) return null;
   const parts = String(token).split(".");
   if (parts.length !== 2) return null;
-  const expected = await hmacHex(secret, parts[0]);
-  if (!timedEqual(expected, parts[1])) return null;
+  const expected = await hmacWithSessionKey(env, parts[0]);
+  if (!expected || !timedEqual(expected, parts[1])) return null;
   const payload = parseB64urlJson(parts[0]);
   if (!payload || typeof payload !== "object") return null;
   if (!payload.exp || Number(payload.exp) * 1000 <= Date.now()) return null;
@@ -187,9 +194,7 @@ function originAllowed(request) {
   try {
     const got = new URL(origin);
     const url = new URL(request.url);
-    if (got.host === url.host) return true;
-    const host = requestHost(request);
-    return got.hostname === host;
+    return got.origin === url.origin;
   } catch (e) {
     return false;
   }
@@ -401,7 +406,7 @@ async function sessionFromRequest(request, env, shared) {
   if (!license || license.status !== "active" || license.shred_state === "done") return null;
   return {
     license_id: license.id,
-    plan_tier: license.plan_tier,
+    plan_tier: effectiveTier(license),
     channel: license.channel,
     internal: !!license.internal,
     wrapped_data_key: license.wrapped_data_key || null,
@@ -491,12 +496,13 @@ export async function handleDashboardRequest(request, env, deps) {
   if (request.method === "POST" && path === "/app/login") {
     const csrfCookie = readCookie(request, CSRF_COOKIE);
     if (!(await csrfOk(request, env, csrfCookie ? { csrf: csrfCookie } : null))) {
-      return htmlResponse(403, signInPage({ csrf: csrfCookie || newCsrf(), error: "This sign-in form expired. Try again." }), {
-        "Set-Cookie": cookieHeader(CSRF_COOKIE, csrfCookie || newCsrf(), CSRF_TTL_SEC),
+      const csrf = newCsrf();
+      return htmlResponse(403, signInPage({ csrf, error: "This sign-in form expired. Try again." }), {
+        "Set-Cookie": cookieHeader(CSRF_COOKIE, csrf, CSRF_TTL_SEC),
       });
     }
     const key = await readLoginKey(request);
-    const keyHash = key ? await hmacHex(await signingSecret(env) || "dash", key) : "missing";
+    const keyHash = key ? (await hmacWithSessionKey(env, key) || "missing") : "missing";
     if (!(await allowDashboard(request, env, keyHash))) {
       return htmlResponse(429, signInPage({ csrf: csrfCookie || newCsrf(), error: "Too many attempts. Wait a minute and try again." }));
     }
@@ -554,7 +560,11 @@ export async function handleDashboardRequest(request, env, deps) {
     if (request.method === "POST" && path === "/app/api/quotas") {
       let body = {};
       try { body = await request.json(); } catch (e) { body = {}; }
-      const result = await siloCall(env, session, { op: "dashboard-quotas", rows: body.rows || [] });
+      const rows = Array.isArray(body.rows) ? body.rows : [];
+      if (rows.length > QUOTA_ROW_CAP) {
+        return jsonResponse(400, { ok: false, error: "too_many_rows", message: "Update at most 50 quota rows at a time." });
+      }
+      const result = await siloCall(env, session, { op: "dashboard-quotas", rows });
       const status = result.body && result.body.ok ? 200 : 400;
       return jsonResponse(status, result.body);
     }

@@ -379,4 +379,87 @@ describe("FleetlyBots dashboard", { concurrency: false }, () => {
     assert.equal(again.data.settings.pooled_stats_opt_out, true);
     assert.equal(again.data.settings.prompt_hygiene === "on", false);
   });
+
+  it("rejects an http Origin against the https dashboard host", async () => {
+    const { env } = await makeEnv();
+    await register(env);
+    const signed = await signIn(env, KEY, APP);
+    const html = await (await worker.fetch(new Request(APP + "/app/", {
+      headers: { accept: "text/html", cookie: "__Host-fleetly_dash=" + signed.session, host: "app.fleetlybots.com" },
+    }), env)).text();
+    const csrf = html.match(/data-csrf="([^"]+)"/)[1];
+    const rejected = await worker.fetch(new Request(APP + "/app/api/settings", {
+      method: "POST",
+      headers: {
+        origin: "http://app.fleetlybots.com",
+        host: "app.fleetlybots.com",
+        cookie: "__Host-fleetly_dash=" + signed.session,
+        "content-type": "application/json",
+        "x-fleetly-csrf": csrf,
+      },
+      body: JSON.stringify({ prompt_hygiene: "off" }),
+    }), env);
+    assert.equal(rejected.status, 403);
+    assert.equal((await rejected.json()).error, "csrf");
+  });
+
+  it("applies effectiveTier so an expired trial cannot read tasks older than 30 days", async () => {
+    const { env, shared, silos } = await makeEnv();
+    const created = await register(env);
+    const liveEnds = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString();
+    const trialRecord = licenseRecord({
+      plan: "premium",
+      plan_tier: "premium",
+      plan_status: "trialing",
+      trial_started_at: new Date().toISOString(),
+      trial_ends_at: liveEnds,
+    });
+    await env.LICENSES.put("license:" + KEY, JSON.stringify(trialRecord));
+    await shared.db.run(
+      `UPDATE licenses SET plan_tier = 'premium', plan_status = 'trialing', trial_started_at = ?, trial_ends_at = ? WHERE id = ?`,
+      [trialRecord.trial_started_at, liveEnds, created.license_id],
+    );
+
+    const signed = await signIn(env);
+    await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Claude" });
+    const queued = await mcp(env, KEY, "tasks", { action: "queue", request: "Old trial task", assigned_ai: "Claude" });
+    assert.equal(queued.isError, false, queued.text);
+    const sql = sqlOf(silos, created.license_id);
+    sql.run(`UPDATE tasks SET created_at = ?`, [new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString()]);
+
+    const live = await (await authed(env, signed.session, "/app/api/state")).json();
+    assert.equal(live.data.plan_tier, "premium");
+    assert.equal(live.data.tasks.some(task => task.request === "Old trial task"), true);
+
+    await shared.db.run(
+      `UPDATE licenses SET plan_tier = 'premium', plan_status = 'trialing', trial_ends_at = ? WHERE id = ?`,
+      [new Date(Date.now() - 1000).toISOString(), created.license_id],
+    );
+    const expired = await (await authed(env, signed.session, "/app/api/state")).json();
+    assert.equal(expired.ok, true);
+    assert.equal(expired.data.plan_tier, "free");
+    assert.equal(expired.data.tasks.some(task => task.request === "Old trial task"), false);
+  });
+
+  it("rejects a quota update with more than 50 rows", async () => {
+    const { env } = await makeEnv();
+    await register(env);
+    const signed = await signIn(env);
+    const html = await (await worker.fetch(new Request(ORIGIN + "/app/", {
+      headers: { accept: "text/html", cookie: "__Host-fleetly_dash=" + signed.session },
+    }), env)).text();
+    const csrf = html.match(/data-csrf="([^"]+)"/)[1];
+    const rows = Array.from({ length: 51 }, (_, i) => ({ connection_id: "row-" + i, pct_used: 10 }));
+    const rejected = await authed(env, signed.session, "/app/api/quotas", {
+      method: "POST",
+      headers: {
+        origin: ORIGIN,
+        "content-type": "application/json",
+        "x-fleetly-csrf": csrf,
+      },
+      body: JSON.stringify({ rows }),
+    });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error, "too_many_rows");
+  });
 });

@@ -730,7 +730,8 @@ export function createShared(db, options) {
 
     async getLicense(licenseId) {
       const rows = await db.all(
-        `SELECT id, plan_tier, channel, internal, wrapped_data_key, dek_version, status, shred_state, email
+        `SELECT id, plan_tier, channel, internal, wrapped_data_key, dek_version, status, shred_state, email,
+                plan_status, trial_started_at, trial_ends_at, paid_tier, legacy_plan, downgraded_at
          FROM licenses WHERE id = ?`,
         [licenseId],
       );
