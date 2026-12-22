@@ -44,6 +44,8 @@ an `admin_audit` row on the v1 audit chain.
 ## Fleetly V1 server
 
 The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.
+The FleetlyBots V1.0 web dashboard is served at `/app/` on `mcp.fleetlybots.com` and at `/` on `app.fleetlybots.com`. License owners sign in with an `FL-` key. The Worker issues a signed `HttpOnly` session cookie and reads live `LicenseSilo` data. `/app/tasks` opens the Tasks tab in a browser. JSON clients that call `/app/tasks` without a browser `Accept` header still get the existing 401 JSON.
+
 `POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key,
 the `X-Fleetly-Key` header, or an OAuth access token. An OAuth-only app
 (Gemini, ChatGPT, Claude) sends the buyer to `/oauth/authorize`, where the

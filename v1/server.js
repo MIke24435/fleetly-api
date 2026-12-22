@@ -26,6 +26,10 @@ import {
   shredSilo,
   sweepLicense,
   describeTask,
+  dashboardSnapshot,
+  dashboardUpdateQuotas,
+  dashboardUpdateSettings,
+  dashboardQueueTask,
   migrateContentHashes,
   metricVendor,
   countClaimableTasks,
@@ -316,6 +320,23 @@ export class LicenseSilo {
           }),
           placeholder: true,
         });
+      }
+      if (body.op === "dashboard") {
+        const data = await dashboardSnapshot(ctx);
+        return siloJson({ ok: true, data });
+      }
+      if (body.op === "dashboard-quotas") {
+        const data = await dashboardUpdateQuotas(ctx, body.rows || []);
+        return siloJson({ ok: true, data });
+      }
+      if (body.op === "dashboard-settings") {
+        const data = dashboardUpdateSettings(ctx, body.settings || body);
+        return siloJson({ ok: true, data });
+      }
+      if (body.op === "dashboard-queue") {
+        const result = await dashboardQueueTask(ctx, body.args || {});
+        await persistSideEffects(ctx, result, 0);
+        return siloJson({ ok: true, data: result.data || {}, text: result.summary || "" });
       }
       if (body.op === "export-tasks") {
         const exported = await exportBuyerTasks(ctx);

@@ -97,6 +97,7 @@ import {
   trialLicenseRecord,
 } from "./v1/plans.js";
 import { handleOauthRequest, challengeMcpResponse } from "./v1/oauth.js";
+import { handleDashboardRequest } from "./v1/dashboard.js";
 import { sha256Hex, stagingSecretRejected } from "./v1/crypto.js";
 import {
   DISPOSABLE_SIGNUP_MESSAGE,
@@ -4208,6 +4209,12 @@ export default {
       resolveCredential,
     });
     if (oauthResponse) return oauthResponse;
+    const dashboardResponse = await handleDashboardRequest(request, env, {
+      loadLicense: (key) => loadLicense(env, key),
+      ensureShared,
+      resolveCredential,
+    });
+    if (dashboardResponse) return dashboardResponse;
     if (request.method === "OPTIONS") {
       if (isV1Path(path)) return handleV1Request(request, env, { loadLicense: (key) => loadLicense(env, key), ctx });
       return json(null, 204);

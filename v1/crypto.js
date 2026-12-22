@@ -59,6 +59,7 @@ export async function hmacHex(secret, message) {
 }
 
 export const CONTENT_HASH_INFO = "fleetly-hash-v1";
+export const DASHBOARD_SESSION_INFO = "fleetly-dashboard-session-v1";
 export const QA_PEPPER = "test-pepper";
 // Test fixture only. Production and staging must set their own AUDIT_CHAIN_KEY.
 export const QA_AUDIT_CHAIN_KEY = "qa-audit-chain-key";
@@ -100,13 +101,21 @@ export function deployedSecretRejected(env) {
 export const stagingSecretRejected = deployedSecretRejected;
 
 export async function deriveHashKey(raw) {
+  return deriveHmacKey(raw, CONTENT_HASH_INFO);
+}
+
+export async function deriveDashboardSessionKey(raw) {
+  return deriveHmacKey(raw, DASHBOARD_SESSION_INFO);
+}
+
+async function deriveHmacKey(raw, info) {
   const base = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
     {
       name: "HKDF",
       hash: "SHA-256",
       salt: new Uint8Array(32),
-      info: enc.encode(CONTENT_HASH_INFO),
+      info: enc.encode(info),
     },
     base,
     { name: "HMAC", hash: "SHA-256", length: 256 },
