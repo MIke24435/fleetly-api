@@ -33,6 +33,7 @@ import {
   hostedModelFor,
   hostedNameVariants,
   hostedNamesMatch,
+  isHeadlessAllowed,
   isHeadlessAssignee,
   maybeEnqueueHeadless,
   runHeadlessAlarm,
@@ -2285,7 +2286,7 @@ async function usageLog(ctx, args) {
     id: ulid(Date.parse(now)),
     connection_id: row.id,
     pct_used: pct,
-    resets_at: args.resets_at || null,
+    resets_at: resolveResetsAt(ctx, row.id, args.resets_at),
     source,
     as_of: now,
   });
@@ -2614,6 +2615,7 @@ export async function describeTask(ctx, taskNo) {
 }
 
 async function emit(ctx, write) {
+  if (pooledStatsOptedOut(ctx)) return;
   if (!ctx.pepper) {
     console.log(JSON.stringify({
       event: "metrics_skipped",
@@ -4208,4 +4210,288 @@ export async function importLicenseTasks(ctx, body) {
     if (!committed) await discardBlobs(ctx, staged);
     throw err;
   }
+}
+
+const HOSTED_DASHBOARD_AIS = ["CloudDeepSeek", "CloudGLM"];
+const WORKS_WITH_AIS = [
+  "Claude", "ChatGPT", "Gemini", "Grok", "Grok Bot",
+  "Muse", "Codex", "Vibe", "CloudDeepSeek", "CloudGLM",
+];
+const PROMPT_HYGIENE_VALUES = new Set(["on", "warn", "off"]);
+const RESET_NOTE_MAX = 120;
+
+function incomingResetNote(value) {
+  if (value == null) return "";
+  return String(value).trim();
+}
+
+function clipResetNote(value) {
+  const text = incomingResetNote(value);
+  if (!text) return "";
+  return text.length <= RESET_NOTE_MAX ? text : text.slice(0, RESET_NOTE_MAX);
+}
+
+function lastNonEmptyResetsAt(ctx, connectionId) {
+  const rows = ctx.sql.all(
+    `SELECT resets_at FROM usage_snapshots
+     WHERE connection_id = ? AND resets_at IS NOT NULL AND TRIM(resets_at) != ''
+     ORDER BY as_of DESC LIMIT 1`,
+    [connectionId],
+  );
+  return rows[0] ? rows[0].resets_at : null;
+}
+
+function resolveResetsAt(ctx, connectionId, incoming) {
+  const text = incomingResetNote(incoming);
+  if (text) return text;
+  return lastNonEmptyResetsAt(ctx, connectionId);
+}
+
+function pooledStatsOptedOut(ctx) {
+  return getSetting(ctx.sql, "pooled_stats_opt_out") === "1";
+}
+
+function promptHygieneSetting(ctx) {
+  const stored = String(getSetting(ctx.sql, "prompt_hygiene") || "on").trim().toLowerCase();
+  return PROMPT_HYGIENE_VALUES.has(stored) ? stored : "on";
+}
+
+function isHostedVendor(name) {
+  return !!hostedModelFor(name);
+}
+
+function hostedEnabledOnLicense(ctx, name, connections) {
+  const tier = String(ctx.license && ctx.license.plan_tier || "").trim().toLowerCase();
+  if (tier === "ultra") return true;
+  if (isHeadlessAllowed(ctx.env || {}, ctx.license && ctx.license.id)) return true;
+  return (connections || []).some(row => hostedNamesMatch(row.vendor, name) && row.status === "active");
+}
+
+function dashboardGroup(row) {
+  if (isHostedVendor(row.vendor)) return "cloud";
+  const vendor = String(row.vendor || "").trim().toLowerCase();
+  if (row.wakeable || vendor === "grok bot") return "local";
+  return "manual";
+}
+
+function pollingMode(row) {
+  if (isHostedVendor(row.vendor)) return "cloud";
+  const vendor = String(row.vendor || "").trim().toLowerCase();
+  if (row.wakeable || vendor === "grok bot") return "auto";
+  return "manual";
+}
+
+function pollingSnippet(row) {
+  const mode = pollingMode(row);
+  if (mode === "cloud") return "FleetlyBots runs this hosted AI. No chat poll is required.";
+  if (mode === "auto") return "This AI auto-polls FleetlyBots. Keep the local poller running.";
+  return "my tasks:";
+}
+
+async function dashboardTaskRow(ctx, row, includeResult) {
+  const request = await openText(ctx, "tasks:" + row.id + ":request", row.request);
+  const result = includeResult
+    ? await openText(ctx, "tasks:" + row.id + ":result_md", row.result_md)
+    : "";
+  return {
+    task_no: row.task_no,
+    status: row.status,
+    assigned_ai: row.assigned_ai || "",
+    request: request || "",
+    result_md: result || "",
+    created_at: row.created_at || "",
+    started_at: row.started_at || "",
+    completed_at: row.completed_at || "",
+    reassigned_from: row.reassigned_from || "",
+  };
+}
+
+export async function dashboardSnapshot(ctx) {
+  requireOwner(ctx);
+  const stored = ctx.sql.all(
+    `SELECT id, vendor, plan, connect_method, wakeable, status FROM connections ORDER BY vendor, id`,
+  );
+  stored.sort((a, b) => compareName(a.vendor, b.vendor) || String(a.id).localeCompare(String(b.id)));
+  const connections = [];
+  for (const row of stored) {
+    if (row.status !== "active") continue;
+    const hosted = isHostedVendor(row.vendor);
+    const view = usageView(ctx, row);
+    connections.push({
+      id: row.id,
+      vendor: row.vendor,
+      plan: row.plan || "",
+      group: dashboardGroup(row),
+      polling: pollingMode(row),
+      snippet: pollingSnippet(row),
+      hosted,
+      editable: !hosted,
+      unlimited: hosted,
+      ultra_locked: false,
+      pct_used: hosted ? null : view.pct_used,
+      quota_label: hosted ? "Unlimited" : (view.pct_used == null ? "—" : view.pct_used + "%"),
+      resets_at: hosted ? "" : (view.resets_at || ""),
+      reset_label: hosted ? "No reset" : (view.resets_at || "—"),
+      as_of: view.as_of,
+      stale: !!view.stale,
+    });
+  }
+  for (const name of HOSTED_DASHBOARD_AIS) {
+    const present = connections.some(row => hostedNamesMatch(row.vendor, name));
+    if (present) continue;
+    const enabled = hostedEnabledOnLicense(ctx, name, stored);
+    connections.push({
+      id: "",
+      vendor: name,
+      plan: "",
+      group: "cloud",
+      polling: "cloud",
+      snippet: pollingSnippet({ vendor: name }),
+      hosted: true,
+      editable: false,
+      unlimited: enabled,
+      ultra_locked: !enabled,
+      pct_used: null,
+      quota_label: enabled ? "Unlimited" : "—",
+      resets_at: "",
+      reset_label: enabled ? "No reset" : "—",
+      as_of: null,
+      stale: false,
+    });
+  }
+
+  const cutoff = historyCutoffIso(ctx);
+  const openRows = ctx.sql.all(
+    `SELECT id, task_no, request, result_md, status, assigned_ai, created_at, started_at, completed_at, reassigned_from
+     FROM tasks
+     WHERE status IN ('inbox', 'working', 'needs_approval', 'blocked')
+       AND (? IS NULL OR created_at >= ?)
+     ORDER BY created_at DESC
+     LIMIT 50`,
+    [cutoff, cutoff],
+  );
+  const doneRows = ctx.sql.all(
+    `SELECT id, task_no, request, result_md, status, assigned_ai, created_at, started_at, completed_at, reassigned_from
+     FROM tasks
+     WHERE status = 'done'
+       AND (? IS NULL OR created_at >= ?)
+     ORDER BY completed_at DESC
+     LIMIT 20`,
+    [cutoff, cutoff],
+  );
+  const tasks = [];
+  for (const row of openRows) tasks.push(await dashboardTaskRow(ctx, row, true));
+  for (const row of doneRows) tasks.push(await dashboardTaskRow(ctx, row, true));
+
+  const moved = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM tasks WHERE reassigned_from IS NOT NULL AND TRIM(reassigned_from) != ''`,
+  );
+  const savedRows = ctx.sql.all(
+    `SELECT est_grok_units_saved FROM tasks WHERE est_grok_units_saved IS NOT NULL`,
+  );
+  let savings = 0;
+  for (const row of savedRows) savings += Number(row.est_grok_units_saved) || 0;
+  const doneField = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM tasks
+     WHERE status = 'done' AND assigned_ai IS NOT NULL AND lower(assigned_ai) != 'grok bot'`,
+  );
+  const openCount = ctx.sql.all(
+    `SELECT COUNT(*) AS n FROM tasks WHERE status IN ('inbox', 'working', 'needs_approval', 'blocked')`,
+  );
+
+  return {
+    plan_tier: ctx.license.plan_tier || "",
+    summary: {
+      tasks_moved: Number(moved[0] && moved[0].n) || 0,
+      estimated_savings: Math.round(savings * 10) / 10,
+      completed_off_lead: Number(doneField[0] && doneField[0].n) || 0,
+      active_ais: connections.filter(row => !row.ultra_locked).length,
+      open_tasks: Number(openCount[0] && openCount[0].n) || 0,
+    },
+    connections,
+    works_with: WORKS_WITH_AIS.slice(),
+    tasks,
+    settings: {
+      prompt_hygiene: promptHygieneSetting(ctx),
+      pooled_stats_opt_out: pooledStatsOptedOut(ctx),
+    },
+  };
+}
+
+export async function dashboardUpdateQuotas(ctx, rows) {
+  requireOwner(ctx);
+  const list = Array.isArray(rows) ? rows : [];
+  const updated = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const id = String(item.connection_id || item.id || "").trim();
+    const name = String(item.ai || item.vendor || item.name || "").trim();
+    let row = null;
+    if (id) row = ctx.sql.all(`SELECT * FROM connections WHERE id = ?`, [id])[0] || null;
+    if (!row && name) {
+      row = ctx.sql.all(
+        `SELECT * FROM connections WHERE lower(vendor) = lower(?) AND status = 'active'`,
+        [canonicalHostedName(name)],
+      )[0] || null;
+    }
+    if (!row || row.status !== "active") {
+      throw new SiloError("not_found", "That AI is not on this license.");
+    }
+    if (isHostedVendor(row.vendor)) {
+      throw new SiloError("hosted_quota", row.vendor + " is Unlimited and has No reset.");
+    }
+    const view = usageView(ctx, row);
+    const pctRaw = item.pct_used != null ? item.pct_used : item.quota;
+    const pctBlank = pctRaw == null || String(pctRaw).trim() === "";
+    const resetBlank = item.resets_at == null || String(item.resets_at).trim() === "";
+    if (pctBlank && resetBlank) continue;
+    const pct = pctBlank ? view.pct_used : readUsagePercent({ pct_used: pctRaw });
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+      throw new SiloError("bad_pct", "Usage percent must be from 0 to 100.");
+    }
+    const resets = resetBlank ? (view.resets_at || lastNonEmptyResetsAt(ctx, row.id)) : clipResetNote(item.resets_at);
+    const now = ctx.now();
+    insertRow(ctx.sql, "usage_snapshots", {
+      id: ulid(Date.parse(now)),
+      connection_id: row.id,
+      pct_used: pct,
+      resets_at: resets || null,
+      source: "owner",
+      as_of: now,
+    });
+    updated.push({ ai: row.vendor, pct_used: pct, resets_at: resets || null });
+  }
+  return { updated };
+}
+
+export function dashboardUpdateSettings(ctx, args) {
+  requireOwner(ctx);
+  const body = args || {};
+  if (body.prompt_hygiene != null && String(body.prompt_hygiene).trim() !== "") {
+    const value = String(body.prompt_hygiene).trim().toLowerCase();
+    const normalized = value === "warn only" || value === "warn_only" ? "warn" : value;
+    if (!PROMPT_HYGIENE_VALUES.has(normalized)) {
+      throw new SiloError("bad_setting", "Prompt hygiene must be On, Warn Only, or Off.");
+    }
+    setSetting(ctx.sql, "prompt_hygiene", normalized);
+  }
+  if (body.pooled_stats_opt_out != null && body.pooled_stats_opt_out !== "") {
+    const on = body.pooled_stats_opt_out === true
+      || body.pooled_stats_opt_out === 1
+      || /^(1|true|yes|on)$/i.test(String(body.pooled_stats_opt_out).trim());
+    setSetting(ctx.sql, "pooled_stats_opt_out", on ? "1" : "0");
+  }
+  return {
+    prompt_hygiene: promptHygieneSetting(ctx),
+    pooled_stats_opt_out: pooledStatsOptedOut(ctx),
+  };
+}
+
+export async function dashboardQueueTask(ctx, args) {
+  requireOwner(ctx);
+  return queueTask(ctx, {
+    request: args && (args.request || args.prompt),
+    prompt: args && (args.prompt || args.request),
+    assigned_ai: args && (args.assigned_ai || args.ai || args.vendor),
+  });
 }
