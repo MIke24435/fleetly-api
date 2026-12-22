@@ -126,7 +126,8 @@ describe("FleetlyBots dashboard", { concurrency: false }, () => {
     assert.match(page.html, /\/app\/assets\/lockup\.svg/);
     assert.equal(page.html.includes(KEY), false);
     assert.equal(page.res.headers.get("cache-control"), "no-store");
-    assert.equal(page.res.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(page.res.headers.get("referrer-policy"), "same-origin");
+    assert.match(page.html, /<meta name="referrer" content="same-origin">/);
     assert.equal(page.res.headers.get("x-frame-options"), "DENY");
     assert.match(page.res.headers.get("content-security-policy"), /script-src 'self'/);
     assert.equal(page.res.headers.get("content-security-policy").includes("unsafe-inline"), false);
@@ -461,5 +462,119 @@ describe("FleetlyBots dashboard", { concurrency: false }, () => {
     });
     assert.equal(rejected.status, 400);
     assert.equal((await rejected.json()).error, "too_many_rows");
+  });
+
+  it("accepts Origin null only for same-origin form posts with CSRF", async () => {
+    const { env } = await makeEnv();
+    await register(env);
+    const page = await openSignIn(env);
+    assert.equal(page.res.headers.get("referrer-policy"), "same-origin");
+    assert.match(page.html, /<meta name="referrer" content="same-origin">/);
+
+    const missingSite = await worker.fetch(new Request(ORIGIN + "/app/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: "null",
+        cookie: "__Host-fleetly_dash_csrf=" + page.csrfCookie,
+        accept: "text/html",
+      },
+      body: new URLSearchParams({ csrf: page.csrf, license_key: KEY }).toString(),
+    }), env);
+    assert.equal(missingSite.status, 403);
+
+    const cross = await worker.fetch(new Request(ORIGIN + "/app/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: "null",
+        "sec-fetch-site": "cross-site",
+        cookie: "__Host-fleetly_dash_csrf=" + page.csrfCookie,
+        accept: "text/html",
+      },
+      body: new URLSearchParams({ csrf: page.csrf, license_key: KEY }).toString(),
+    }), env);
+    assert.equal(cross.status, 403);
+
+    const allowed = await worker.fetch(new Request(ORIGIN + "/app/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: "null",
+        "sec-fetch-site": "same-origin",
+        cookie: "__Host-fleetly_dash_csrf=" + page.csrfCookie,
+        accept: "text/html",
+      },
+      body: new URLSearchParams({ csrf: page.csrf, license_key: KEY }).toString(),
+    }), env);
+    assert.equal(allowed.status, 303);
+    const session = cookieValue(allowed, "__Host-fleetly_dash");
+    assert.ok(session);
+
+    const dash = await worker.fetch(new Request(ORIGIN + "/app/", {
+      headers: { accept: "text/html", cookie: "__Host-fleetly_dash=" + session },
+    }), env);
+    const html = await dash.text();
+    assert.equal(dash.headers.get("referrer-policy"), "same-origin");
+    assert.match(html, /<meta name="referrer" content="same-origin">/);
+    assert.match(html, /Live FleetlyBots server/);
+    assert.equal(html.includes("LicenseSilo"), false);
+    const csrf = html.match(/data-csrf="([^"]+)"/)[1];
+
+    const logoutDenied = await worker.fetch(new Request(ORIGIN + "/app/logout", {
+      method: "POST",
+      headers: {
+        origin: "null",
+        cookie: "__Host-fleetly_dash=" + session,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ csrf }).toString(),
+    }), env);
+    assert.equal(logoutDenied.status, 403);
+
+    const logout = await worker.fetch(new Request(ORIGIN + "/app/logout", {
+      method: "POST",
+      headers: {
+        origin: "null",
+        "sec-fetch-site": "same-origin",
+        cookie: "__Host-fleetly_dash=" + session,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ csrf }).toString(),
+    }), env);
+    assert.equal(logout.status, 303);
+    assert.equal(logout.headers.get("location"), "/app/");
+  });
+
+  it("redirects Sign Out on app.fleetlybots.com to /", async () => {
+    const { env } = await makeEnv();
+    await register(env);
+    const signed = await signIn(env, KEY, APP);
+    const html = await (await worker.fetch(new Request(APP + "/", {
+      headers: { accept: "text/html", cookie: "__Host-fleetly_dash=" + signed.session, host: "app.fleetlybots.com" },
+    }), env)).text();
+    const csrf = html.match(/data-csrf="([^"]+)"/)[1];
+    const logout = await worker.fetch(new Request(APP + "/app/logout", {
+      method: "POST",
+      headers: {
+        origin: APP,
+        host: "app.fleetlybots.com",
+        cookie: "__Host-fleetly_dash=" + signed.session,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ csrf }).toString(),
+    }), env);
+    assert.equal(logout.status, 303);
+    assert.equal(logout.headers.get("location"), "/");
+  });
+
+  it("maps dashboard error codes to buyer-facing copy", async () => {
+    const { env } = await makeEnv();
+    const js = await worker.fetch(new Request(ORIGIN + "/app/assets/dashboard.js"), env);
+    const source = await js.text();
+    assert.match(source, /Auto-pick \(supported AI\)/);
+    assert.match(source, /Usage percent must be from 0 to 100/);
+    assert.match(source, /This form expired/);
+    assert.equal(source.includes("Any AI"), false);
   });
 });

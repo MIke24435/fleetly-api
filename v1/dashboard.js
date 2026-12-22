@@ -72,7 +72,7 @@ export function isDashboardRequest(request) {
 function securityHeaders(extra) {
   return Object.assign({
     "Cache-Control": "no-store",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "X-Robots-Tag": "noindex",
@@ -190,14 +190,20 @@ function newCsrf() {
 
 function originAllowed(request) {
   const origin = request.headers.get("origin");
-  if (!origin) return false;
-  try {
-    const got = new URL(origin);
-    const url = new URL(request.url);
-    return got.origin === url.origin;
-  } catch (e) {
-    return false;
+  const url = new URL(request.url);
+  if (origin && origin !== "null") {
+    try {
+      const got = new URL(origin);
+      return got.origin === url.origin;
+    } catch (e) {
+      return false;
+    }
   }
+  // Browsers send Origin: null on form POSTs when Referrer-Policy was
+  // no-referrer. Accept that only for a same-origin navigation, and only
+  // together with the CSRF check in csrfOk().
+  const site = String(request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+  return site === "same-origin";
 }
 
 async function csrfOk(request, env, session) {
@@ -246,7 +252,7 @@ function signInPage(spec) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <title>Sign in · FleetlyBots</title>
 <link rel="stylesheet" href="/app/assets/dashboard.css">
 </head>
@@ -278,7 +284,7 @@ function dashboardPage(spec) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <title>Dashboard · FleetlyBots</title>
 <link rel="stylesheet" href="/app/assets/dashboard.css">
 </head>
@@ -306,7 +312,7 @@ function dashboardPage(spec) {
     <div class="stat"><span>Tasks moved off lead AI</span><strong id="stat-moved">0</strong><span>Estimated savings <b id="stat-savings">0</b></span></div>
     <div class="stat"><span>Active AIs</span><strong id="stat-ais">0</strong></div>
     <div class="stat"><span>Open tasks</span><strong id="stat-open">0</strong></div>
-    <div class="stat"><span>Live data</span><strong>LicenseSilo</strong><span>Refresh pulls the latest fleet and queue.</span></div>
+    <div class="stat"><span>Live data</span><strong>Live FleetlyBots server</strong><span>Refresh pulls the latest fleet and queue.</span></div>
   </section>
 
   <section class="panel" data-panel="fleet">
@@ -541,7 +547,7 @@ export async function handleDashboardRequest(request, env, deps) {
     if (!session || !(await csrfOk(request, env, session))) {
       return jsonResponse(403, { ok: false, error: "csrf" });
     }
-    const headers = new Headers(securityHeaders({ Location: "/app/" }));
+    const headers = new Headers(securityHeaders({ Location: pathBase(request) }));
     headers.append("Set-Cookie", clearCookie(SESSION_COOKIE));
     headers.append("Set-Cookie", clearCookie(CSRF_COOKIE));
     return new Response(null, { status: 303, headers });

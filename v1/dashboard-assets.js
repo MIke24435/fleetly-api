@@ -125,6 +125,27 @@ export const DASHBOARD_JS = `
   var csrf = document.body.getAttribute("data-csrf") || "";
 
   function $(id) { return document.getElementById(id); }
+  function humanError(body, fallback) {
+    var code = body && body.error ? String(body.error) : "";
+    var map = {
+      bad_pct: "Usage percent must be from 0 to 100.",
+      csrf: "This form expired. Refresh the page and try again.",
+      too_many_rows: "Update at most 50 quota rows at a time.",
+      unauthorized: "Please sign in again.",
+      hosted_quota: "Hosted AIs are Unlimited and have No reset.",
+      not_found: "That AI is not on this license.",
+      bad_setting: "Prompt hygiene must be On, Warn Only, or Off.",
+      request_required: "Enter a task prompt.",
+      rate_limited: "Too many attempts. Wait a minute and try again.",
+      method: "That action is not available.",
+      v1_not_configured: "FleetlyBots is unavailable. Try again in a minute.",
+      bad_response: "FleetlyBots returned an unexpected response.",
+    };
+    if (code && map[code]) return map[code];
+    var message = body && (body.message || body.text) ? String(body.message || body.text) : "";
+    if (message && !/^[a-z0-9_]+$/.test(message)) return message;
+    return fallback;
+  }
   function escapeHtml(value) {
     return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
       return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch];
@@ -238,7 +259,7 @@ export const DASHBOARD_JS = `
       var el = $(id);
       if (!el) return;
       var current = el.value;
-      var first = id === "filter-ai" ? '<option value="">All AIs</option>' : '<option value="">Any AI</option>';
+      var first = id === "filter-ai" ? '<option value="">All AIs</option>' : '<option value="">Auto-pick (supported AI)</option>';
       el.innerHTML = first + names.map(function (name) {
         return '<option value="' + escapeHtml(name) + '">' + escapeHtml(name) + "</option>";
       }).join("");
@@ -315,7 +336,7 @@ export const DASHBOARD_JS = `
       await refresh();
     } else {
       $("quota-error").hidden = false;
-      $("quota-error").textContent = (body && (body.message || body.error)) || "Could not save quotas.";
+      $("quota-error").textContent = humanError(body, "Could not save quotas.");
     }
   }
   document.addEventListener("click", function (event) {
@@ -353,7 +374,7 @@ export const DASHBOARD_JS = `
         await refresh();
       } else {
         $("queue-msg").className = "error";
-        $("queue-msg").textContent = (body && (body.message || body.error)) || "Could not queue that task.";
+        $("queue-msg").textContent = humanError(body, "Could not queue that task.");
       }
     });
   }
@@ -370,7 +391,7 @@ export const DASHBOARD_JS = `
       });
       $("settings-msg").hidden = false;
       $("settings-msg").className = body && body.ok ? "ok" : "error";
-      $("settings-msg").textContent = body && body.ok ? "Settings saved." : ((body && body.error) || "Could not save settings.");
+      $("settings-msg").textContent = body && body.ok ? "Settings saved." : humanError(body, "Could not save settings.");
     });
   }
   var signout = $("signout-form");
