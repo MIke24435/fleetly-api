@@ -35,10 +35,10 @@ a { color: var(--green); }
 .mast-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
 .btn, button.btn {
   appearance: none; border: 0; border-radius: 999px; min-height: 2.6rem;
-  padding: 0.45rem 1rem; background: var(--ink); color: #fff; cursor: pointer;
+  padding: 0.45rem 1rem; background: var(--btn-bg); color: var(--btn-fg); cursor: pointer;
 }
-.btn.secondary { background: #fff; color: var(--ink); border: 1px solid var(--line); }
-.btn.green { background: var(--green); }
+.btn.secondary { background: var(--btn-secondary-bg); color: var(--ink); border: 1px solid var(--line); }
+.btn.green { background: var(--green-btn); color: var(--on-green); }
 .signin {
   max-width: 28rem; margin: 8vh auto 0; background: var(--card); border: 1px solid var(--line);
   border-radius: 18px; padding: 1.4rem 1.2rem 1.6rem; box-shadow: var(--shadow);
@@ -47,16 +47,16 @@ a { color: var(--green); }
 .signin p, .fine { color: var(--slate); }
 label { display: block; font-family: Arial, Helvetica, sans-serif; font-weight: 700; margin: 1rem 0 0.35rem; }
 input[type="text"], input[type="password"], select, textarea {
-  width: 100%; padding: 0.75rem; border: 1px solid #b7c0b8; border-radius: 10px; background: #fff; color: var(--ink);
+  width: 100%; padding: 0.75rem; border: 1px solid var(--field-line); border-radius: 10px; background: var(--field); color: var(--ink);
 }
-.error { background: #fff4f0; border: 1px solid var(--danger); color: var(--danger); padding: 0.7rem 0.8rem; border-radius: 10px; }
+.error { background: var(--error-bg); border: 1px solid var(--danger); color: var(--danger); padding: 0.7rem 0.8rem; border-radius: 10px; }
 .ok { background: var(--green-soft); border: 1px solid var(--green); color: var(--green); padding: 0.7rem 0.8rem; border-radius: 10px; }
 .tabs { display: flex; gap: 0.4rem; overflow-x: auto; padding-bottom: 0.4rem; -webkit-overflow-scrolling: touch; }
 .tab {
-  border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 999px;
+  border: 1px solid var(--line); background: var(--tab-bg); color: var(--ink); border-radius: 999px;
   padding: 0.45rem 0.85rem; white-space: nowrap; cursor: pointer;
 }
-.tab[aria-selected="true"] { background: var(--green); color: #fff; border-color: var(--green); }
+.tab[aria-selected="true"] { background: var(--green-btn); color: var(--on-green); border-color: var(--green-btn); }
 .strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.7rem; margin: 1rem 0; }
 .stat, .panel {
   background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 0.9rem 1rem;
@@ -75,24 +75,24 @@ input[type="text"], input[type="password"], select, textarea {
   display: inline-block; border-radius: 999px; padding: 0.1rem 0.55rem; font-family: Arial, Helvetica, sans-serif;
   font-size: 0.78rem; background: var(--green-soft); color: var(--green);
 }
-.pill.blocked, .pill.needs_approval { background: #fff4e5; color: var(--warn); }
-.pill.working { background: #e8eef8; color: #234; }
-.pill.done { background: #ececec; color: #444; }
+.pill.blocked, .pill.needs_approval { background: var(--pill-warn-bg); color: var(--warn); }
+.pill.working { background: var(--pill-working-bg); color: var(--pill-working-fg); }
+.pill.done { background: var(--pill-done-bg); color: var(--pill-done-fg); }
 .locked { opacity: 0.62; }
 .badge {
   display: inline-block; margin-left: 0.35rem; border-radius: 999px; padding: 0.05rem 0.45rem;
-  background: #16181d; color: #fff; font-family: Arial, Helvetica, sans-serif; font-size: 0.72rem;
+  background: var(--badge-bg); color: var(--badge-fg); font-family: Arial, Helvetica, sans-serif; font-size: 0.72rem;
 }
 .quota-edit { cursor: pointer; text-decoration: underline dotted; }
 .filters, .queue-form, .settings-grid { display: grid; gap: 0.6rem; }
 details.works { margin-top: 0.8rem; }
 .snippet {
   display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap;
-  background: #f3f6f4; border-radius: 10px; padding: 0.45rem 0.6rem;
+  background: var(--snippet-bg); border-radius: 10px; padding: 0.45rem 0.6rem;
 }
 .snippet code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88rem; word-break: break-word; }
 .result {
-  display: none; white-space: pre-wrap; word-break: break-word; background: #f7f7f5;
+  display: none; white-space: pre-wrap; word-break: break-word; background: var(--result-bg);
   border-radius: 10px; padding: 0.7rem; margin-top: 0.4rem;
 }
 .result.open { display: block; }
@@ -102,7 +102,7 @@ details.works { margin-top: 0.8rem; }
 }
 .modal.open { display: flex; }
 .modal-card {
-  width: min(640px, 100%); max-height: 90vh; overflow: auto; background: #fff; border-radius: 16px 16px 0 0; padding: 1rem;
+  width: min(640px, 100%); max-height: 90vh; overflow: auto; background: var(--modal-bg); border-radius: 16px 16px 0 0; padding: 1rem;
 }
 .editor-row { display: grid; gap: 0.4rem; padding: 0.6rem 0; border-top: 1px solid var(--line); }
 footer.site { color: var(--muted); font-size: 0.9rem; margin-top: 1.5rem; }
@@ -116,6 +116,122 @@ footer.site { color: var(--muted); font-size: 0.9rem; margin-top: 1.5rem; }
   .modal-card { border-radius: 16px; }
   .editor-row { grid-template-columns: 1.2fr 0.7fr 1.3fr; align-items: center; }
 }
+
+/* Light / Dark appearance (preview). Default follows the Mac or browser
+   setting (prefers-color-scheme). A saved choice sets data-theme on <html>. */
+:root {
+  --field: #fff;
+  --field-line: #b7c0b8;
+  --tab-bg: #fff;
+  --btn-bg: var(--ink);
+  --btn-fg: #fff;
+  --btn-secondary-bg: #fff;
+  --snippet-bg: #f3f6f4;
+  --result-bg: #f7f7f5;
+  --error-bg: #fff4f0;
+  --pill-warn-bg: #fff4e5;
+  --pill-working-bg: #e8eef8;
+  --pill-working-fg: #234;
+  --pill-done-bg: #ececec;
+  --pill-done-fg: #444;
+  --badge-bg: #16181d;
+  --badge-fg: #fff;
+  --modal-bg: #fff;
+  --green-btn: var(--green);
+  --on-green: #fff;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+  --ink: #f2f0ea;
+  --slate: #c9d1da;
+  --muted: #a3adb8;
+  --line: #343b45;
+  --paper: #121418;
+  --card: #1b1f25;
+  --green: #7cc59a;
+  --green-soft: #1d3328;
+  --warn: #e3b060;
+  --danger: #ff9b85;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  --field: #14181d;
+  --field-line: #4a5560;
+  --tab-bg: #1b1f25;
+  --btn-bg: #e8e6df;
+  --btn-fg: #16181d;
+  --btn-secondary-bg: #262c34;
+  --snippet-bg: #232a30;
+  --result-bg: #22272e;
+  --error-bg: #3a1f1a;
+  --pill-warn-bg: #3a2e17;
+  --pill-working-bg: #1f2a3d;
+  --pill-working-fg: #b9cbee;
+  --pill-done-bg: #2c3138;
+  --pill-done-fg: #cfd4d9;
+  --badge-bg: #e8e6df;
+  --badge-fg: #16181d;
+  --modal-bg: #1b1f25;
+  --green-btn: #2f7a52;
+  --on-green: #ffffff;
+  color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --ink: #f2f0ea;
+  --slate: #c9d1da;
+  --muted: #a3adb8;
+  --line: #343b45;
+  --paper: #121418;
+  --card: #1b1f25;
+  --green: #7cc59a;
+  --green-soft: #1d3328;
+  --warn: #e3b060;
+  --danger: #ff9b85;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  --field: #14181d;
+  --field-line: #4a5560;
+  --tab-bg: #1b1f25;
+  --btn-bg: #e8e6df;
+  --btn-fg: #16181d;
+  --btn-secondary-bg: #262c34;
+  --snippet-bg: #232a30;
+  --result-bg: #22272e;
+  --error-bg: #3a1f1a;
+  --pill-warn-bg: #3a2e17;
+  --pill-working-bg: #1f2a3d;
+  --pill-working-fg: #b9cbee;
+  --pill-done-bg: #2c3138;
+  --pill-done-fg: #cfd4d9;
+  --badge-bg: #e8e6df;
+  --badge-fg: #16181d;
+  --modal-bg: #1b1f25;
+  --green-btn: #2f7a52;
+  --on-green: #ffffff;
+  color-scheme: dark;
+}
+.logo-dark, .mast img.logo-dark { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .logo-light, :root:not([data-theme="light"]) .mast img.logo-light { display: none; }
+  :root:not([data-theme="light"]) .logo-dark, :root:not([data-theme="light"]) .mast img.logo-dark { display: block; }
+}
+:root[data-theme="dark"] .logo-light, :root[data-theme="dark"] .mast img.logo-light { display: none; }
+:root[data-theme="dark"] .logo-dark, :root[data-theme="dark"] .mast img.logo-dark { display: block; }
+:root[data-theme="light"] .logo-light, :root[data-theme="light"] .mast img.logo-light { display: block; }
+:root[data-theme="light"] .logo-dark, :root[data-theme="light"] .mast img.logo-dark { display: none; }
+.theme-switch {
+  display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--tab-bg); padding: 2px; gap: 2px;
+}
+.theme-switch button {
+  appearance: none; border: 0; background: transparent; color: var(--ink); cursor: pointer;
+  border-radius: 999px; min-height: 2.2rem; padding: 0.3rem 0.8rem; font-family: Arial, Helvetica, sans-serif;
+  font-size: 0.88rem; font-weight: 700;
+}
+.theme-switch button[aria-pressed="true"] { background: var(--green-btn); color: var(--on-green); }
+.theme-switch button:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.signin-theme { display: flex; justify-content: flex-end; margin-bottom: 0.6rem; }
+.mast-actions { align-items: center; }
+::placeholder { color: var(--muted); opacity: 1; }
 `;
 
 export const DASHBOARD_JS = `
@@ -403,3 +519,5 @@ export const DASHBOARD_JS = `
   refresh();
 })();
 `;
+
+export const DASHBOARD_THEME_JS = "\n// Light / Dark control. Stores only the appearance choice (\"light\" or\n// \"dark\") in this browser. With no saved choice, follows prefers-color-scheme.\n(function () {\n  var KEY = \"fleetlybots-dashboard-theme\";\n  var root = document.documentElement;\n  var media = window.matchMedia ? window.matchMedia(\"(prefers-color-scheme: dark)\") : null;\n  function saved() {\n    try {\n      var v = window.localStorage.getItem(KEY);\n      return v === \"light\" || v === \"dark\" ? v : \"\";\n    } catch (e) { return \"\"; }\n  }\n  function current() {\n    var s = saved();\n    if (s) return s;\n    return media && media.matches ? \"dark\" : \"light\";\n  }\n  function apply() {\n    var s = saved();\n    if (s) root.setAttribute(\"data-theme\", s);\n    else root.removeAttribute(\"data-theme\");\n    var now = current();\n    var buttons = document.querySelectorAll(\"[data-theme-choice]\");\n    for (var i = 0; i < buttons.length; i++) {\n      buttons[i].setAttribute(\"aria-pressed\", buttons[i].getAttribute(\"data-theme-choice\") === now ? \"true\" : \"false\");\n    }\n  }\n  function choose(next) {\n    if (next !== \"light\" && next !== \"dark\") return;\n    try { window.localStorage.setItem(KEY, next); } catch (e) {}\n    apply();\n  }\n  apply();\n  document.addEventListener(\"click\", function (event) {\n    var t = event.target;\n    while (t && t !== document && !(t.getAttribute && t.getAttribute(\"data-theme-choice\"))) t = t.parentNode;\n    if (t && t !== document) choose(t.getAttribute(\"data-theme-choice\"));\n  });\n  document.addEventListener(\"DOMContentLoaded\", apply);\n  if (media) {\n    if (media.addEventListener) media.addEventListener(\"change\", apply);\n    else if (media.addListener) media.addListener(apply);\n  }\n  window.addEventListener(\"storage\", function (event) { if (!event.key || event.key === KEY) apply(); });\n})();\n";

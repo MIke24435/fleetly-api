@@ -5,8 +5,9 @@
 import { timedEqual } from "../licensing.js";
 import { decodeMasterKey, deriveDashboardSessionKey, randomBytes, bytesToHex } from "./crypto.js";
 import { effectiveTier } from "./plans.js";
-import { DASHBOARD_CSS, DASHBOARD_JS } from "./dashboard-assets.js";
+import { DASHBOARD_CSS, DASHBOARD_JS, DASHBOARD_THEME_JS } from "./dashboard-assets.js";
 import { FLEETLYBOTS_LOCKUP_SVG } from "./dashboard-lockup.js";
+import { FLEETLYBOTS_LOCKUP_DARK_SVG } from "./dashboard-lockup-dark.js";
 
 const SESSION_COOKIE = "__Host-fleetly_dash";
 const CSRF_COOKIE = "__Host-fleetly_dash_csrf";
@@ -255,11 +256,19 @@ function signInPage(spec) {
 <meta name="referrer" content="same-origin">
 <title>Sign in · FleetlyBots</title>
 <link rel="stylesheet" href="/app/assets/dashboard.css">
+<script src="/app/assets/theme.js"></script>
 </head>
 <body>
 <main class="wrap">
   <section class="signin">
-    <img src="/app/assets/lockup.svg" alt="FleetlyBots" width="280" height="74">
+    <div class="signin-theme">
+      <div class="theme-switch" role="group" aria-label="Appearance">
+        <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+    <img class="logo-light" src="/app/assets/lockup.svg" alt="FleetlyBots" width="280" height="74">
+    <img class="logo-dark" src="/app/assets/lockup-dark.svg" alt="FleetlyBots" width="280" height="74">
     <h1>Sign in to FleetlyBots</h1>
     <p>Paste your FleetlyBots license key to open the dashboard.</p>
     ${error}
@@ -287,12 +296,18 @@ function dashboardPage(spec) {
 <meta name="referrer" content="same-origin">
 <title>Dashboard · FleetlyBots</title>
 <link rel="stylesheet" href="/app/assets/dashboard.css">
+<script src="/app/assets/theme.js"></script>
 </head>
 <body data-tab="${escapeHtml(tab)}" data-csrf="${escapeHtml(spec.csrf)}">
 <main class="wrap">
   <header class="mast">
-    <img src="/app/assets/lockup.svg" alt="FleetlyBots" width="280" height="74">
+    <img class="logo-light" src="/app/assets/lockup.svg" alt="FleetlyBots" width="280" height="74">
+    <img class="logo-dark" src="/app/assets/lockup-dark.svg" alt="FleetlyBots" width="280" height="74">
     <div class="mast-actions">
+      <div class="theme-switch" role="group" aria-label="Appearance">
+        <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+      </div>
       <button class="btn secondary" type="button" id="refresh-btn">Refresh</button>
       <form id="signout-form" method="post" action="/app/logout">
         <input type="hidden" name="csrf" value="${escapeHtml(spec.csrf)}">
@@ -475,6 +490,16 @@ export async function handleDashboardRequest(request, env, deps) {
   if (request.method === "GET" && path === "/app/assets/dashboard.js") {
     return new Response(DASHBOARD_JS, {
       headers: securityHeaders({ "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" }),
+    });
+  }
+  if (request.method === "GET" && path === "/app/assets/theme.js") {
+    return new Response(DASHBOARD_THEME_JS, {
+      headers: securityHeaders({ "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" }),
+    });
+  }
+  if (request.method === "GET" && path === "/app/assets/lockup-dark.svg") {
+    return new Response(FLEETLYBOTS_LOCKUP_DARK_SVG, {
+      headers: securityHeaders({ "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store" }),
     });
   }
   if (request.method === "GET" && path === "/app/assets/lockup.svg") {
