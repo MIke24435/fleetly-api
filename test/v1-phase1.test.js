@@ -184,8 +184,8 @@ describe("v1 phase 1", { concurrency: false }, () => {
 
   it("migrates a fresh database and a previous-version database", async () => {
     const fresh = freshDb();
-    assert.equal(migrateDo(fresh, "lic-fresh"), 12);
-    assert.equal(currentVersion(fresh), 12);
+    assert.equal(migrateDo(fresh, "lic-fresh"), 13);
+    assert.equal(currentVersion(fresh), 13);
     const indexes = fresh.all(`SELECT name FROM sqlite_master WHERE type = 'index'`).map(row => row.name);
     for (const name of [
       "idx_tasks_status_created",
@@ -374,7 +374,7 @@ describe("v1 phase 1", { concurrency: false }, () => {
     assert.match(shown.text, /Tables only/);
 
     const health = await mcp(env, KEY_A, "health check:", {});
-    assert.match(health.text, /schema v12/);
+    assert.match(health.text, /schema v13/);
     const help = await mcp(env, KEY_A, "help:", {});
     assert.match(help.text, /quota board/);
     const setup = await mcp(env, KEY_A, "setup", {});

@@ -286,7 +286,7 @@ export function toolDefinitions() {
       name: "tasks",
       description: withCue("Queue, list, search, get, bulk_get, claim, complete, append, update, reopen, archive, rebalance, and note tasks. mode=single is supported; mode=panel fans a task out; relay is later."),
       actions: ["list", "results", "queue", "create", "claim", "complete", "archive", "unarchive", "rebalance", "note", "get", "search", "bulk_get", "append", "update", "reopen"],
-      fields: ["task_no", "task", "id", "task_id", "connection_id", "ai", "name", "vendor", "result_md", "request", "assigned_ai", "query", "q", "status", "date_from", "date_to", "category", "project", "in", "limit", "offset", "task_nos", "subject", "content", "priority", "tags", "due_at"],
+      fields: ["task_no", "task", "id", "task_id", "connection_id", "ai", "name", "vendor", "result_md", "request", "assigned_ai", "requested_by", "query", "q", "status", "date_from", "date_to", "category", "project", "in", "limit", "offset", "task_nos", "subject", "content", "priority", "tags", "due_at"],
     },
     {
       name: "fleet",
