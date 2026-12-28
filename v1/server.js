@@ -122,6 +122,7 @@ async function kvRecordForLicense(env, licenseId, loadLicense) {
   let found;
   try { found = await loadLicense(key); } catch (e) { return null; }
   if (!found || found.unknown || !found.record || found.record.status !== "active") return null;
+  if (String(found.record.plan_status || "").toLowerCase() === "held") return null;
   return found.record;
 }
 
@@ -153,12 +154,14 @@ export async function resolveCredential(shared, token, loadLicense, env) {
     row = provisioned && provisioned.row;
     if (!row || row.kind !== "license_key" || row.connection_id) return null;
     if (row.key_status !== "active" || row.license_status !== "active") return null;
+    if (String(row.plan_status || "").toLowerCase() === "held") return null;
     row.channel = row.key_channel || row.channel || "stable";
     row.dek_version = row.dek_version || 1;
     if (provisioned.created) row.fresh_registration = true;
     return row;
   }
   if (row.key_status !== "active" || row.license_status !== "active") return null;
+  if (String(row.plan_status || "").toLowerCase() === "held") return null;
   const nowIso = new Date().toISOString();
   if (row.expires_at && row.expires_at <= nowIso) {
     if (row.kind === "license_key") await shared.endLicense(row.license_id, "expired", nowIso);
@@ -975,6 +978,7 @@ async function registerLiveLicense(shared, env, token, loadLicense) {
   // Stripe test-mode keys live at test:license:. Revoked and inactive
   // records are not registered.
   if (!found || found.test || !found.record || found.record.status !== "active") return null;
+  if (String(found.record.plan_status || "").toLowerCase() === "held") return null;
   return provisionLicenseKey(shared, env, token, found, {});
 }
 

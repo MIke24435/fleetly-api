@@ -6,6 +6,9 @@ Cloudflare Worker behind `api.fleetlybots.com`.
   key against the `fleetly-licenses` KV namespace and returns the skill
   instructions. Invalid/missing key → 403 with a "get a license" message.
 - `GET /api/health` — health check.
+- `POST /api/signup` — stores a no-card Premium trial request (`email`, optional `name`). JSON or form body. The license key is held and is not emailed at signup. The 30-day clock does not start yet.
+
+Held keys stay unsent until 1 January 2027 America/New_York **and** the hands-free polling release is on. That release defaults to off (`TRIAL_HANDS_FREE_POLLING` unset, KV `trial-release:hands-free-polling` unset). `POST /api/admin/send-trial-keys` is the operator send path. It defaults to `dry_run: true` and refuses to mail while either gate is closed. Each trial starts when that person's key is actually sent.
 
 Skill content is embedded in `worker.js` (seeded from the Fleet Skills
 registry). License keys live in KV as `license:<KEY>` →

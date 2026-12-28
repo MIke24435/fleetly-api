@@ -9,7 +9,7 @@ import { QA_AUDIT_CHAIN_KEY } from "../v1/crypto.js";
 
 const PUBLIC = {
   ok: true,
-  message: "Check your email for your Fleetly setup link and license key.",
+  message: "You're signed up for the FleetlyBots Premium trial. We'll email your license key when trials open. The 30 days start when the key is sent.",
 };
 
 async function signup(env, email, extra) {
@@ -50,7 +50,7 @@ describe("signup abuse prevention", () => {
     assert.equal(canonicalizeEmail("keep-hyphen+tag@example.com"), "keep-hyphen@example.com");
   });
 
-  it("does not mint a second Gmail trial and resends to the original inbox", async () => {
+  it("does not mint a second Gmail trial and does not email a key", async () => {
     const { env, shared } = await makeEnv();
     const sent = [];
     env.RESEND_API_KEY = "re_test";
@@ -70,10 +70,7 @@ describe("signup abuse prevention", () => {
     assert.equal(JSON.stringify(alias.body).includes(originalKey), false);
     assert.equal(licenseKeys(env).length, 1);
     assert.equal((await shared.db.all(`SELECT id FROM licenses`)).length, 1);
-    assert.equal(sent.length, 2);
-    assert.deepEqual(sent[1].to, ["mike.user@gmail.com"]);
-    assert.equal(JSON.stringify(sent[1]).includes("googlemail.com"), false);
-    assert.equal(JSON.stringify(sent[1]).includes("trial2"), false);
+    assert.equal(sent.length, 0);
 
     const row = (await shared.db.all(
       `SELECT email, canonical_email FROM licenses`,
@@ -227,7 +224,7 @@ describe("signup abuse prevention", () => {
       ["rotated@example.com"],
     ))[0];
     assert.equal(rotated.abuse_flag, "trial_rotation_ip");
-    assert.equal(rotated.plan_status, "trialing");
+    assert.equal(rotated.plan_status, "held");
   });
 
   it("protects GET /api/admin/abuse-flags and returns masked cluster data", async () => {
@@ -260,7 +257,7 @@ describe("signup abuse prevention", () => {
     assert.equal(blob.includes("alpha.user@example.com"), false);
     assert.equal(body.flags.every(row => row.email.includes("***@example.com")), true);
     assert.equal(body.flags.every(row => row.abuse_flag === "multi_signup_ip"), true);
-    assert.equal(body.flags.every(row => row.plan_status === "trialing"), true);
+    assert.equal(body.flags.every(row => row.plan_status === "held"), true);
     assert.equal(body.flags.every(row => typeof row.created_at === "string" && row.created_at.length > 0), true);
     assert.equal(body.flags.every(row => row.cluster_count === 3), true);
     assert.equal(Array.isArray(body.clusters), true);
