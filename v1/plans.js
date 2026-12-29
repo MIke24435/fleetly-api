@@ -177,8 +177,14 @@ function same(left, right) {
 export function billingSnapshot(record, now = new Date()) {
   const legacy = isLegacyRecord(record);
   const sent = noticeSentString(noticeSentMap(record && record.trial_notice_sent));
+  const status = record && record.plan_status ? String(record.plan_status).trim().toLowerCase() : "";
+  // Held keys are unusable, but the stored tier stays the Premium trial they
+  // signed up for. Access is gated on plan_status, not on this column.
+  const heldTier = !legacy && status === "held"
+    ? String((record && (record.plan_tier || record.plan)) || "premium").trim().toLowerCase() || "premium"
+    : null;
   return {
-    plan_tier: effectiveTier(record, now),
+    plan_tier: heldTier || effectiveTier(record, now),
     plan_status: legacy ? null : (record && record.plan_status ? String(record.plan_status) : null),
     trial_started_at: record && record.trial_started_at || null,
     trial_ends_at: record && record.trial_ends_at || null,

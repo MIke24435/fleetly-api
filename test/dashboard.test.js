@@ -568,6 +568,79 @@ describe("FleetlyBots dashboard", { concurrency: false }, () => {
     assert.equal(logout.headers.get("location"), "/");
   });
 
+  it("shows masked owner-only check-link controls and copies only after a fetch", async () => {
+    const { env } = await makeEnv();
+    await register(env);
+    const onboard = await mcp(env, KEY, "fleet", { action: "onboard", vendor: "Muse", plan: "pro" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    const minted = await mcp(env, KEY, "fleet", { action: "ping_url", vendor: "Muse" });
+    const ping = minted.text.match(/https:\/\/mcp\.fleetlybots\.com\/api\/v1\/ping\/fp_[A-Za-z0-9_-]{43}/)[0];
+    const state = await (await mcp(env, KEY, "fleet", { action: "roster" }));
+    assert.equal(state.isError, false, state.text);
+
+    const signedOut = await worker.fetch(new Request(ORIGIN + "/app/api/ping-url?vendor=Muse"), env);
+    assert.equal(signedOut.status, 401);
+
+    const signed = await signIn(env);
+    const html = await (await worker.fetch(new Request(ORIGIN + "/app/", {
+      headers: { accept: "text/html", cookie: "__Host-fleetly_dash=" + signed.session },
+    }), env)).text();
+    assert.match(html, /Replace check link/);
+    assert.match(html, /old FleetlyBots check link stops working/);
+    assert.equal(html.includes(ping), false);
+    assert.equal(html.includes("fp_"), false);
+
+    const js = await (await worker.fetch(new Request(ORIGIN + "/app/assets/dashboard.js"), env)).text();
+    assert.match(js, /Copy check link/);
+    assert.match(js, /Check link hidden/);
+    assert.match(js, /\/app\/api\/ping-url/);
+    assert.match(js, /replace-confirm/);
+    assert.match(js, /rotate: true/);
+    assert.equal(js.includes(ping), false);
+
+    const fetched = await authed(env, signed.session, "/app/api/ping-url?vendor=Muse");
+    const fetchedBody = await fetched.json();
+    assert.equal(fetched.status, 200);
+    assert.equal(fetchedBody.ping_url, ping);
+
+    const noCsrf = await worker.fetch(new Request(ORIGIN + "/app/api/ping-url", {
+      method: "POST",
+      headers: {
+        cookie: "__Host-fleetly_dash=" + signed.session,
+        "content-type": "application/json",
+        origin: ORIGIN,
+      },
+      body: JSON.stringify({ vendor: "Muse", rotate: true }),
+    }), env);
+    assert.equal(noCsrf.status, 403);
+
+    const dash = await worker.fetch(new Request(ORIGIN + "/app/", {
+      headers: { accept: "text/html", cookie: "__Host-fleetly_dash=" + signed.session },
+    }), env);
+    const csrf = (await dash.text()).match(/data-csrf="([^"]+)"/)[1];
+    const replaced = await worker.fetch(new Request(ORIGIN + "/app/api/ping-url", {
+      method: "POST",
+      headers: {
+        cookie: "__Host-fleetly_dash=" + signed.session,
+        "content-type": "application/json",
+        origin: ORIGIN,
+        "x-fleetly-csrf": csrf,
+      },
+      body: JSON.stringify({ vendor: "Muse", rotate: true }),
+    }), env);
+    const replacedBody = await replaced.json();
+    assert.equal(replaced.status, 200);
+    assert.equal(replacedBody.rotated, true);
+    assert.notEqual(replacedBody.ping_url, ping);
+    const oldPing = await worker.fetch(new Request(ping), env);
+    assert.equal(oldPing.status, 404);
+
+    const connectionDenied = await worker.fetch(new Request(ORIGIN + "/api/v1/connections/ping-url?vendor=Muse", {
+      headers: { authorization: "Bearer " + connectionKey },
+    }), env);
+    assert.equal(connectionDenied.status, 403);
+  });
+
   it("maps dashboard error codes to buyer-facing copy", async () => {
     const { env } = await makeEnv();
     const js = await worker.fetch(new Request(ORIGIN + "/app/assets/dashboard.js"), env);

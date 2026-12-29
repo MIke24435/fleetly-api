@@ -49,7 +49,11 @@ an `admin_audit` row on the v1 audit chain.
 The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.
 The FleetlyBots V1.0 web dashboard is served at `/app/` on `mcp.fleetlybots.com` and at `/` on `app.fleetlybots.com`. License owners sign in with an `FL-` key. The Worker issues a signed `HttpOnly` session cookie and reads live `LicenseSilo` data. `/app/tasks` opens the Tasks tab in a browser. JSON clients that call `/app/tasks` without a browser `Accept` header still get the existing 401 JSON.
 
-`GET /api/v1/ping/<ping token>` returns only `{"open": N}`. `N` counts that AI's open assigned tasks plus unread finished or blocked tasks it requested. Reading those results with "my tasks" marks them delivered and drops the count. Owner-level queues record the requesting AI only when the call includes `requested_by`. A connection-key queue records that connection's AI.
+`GET /api/v1/ping/<ping token>` returns only `{"open": N}`. `N` counts that AI's open assigned tasks plus unread finished or blocked tasks it requested. Reading those results with "my tasks" marks them delivered and drops the count. Owner-level queues record the requesting AI only when the call includes `requested_by`. A connection-key queue records that connection's AI. Owner `my tasks` without naming an AI also hands back unread requested results.
+
+The owner can fetch or replace a check link with the license key. `GET /api/v1/connections/ping-url?vendor=Muse` returns the current URL when the silo still holds an encrypted copy. `POST /api/v1/connections/ping-url` with `{ "vendor": "Muse", "rotate": true }` issues a new URL and invalidates the old one. Connection keys and public callers cannot use these routes. The dashboard Fleet page offers Copy check link and Replace for the signed-in owner. Replace asks for confirmation because the old link stops working.
+
+`GET /api/v1/task-counts` returns per-AI queued and working counts with no 20-row cap. `GET /api/v1/tasks` pages the owner task list with `limit` and `cursor` and includes the same counts. MCP `tasks` `list` accepts the same `limit` and `cursor` and reports `Queued+working`. Pollers should use the count route rather than counting a single list page.
 
 `POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key,
 the `X-Fleetly-Key` header, or an OAuth access token. An OAuth-only app
@@ -123,7 +127,7 @@ Sealed free-text metadata, same AES-GCM scheme as task content:
 `tasks.external_ref`, `tasks.required_tags`, `connections.account_label`,
 `connections.webhook_url`, `connections.webhook_secret`,
 `connections.notify_email`, `connections.schedule_json`,
-`connections.capability_tags`, `saved_reports.name`, `saved_queries.name`,
+`connections.capability_tags`, `connections.ping_token_enc`, `saved_reports.name`, `saved_queries.name`,
 `attachments.filename`, the `report_style` setting, and the
 `notify_fallback` setting. Status, timestamps, hashes, vendor, plan, and
 other enums stay plaintext. Report and query names are looked up by

@@ -87,6 +87,20 @@ describe("held trial keys", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks", arguments: { action: "list" } } }),
     }), env);
     assert.equal(blocked.status === 401 || blocked.status === 403, true);
+    const header = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fleetly-key": key },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks", arguments: { action: "list" } } }),
+    }), env);
+    assert.equal(header.status === 401 || header.status === 403, true);
+    const exported = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/export", {
+      headers: { authorization: "Bearer " + key },
+    }), env);
+    assert.equal(exported.status === 401 || exported.status === 403, true);
+    const open = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/open-tasks", {
+      headers: { authorization: "Bearer " + key },
+    }), env);
+    assert.equal(open.status === 401 || open.status === 403, true);
   });
 
   it("blocks sending before January 1, 2027 America/New_York", async () => {
@@ -198,6 +212,48 @@ describe("held trial keys", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks", arguments: { action: "list" } } }),
     }), env);
     assert.equal(opened.status, 200);
+
+    const again = await sendHeldTrialKeys(env, { now: new Date("2027-01-03T17:00:00.000Z"), dryRun: false });
+    assert.equal(again.sent, 0);
+    const after = await env.LICENSES.get("license:" + key, "json");
+    assert.equal(after.trial_started_at, sendAt.toISOString());
+    assert.equal(after.trial_ends_at, stored.trial_ends_at);
+  });
+
+  it("repairs a sent trial key when D1 stays held after the KV clock starts", async () => {
+    const { env, shared } = await makeEnv();
+    mockMail(env);
+    await signup(env, "repair-hold@example.com");
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const sendAt = new Date("2027-01-02T17:00:00.000Z");
+    const result = await sendHeldTrialKeys(env, { now: sendAt, dryRun: false });
+    assert.equal(result.sent, 1);
+    const key = await env.LICENSES.get("license-email:repair-hold@example.com");
+    await shared.db.run(`UPDATE licenses SET plan_status = 'held', plan_tier = 'premium'`);
+    const opened = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + key },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks", arguments: { action: "list" } } }),
+    }), env);
+    assert.equal(opened.status, 200);
+    const row = (await shared.db.all(`SELECT plan_status, plan_tier FROM licenses`))[0];
+    assert.equal(row.plan_status, "trialing");
+    assert.equal(row.plan_tier, "premium");
+  });
+
+  it("stores the intended Premium tier on a held signup", async () => {
+    const { env, shared } = await makeEnv();
+    await signup(env, "held-tier@example.com");
+    const row = (await shared.db.all(`SELECT plan_tier, plan_status FROM licenses`))[0];
+    assert.equal(row.plan_status, "held");
+    assert.equal(row.plan_tier, "premium");
+    const key = await env.LICENSES.get("license-email:held-tier@example.com");
+    const blocked = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + key },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks", arguments: { action: "list" } } }),
+    }), env);
+    assert.equal(blocked.status === 401 || blocked.status === 403, true);
   });
 
   it("keeps a sent key usable when the D1 billing sync fails", async () => {

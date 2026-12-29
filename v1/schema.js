@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 export const TABLES = new Set([
   "tasks",
@@ -304,6 +304,13 @@ const V13 = [
      ON tasks(created_by_connection, result_delivered_at)`,
 ];
 
+// Owner-recoverable ping tokens. The public lookup still uses the D1 hash.
+// The silo keeps an AES-GCM copy so the owner can copy an existing check link
+// without rotating it. Tokens minted before this column stay hash-only.
+const V14 = [
+  `ALTER TABLE connections ADD COLUMN ping_token_enc TEXT`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
@@ -318,6 +325,7 @@ export const MIGRATIONS = [
   { version: 11, statements: V11 },
   { version: 12, statements: V12 },
   { version: 13, statements: V13 },
+  { version: 14, statements: V14 },
 ];
 
 export function ensureMeta(sql) {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import worker from "../worker.js";
 import { ADMIN_KEY, makeEnv, sqlOf } from "../v1/harness.js";
+import { runSweeps } from "../v1/server.js";
 
 const KEY = "FL-CALLBACK-AAAA";
 
@@ -65,7 +66,7 @@ describe("requester callback delivery", { concurrency: false }, () => {
     const codexPing = pingUrlFrom((await mcp(env, KEY, "fleet", { action: "ping_url", vendor: "Codex" })).text);
     assert.ok(musePing && codexPing);
     const sql = sqlOf(silos, created.license_id);
-    assert.equal(sql.all(`SELECT version FROM schema_version WHERE id = 1`)[0].version, 13);
+    assert.equal(sql.all(`SELECT version FROM schema_version WHERE id = 1`)[0].version, 14);
 
     // Owner gives Muse a two-part task, like #383.
     await mcp(env, KEY, "tasks", { action: "queue", request: "Two-part look at 2050", assigned_ai: "Muse" });
@@ -179,5 +180,112 @@ describe("requester callback delivery", { concurrency: false }, () => {
     const bad = await mcp(env, KEY, 'tasks', { action: 'queue', request: 'Bad requester', assigned_ai: 'Codex', requested_by: 'Nobody' });
     assert.match(bad.text, /requested_by must name one active AI/);
     assert.equal(sql.all(`SELECT COUNT(*) AS n FROM tasks`)[0].n, 1);
+  });
+
+  it("rejects an owner self-request, records panel requested_by, and delivers on owner my tasks without ai", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env);
+    await onboard(env, "Muse");
+    const codex = await onboard(env, "Codex");
+    await onboard(env, "Claude");
+    const musePing = pingUrlFrom((await mcp(env, KEY, "fleet", { action: "ping_url", vendor: "Muse" })).text);
+    const sql = sqlOf(silos, created.license_id);
+
+    const self = await mcp(env, KEY, "tasks", { action: "queue", request: "Self work", assigned_ai: "Muse", requested_by: "Muse" });
+    assert.match(self.text, /requested_by cannot be the same AI/);
+
+    const panel = await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Panel look",
+      mode: "panel",
+      assignees: ["Codex", "Claude"],
+      requested_by: "Muse",
+    });
+    assert.equal(panel.isError, false, panel.text);
+    const kids = sql.all(`SELECT created_by_connection, assigned_ai FROM tasks WHERE parent_task_id IS NOT NULL ORDER BY task_no`);
+    assert.equal(kids.length, 2);
+    assert.ok(kids[0].created_by_connection);
+    assert.equal(kids[0].created_by_connection, kids[1].created_by_connection);
+
+    await mcp(env, KEY, "tasks", { action: "queue", request: "Hand back", assigned_ai: "Codex", requested_by: "Muse" });
+    const taskNo = sql.all(`SELECT task_no FROM tasks WHERE request IS NOT NULL ORDER BY task_no DESC`)[0].task_no;
+    await mcp(env, codex, "tasks", { action: "claim", task_no: taskNo });
+    await mcp(env, codex, "tasks", { action: "complete", task_no: taskNo, result_md: "Owner list delivery" });
+    assert.equal(await pingOpen(env, musePing), 1);
+    const mine = await mcp(env, KEY, "tasks", { action: "list" });
+    assert.match(mine.text, /Owner list delivery/);
+    assert.equal(await pingOpen(env, musePing), 0);
+  });
+
+  it("marks archived and expired unread results delivered so the ping does not stick", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env);
+    const muse = await onboard(env, "Muse");
+    const codex = await onboard(env, "Codex");
+    const musePing = pingUrlFrom((await mcp(env, KEY, "fleet", { action: "ping_url", vendor: "Muse" })).text);
+    const sql = sqlOf(silos, created.license_id);
+    await mcp(env, muse, "tasks", { action: "queue", request: "Archive me", assigned_ai: "Codex" });
+    await mcp(env, codex, "tasks", { action: "claim", task_no: 1 });
+    await mcp(env, codex, "tasks", { action: "complete", task_no: 1, result_md: "done" });
+    assert.equal(await pingOpen(env, musePing), 1);
+    await mcp(env, KEY, "tasks", { action: "archive", task_no: 1 });
+    assert.equal(sql.all(`SELECT result_delivered_at FROM tasks WHERE task_no = 1`)[0].result_delivered_at, null);
+    assert.equal(await pingOpen(env, musePing), 1);
+    const archivedList = await mcp(env, muse, "tasks", { action: "list" });
+    assert.match(archivedList.text, /finished task/);
+    assert.equal(await pingOpen(env, musePing), 0);
+
+    await mcp(env, muse, "tasks", { action: "queue", request: "Expire me", assigned_ai: "Codex" });
+    await mcp(env, codex, "tasks", { action: "claim", task_no: 2 });
+    await mcp(env, codex, "tasks", { action: "complete", task_no: 2, result_md: "expire" });
+    assert.equal(await pingOpen(env, musePing), 1);
+    sql.run(`UPDATE tasks SET retain_until = '2020-01-01T00:00:00.000Z' WHERE task_no = 2`);
+    await runSweeps(env, { stuck: false, retention: true });
+    assert.equal(sql.all(`SELECT status FROM tasks WHERE task_no = 2`)[0].status, "expired");
+    assert.ok(sql.all(`SELECT result_delivered_at FROM tasks WHERE task_no = 2`)[0].result_delivered_at);
+    assert.equal(await pingOpen(env, musePing), 0);
+  });
+
+  it("does not count a free-tier unread result older than 30 days", async () => {
+    const { env, silos } = await makeEnv();
+    await env.LICENSES.put("license:" + KEY, JSON.stringify(Object.assign(licenseRecord(), {
+      plan: "free",
+      plan_tier: "free",
+      plan_status: "free",
+    })));
+    const created = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ key: KEY }),
+    }), env).then(res => res.json());
+    const muse = await onboard(env, "Muse");
+    const codex = await onboard(env, "Codex");
+    const musePing = pingUrlFrom((await mcp(env, KEY, "fleet", { action: "ping_url", vendor: "Muse" })).text);
+    await mcp(env, muse, "tasks", { action: "queue", request: "Old result", assigned_ai: "Codex" });
+    await mcp(env, codex, "tasks", { action: "claim", task_no: 1 });
+    await mcp(env, codex, "tasks", { action: "complete", task_no: 1, result_md: "old" });
+    const sql = sqlOf(silos, created.license_id);
+    sql.run(`UPDATE tasks SET created_at = '2026-01-01T00:00:00.000Z' WHERE task_no = 1`);
+    assert.equal(await pingOpen(env, musePing), 0);
+  });
+
+  it("hands back more than 20 unread requested results in one my tasks call", async () => {
+    const { env } = await makeEnv();
+    await register(env);
+    const muse = await onboard(env, "Muse");
+    const codex = await onboard(env, "Codex");
+    const musePing = pingUrlFrom((await mcp(env, KEY, "fleet", { action: "ping_url", vendor: "Muse" })).text);
+    for (let i = 1; i <= 21; i++) {
+      const queued = await mcp(env, KEY, "tasks", { action: "queue", request: "Batch " + i, assigned_ai: "Codex", requested_by: "Muse" });
+      assert.equal(queued.isError, false, queued.text);
+      const claimed = await mcp(env, codex, "tasks", { action: "claim", task_no: i });
+      assert.equal(claimed.isError, false, claimed.text);
+      const done = await mcp(env, codex, "tasks", { action: "complete", task_no: i, result_md: "result " + i });
+      assert.equal(done.isError, false, done.text);
+    }
+    assert.equal(await pingOpen(env, musePing), 21);
+    const mine = await mcp(env, muse, "tasks", { action: "list" });
+    assert.match(mine.text, /21 finished tasks you assigned/);
+    assert.equal(await pingOpen(env, musePing), 0);
   });
 });

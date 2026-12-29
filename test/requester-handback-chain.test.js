@@ -222,12 +222,9 @@ describe("requester hand-back chain", { concurrency: false }, () => {
       assigned_ai: "Muse",
       requested_by: "Muse",
     });
-    assert.equal(queued.isError, false, queued.text);
-    await mcp(env, muse, "tasks", { action: "claim", task_no: 1 });
-    await mcp(env, muse, "tasks", { action: "complete", task_no: 1, result_md: "Self result" });
+    assert.equal(queued.isError, true, queued.text);
+    assert.match(queued.text, /requested_by cannot be the same AI/);
     assert.equal(await pingOpen(env, musePing), 0);
-    const mine = await mcp(env, muse, "tasks", { action: "list" });
-    assert.doesNotMatch(mine.text, /finished task/);
   });
 
   it("records requested_by on an owner panel queue and wakes the requester when a child finishes", async () => {

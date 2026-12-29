@@ -4112,11 +4112,13 @@ async function sendHeldTrialKeys(env, options) {
       }));
     }
     try { await env.LICENSES.delete("license-email-pending:" + item.key); } catch (e) { /* already gone */ }
-    let synced = await syncTrialToD1(env, item.key, item.record);
-    if (!synced) synced = await syncTrialToD1(env, item.key, item.record);
+    let synced = false;
+    for (let attempt = 0; attempt < 3 && !synced; attempt++) {
+      synced = await syncTrialToD1(env, item.key, item.record);
+    }
     if (!synced) {
       console.log(JSON.stringify({
-        event: "trial_sync_pending",
+        event: "trial_sync_failed",
         license_ending: licenseEnding(item.key),
       }));
     }
@@ -4357,6 +4359,8 @@ async function runTrialMaintenance(env, now = new Date()) {
         changed = true;
       }
       if (changed) await env.LICENSES.put(storageKey, JSON.stringify(record));
+      // Keep D1 aligned even when KV did not change. A send that updated KV
+      // and then failed the billing sync leaves D1 held until this repair.
       await syncTrialToD1(env, key, record);
     }
   }

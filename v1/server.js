@@ -33,6 +33,9 @@ import {
   migrateContentHashes,
   metricVendor,
   countClaimableTasks,
+  historyCutoffForLicense,
+  taskQueueCounts,
+  listTasksPage,
   importLicenseTasks,
   exportBuyerTasks,
   exportAdminBackup,
@@ -43,7 +46,7 @@ import {
 import { isPingToken, issuePingToken, pingRateLimited } from "./ping.js";
 import { buildMetric } from "./metrics.js";
 import { purgeOauthResidue } from "./oauth.js";
-import { billingDrift, billingSnapshot, FREE_HISTORY_DAYS } from "./plans.js";
+import { billingDrift, billingSnapshot } from "./plans.js";
 
 const OAUTH_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const OAUTH_CAP = 10;
@@ -279,13 +282,34 @@ export class LicenseSilo {
       if (body.op === "ping-count") {
         // Public GET /api/v1/ping/<token> returns only {"open": N}. N is this
         // AI's claimable work plus unread finished or blocked tasks it requested.
-        const cutoff = String(license.plan_tier || "").trim().toLowerCase() === "free"
-          ? new Date(Date.now() - FREE_HISTORY_DAYS * 24 * 60 * 60 * 1000).toISOString()
-          : null;
         return siloJson({
           ok: true,
-          open: countClaimableTasks(this.sql, body.connection_id, cutoff),
+          open: countClaimableTasks(this.sql, body.connection_id, historyCutoffForLicense(license)),
         });
+      }
+      if (body.op === "task-counts") {
+        const ctx = await this.context(license, body);
+        try {
+          const data = taskQueueCounts(ctx, body);
+          return siloJson({ ok: true, data });
+        } catch (err) {
+          if (err instanceof SiloError) {
+            return siloJson({ ok: false, error: err.code, text: err.message }, err.code === "owner_only" || err.code === "unauthorized" ? 403 : 400);
+          }
+          throw err;
+        }
+      }
+      if (body.op === "task-page") {
+        const ctx = await this.context(license, body);
+        try {
+          const data = await listTasksPage(ctx, body);
+          return siloJson({ ok: true, data });
+        } catch (err) {
+          if (err instanceof SiloError) {
+            return siloJson({ ok: false, error: err.code, text: err.message }, err.code === "owner_only" || err.code === "unauthorized" ? 403 : 400);
+          }
+          throw err;
+        }
       }
       if (body.op === "connection-status") {
         this.sql.run(
@@ -664,6 +688,15 @@ export async function handleV1Request(request, env, deps) {
       version: versionFor(auth.channel),
     });
   }
+  if (path === "/api/v1/task-counts" && request.method === "GET") {
+    return ownerTaskCountsRoute(request, env, auth);
+  }
+  if (path === "/api/v1/tasks" && request.method === "GET") {
+    return ownerTaskPageRoute(request, env, auth);
+  }
+  if (path === "/api/v1/connections/ping-url" && (request.method === "GET" || request.method === "POST")) {
+    return ownerPingUrlRoute(request, env, shared, auth);
+  }
   if (request.method === "POST" && path === "/api/v1/oauth/token") {
     return issueOauth(request, env, shared, auth);
   }
@@ -724,6 +757,117 @@ async function ownerSignupEmail(env, shared, auth, loadLicense) {
     if (row && row.email) return String(row.email);
   } catch (e) { /* KV remains the signup source for paid licenses */ }
   return "";
+}
+
+function ownerCredential(auth) {
+  return !!(auth && !auth.connection_id);
+}
+
+async function ownerTaskCountsRoute(request, env, auth) {
+  if (!ownerCredential(auth)) {
+    return v1Json({ ok: false, error: "owner_only", message: "Only the license owner can read fleet task counts." }, 403);
+  }
+  const url = new URL(request.url);
+  const result = await callSilo(env, auth, {
+    op: "task-counts",
+    vendor: url.searchParams.get("vendor") || url.searchParams.get("ai") || "",
+    connection_id: url.searchParams.get("connection_id") || "",
+  });
+  const payload = result.body || {};
+  if (!payload.ok) {
+    const code = payload.error || "failed";
+    const status = code === "owner_only" || code === "unauthorized" ? 403 : (result.status >= 400 ? result.status : 400);
+    return v1Json({ ok: false, error: code, message: payload.text || "" }, status);
+  }
+  return v1Json({ ok: true, counts: payload.data || {} });
+}
+
+async function ownerTaskPageRoute(request, env, auth) {
+  if (!ownerCredential(auth)) {
+    return v1Json({ ok: false, error: "owner_only", message: "Only the license owner can page the fleet task list." }, 403);
+  }
+  const url = new URL(request.url);
+  const result = await callSilo(env, auth, {
+    op: "task-page",
+    vendor: url.searchParams.get("vendor") || url.searchParams.get("ai") || "",
+    cursor: url.searchParams.get("cursor") || "",
+    limit: url.searchParams.get("limit") || "",
+  });
+  const payload = result.body || {};
+  if (!payload.ok) {
+    const code = payload.error || "failed";
+    const status = code === "owner_only" || code === "unauthorized" || code === "bad_cursor" ? (code === "bad_cursor" ? 400 : 403) : (result.status >= 400 ? result.status : 400);
+    return v1Json({ ok: false, error: code, message: payload.text || "" }, status);
+  }
+  return v1Json(Object.assign({ ok: true }, payload.data || {}));
+}
+
+async function ownerPingUrlRoute(request, env, shared, auth) {
+  if (!ownerCredential(auth)) {
+    return v1Json({ ok: false, error: "owner_only", message: "Only the license owner can read or rotate a ping URL." }, 403);
+  }
+  const url = new URL(request.url);
+  let body = {};
+  if (request.method === "POST") {
+    try { body = await request.json(); } catch (e) {
+      return v1Json({ ok: false, error: "bad_json" }, 400);
+    }
+  }
+  const args = {
+    vendor: (body && (body.vendor || body.ai || body.name)) || url.searchParams.get("vendor") || url.searchParams.get("ai") || "",
+    connection_id: (body && body.connection_id) || url.searchParams.get("connection_id") || "",
+    rotate: request.method === "POST" && body && body.rotate === true,
+    revoke: request.method === "POST" && body && body.revoke === true,
+    fetch: request.method === "GET",
+    status_only: request.method === "GET",
+  };
+  const result = await callSilo(env, auth, {
+    op: "tool",
+    tool: "fleet",
+    action: "ping_url",
+    args,
+  });
+  const payload = result.body || {};
+  const data = payload.data || {};
+  if (request.method === "POST") {
+    const outcome = data.revoked ? "revoked" : data.rotated ? "rotated" : data.created ? "minted" : data.exists ? "exists" : (payload.ok ? "ok" : (payload.error || "failed"));
+    await writeAudit(
+      request, env, shared, { name: "owner" }, "ping-url",
+      auth.license_id || "",
+      outcome + (data.connection_id ? ":" + data.connection_id : ""),
+    );
+  }
+  if (!payload.ok) {
+    const code = payload.error || "failed";
+    const status = code === "owner_only" || code === "unauthorized" || code === "forbidden" ? 403 : (code === "not_found" ? 404 : 400);
+    return v1Json({ ok: false, error: code, text: payload.text || "" }, status);
+  }
+  const response = {
+    ok: true,
+    connection_id: data.connection_id || null,
+    vendor: data.vendor || null,
+    exists: !!data.exists || !!data.created || !!data.rotated || !!data.ping_url,
+    recoverable: !!data.recoverable || !!data.ping_url,
+  };
+  if (data.ping_url) response.ping_url = data.ping_url;
+  if (data.created) response.created = true;
+  if (data.rotated) response.rotated = true;
+  if (data.revoked) {
+    response.revoked = true;
+    response.exists = false;
+    response.recoverable = false;
+  }
+  if (data.missing) {
+    response.exists = false;
+    response.missing = true;
+    response.recoverable = false;
+  }
+  if (data.exists && !data.ping_url) {
+    response.recoverable = false;
+    response.rotate_required = true;
+    response.message = "This older check link cannot be shown again. Pass rotate: true to issue a new URL. Rotation invalidates the previous URL.";
+  }
+  return v1Json(response);
 }
 
 async function handleNotifications(request, env, shared, auth, loadLicense) {
@@ -821,6 +965,7 @@ async function handleMcp(request, env, execCtx, shared, auth, loadLicense) {
     });
     return rpc(message.id, {
       content: [{ type: "text", text }],
+      data: payload.data || {},
       isError: !payload.ok,
     }, null, result.status >= 500 ? result.status : 200);
   }
