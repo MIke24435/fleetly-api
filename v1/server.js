@@ -43,7 +43,7 @@ import {
 import { isPingToken, issuePingToken, pingRateLimited } from "./ping.js";
 import { buildMetric } from "./metrics.js";
 import { purgeOauthResidue } from "./oauth.js";
-import { billingDrift, billingSnapshot } from "./plans.js";
+import { billingDrift, billingSnapshot, FREE_HISTORY_DAYS } from "./plans.js";
 
 const OAUTH_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const OAUTH_CAP = 10;
@@ -126,6 +126,23 @@ async function kvRecordForLicense(env, licenseId, loadLicense) {
   return found.record;
 }
 
+// D1 can lag KV after a trial send. KV is the source of truth: a still-held
+// key stays blocked, and a key whose clock has started is repaired into D1.
+async function repairHeldFromKv(shared, row, token, loadLicense, env) {
+  let record = null;
+  if (row.kind === "license_key" && typeof loadLicense === "function") {
+    let found;
+    try { found = await loadLicense(token); } catch (e) { found = { unknown: true }; }
+    if (found && found.unknown) throw unavailable("kv_unavailable");
+    if (found && found.record && found.record.status === "active") record = found.record;
+  } else {
+    record = await kvRecordForLicense(env, row.license_id, loadLicense);
+  }
+  if (!record || String(record.plan_status || "").toLowerCase() === "held") return false;
+  await applyBillingSnapshot(shared, row, record);
+  return String(row.plan_status || "").toLowerCase() !== "held";
+}
+
 function unavailable(message) {
   const err = new Error(message || "unavailable");
   err.code = "unavailable";
@@ -161,7 +178,10 @@ export async function resolveCredential(shared, token, loadLicense, env) {
     return row;
   }
   if (row.key_status !== "active" || row.license_status !== "active") return null;
-  if (String(row.plan_status || "").toLowerCase() === "held") return null;
+  if (String(row.plan_status || "").toLowerCase() === "held") {
+    const repaired = await repairHeldFromKv(shared, row, token, loadLicense, env);
+    if (!repaired) return null;
+  }
   const nowIso = new Date().toISOString();
   if (row.expires_at && row.expires_at <= nowIso) {
     if (row.kind === "license_key") await shared.endLicense(row.license_id, "expired", nowIso);
@@ -259,7 +279,13 @@ export class LicenseSilo {
       if (body.op === "ping-count") {
         // Public GET /api/v1/ping/<token> returns only {"open": N}. N is this
         // AI's claimable work plus unread finished or blocked tasks it requested.
-        return siloJson({ ok: true, open: countClaimableTasks(this.sql, body.connection_id) });
+        const cutoff = String(license.plan_tier || "").trim().toLowerCase() === "free"
+          ? new Date(Date.now() - FREE_HISTORY_DAYS * 24 * 60 * 60 * 1000).toISOString()
+          : null;
+        return siloJson({
+          ok: true,
+          open: countClaimableTasks(this.sql, body.connection_id, cutoff),
+        });
       }
       if (body.op === "connection-status") {
         this.sql.run(

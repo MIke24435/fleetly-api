@@ -4112,7 +4112,14 @@ async function sendHeldTrialKeys(env, options) {
       }));
     }
     try { await env.LICENSES.delete("license-email-pending:" + item.key); } catch (e) { /* already gone */ }
-    await syncTrialToD1(env, item.key, item.record);
+    let synced = await syncTrialToD1(env, item.key, item.record);
+    if (!synced) synced = await syncTrialToD1(env, item.key, item.record);
+    if (!synced) {
+      console.log(JSON.stringify({
+        event: "trial_sync_pending",
+        license_ending: licenseEnding(item.key),
+      }));
+    }
     console.log(JSON.stringify({
       event: "trial_started",
       license_ending: licenseEnding(item.key),
@@ -4349,10 +4356,8 @@ async function runTrialMaintenance(env, now = new Date()) {
         downgraded += 1;
         changed = true;
       }
-      if (changed) {
-        await env.LICENSES.put(storageKey, JSON.stringify(record));
-        await syncTrialToD1(env, key, record);
-      }
+      if (changed) await env.LICENSES.put(storageKey, JSON.stringify(record));
+      await syncTrialToD1(env, key, record);
     }
   }
   return { ok: true, scanned, downgraded, notices };

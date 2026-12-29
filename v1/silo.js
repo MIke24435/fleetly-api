@@ -728,16 +728,20 @@ async function queueTask(ctx, args) {
 
   if (mode === "panel") {
     const assignees = panelAssignees(ctx, args);
-    const parentPrepared = await prepareTask(ctx, Object.assign({}, base, { assigned_ai: null, mode: "panel" }));
+    const requester = await ownerNamedRequester(ctx, args.requested_by);
+    const requested = requester
+      ? { created_by_connection: requester.id, routing_reason: clip("ai:" + (requester.vendor || "connection"), 200) }
+      : {};
+    const parentPrepared = await prepareTask(ctx, Object.assign({}, base, { assigned_ai: null, mode: "panel" }, requested));
     const childPrepared = [];
     for (const vendor of assignees) {
       childPrepared.push(await prepareTask(ctx, Object.assign({}, base, {
         assigned_ai: vendor,
         parent_task_id: parentPrepared.id,
         mode: "single",
-        routing_reason: "panel",
+        routing_reason: requester ? requested.routing_reason : "panel",
         request_hash: null,
-      })));
+      }, requested)));
     }
     const created = ctx.sql.transaction(() => {
       const parent = commitTask(ctx, parentPrepared);
@@ -859,7 +863,7 @@ async function listConnectionTasks(ctx) {
         return task;
       }),
       finished_requested: finishedData,
-      unacked_done_count: countUnackedRequestedResults(ctx.sql, ctx.actor.connection_id),
+      unacked_done_count: countUnackedRequestedResults(ctx.sql, ctx.actor.connection_id, historyCutoffIso(ctx)),
     },
     write: {
       stage: "list",
@@ -2590,6 +2594,7 @@ export async function sweepLicense(ctx, options) {
             required_tags: null,
             request_hash: null,
             status: "expired",
+            result_delivered_at: now,
           });
           expired += 1;
         }
@@ -2638,6 +2643,7 @@ export async function sweepLicense(ctx, options) {
           required_tags: null,
           request_hash: null,
           status: "expired",
+          result_delivered_at: now,
         });
         expired += 1;
       }
@@ -3660,7 +3666,7 @@ function nextTaskNo(sql) {
 
 // Inbox and working tasks this connection can claim or already holds.
 // Name match covers owner-queued rows that store the vendor and no id.
-export function countClaimableTasks(sql, connectionId) {
+export function countClaimableTasks(sql, connectionId, cutoff) {
   const id = String(connectionId || "");
   const conn = sql.all(`SELECT id, vendor, status FROM connections WHERE id = ?`, [id])[0];
   if (!conn || conn.status !== "active") return 0;
@@ -3675,21 +3681,29 @@ export function countClaimableTasks(sql, connectionId) {
     [id, conn.vendor || "", canonicalHostedName(conn.vendor) || conn.vendor || ""],
   );
   const assigned = Number(rows[0] && rows[0].n || 0);
-  return assigned + countUnackedRequestedResults(sql, id);
+  return assigned + countUnackedRequestedResults(sql, id, cutoff);
 }
 
-// Finished (done or blocked) tasks this AI queued for another AI, whose
-// result the requesting AI has not yet read with "my tasks:".
-export function countUnackedRequestedResults(sql, connectionId) {
+// Finished (done, blocked, or archived) tasks this AI queued for another AI,
+// whose result the requesting AI has not yet read with "my tasks:".
+export function countUnackedRequestedResults(sql, connectionId, cutoff) {
   const id = String(connectionId || "");
   if (!id || !tableColumns(sql, "tasks").has("result_delivered_at")) return 0;
+  const conn = sql.all(`SELECT vendor FROM connections WHERE id = ?`, [id])[0] || {};
+  const vendor = String(conn.vendor || "");
+  const hosted = canonicalHostedName(vendor) || vendor;
   const rows = sql.all(
     "SELECT COUNT(*) AS n FROM tasks" +
     " WHERE created_by_connection = ?" +
-    "   AND status IN ('done', 'blocked')" +
+    "   AND status IN ('done', 'blocked', 'archived')" +
     "   AND result_delivered_at IS NULL" +
-    "   AND (assigned_connection IS NULL OR assigned_connection != ?)",
-    [id, id],
+    "   AND (assigned_connection IS NULL OR assigned_connection != ?)" +
+    "   AND NOT (assigned_connection IS NULL AND (" +
+    "     lower(COALESCE(assigned_ai, '')) = lower(?)" +
+    "     OR lower(COALESCE(assigned_ai, '')) = lower(?)" +
+    "   ))" +
+    "   AND (? IS NULL OR created_at >= ?)",
+    [id, id, vendor, hosted, cutoff || null, cutoff || null],
   );
   return Number(rows[0] && rows[0].n || 0);
 }
@@ -3698,17 +3712,23 @@ async function unackedRequestedResults(ctx) {
   const id = ctx.actor.connection_id;
   if (!id || !tableColumns(ctx.sql, "tasks").has("result_delivered_at")) return [];
   const cutoff = historyCutoffIso(ctx);
+  const vendor = String(ctx.actor.vendor || "");
+  const hosted = canonicalHostedName(vendor) || vendor;
   return ctx.sql.all(
     "SELECT t.*, c.vendor AS created_by_vendor FROM tasks t" +
     " LEFT JOIN connections c ON c.id = t.created_by_connection" +
     " WHERE t.created_by_connection = ?" +
-    "   AND t.status IN ('done', 'blocked')" +
+    "   AND t.status IN ('done', 'blocked', 'archived')" +
     "   AND t.result_delivered_at IS NULL" +
     "   AND (t.assigned_connection IS NULL OR t.assigned_connection != ?)" +
+    "   AND NOT (t.assigned_connection IS NULL AND (" +
+    "     lower(COALESCE(t.assigned_ai, '')) = lower(?)" +
+    "     OR lower(COALESCE(t.assigned_ai, '')) = lower(?)" +
+    "   ))" +
     "   AND (? IS NULL OR t.created_at >= ?)" +
     " ORDER BY t.completed_at, t.task_no" +
     " LIMIT 20",
-    [id, id, cutoff, cutoff],
+    [id, id, vendor, hosted, cutoff, cutoff],
   );
 }
 

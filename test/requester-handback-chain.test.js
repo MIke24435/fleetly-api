@@ -165,6 +165,101 @@ describe("requester hand-back chain", { concurrency: false }, () => {
     assert.equal(await pingOpen(env, musePing), 0);
   });
 
+  it("keeps an archived unread result on the requester ping until my tasks reads it", async () => {
+    const { env } = await makeEnv();
+    await register(env);
+    const muse = await onboard(env, "Muse");
+    const codex = await onboard(env, "Codex");
+    const musePing = await mintPing(env, "Muse");
+    await mcp(env, muse, "tasks", { action: "queue", request: "Archive after finish", assigned_ai: "Codex" });
+    await mcp(env, codex, "tasks", { action: "claim", task_no: 1 });
+    await mcp(env, codex, "tasks", { action: "complete", task_no: 1, result_md: "Keep this result" });
+    assert.equal(await pingOpen(env, musePing), 1);
+    const archived = await mcp(env, KEY, "tasks", { action: "archive", task_no: 1 });
+    assert.equal(archived.isError, false, archived.text);
+    assert.equal(await pingOpen(env, musePing), 1, "archive does not hide an unread requested result");
+    const mine = await mcp(env, muse, "tasks", { action: "list" });
+    assert.match(mine.text, /Keep this result/);
+    assert.equal(await pingOpen(env, musePing), 0);
+  });
+
+  it("does not pin a Free ping on an unread requested result outside the 30-day window", async () => {
+    const { env, silos } = await makeEnv();
+    await env.LICENSES.put("license:" + KEY, JSON.stringify(Object.assign(licenseRecord(), {
+      plan: "free",
+      plan_tier: "free",
+      plan_status: "free",
+    })));
+    const created = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ key: KEY }),
+    }), env).then(res => res.json());
+    const muse = await onboard(env, "Muse");
+    const codex = await onboard(env, "Codex");
+    const musePing = await mintPing(env, "Muse");
+    await mcp(env, muse, "tasks", { action: "queue", request: "Old requested work", assigned_ai: "Codex" });
+    await mcp(env, codex, "tasks", { action: "claim", task_no: 1 });
+    await mcp(env, codex, "tasks", { action: "complete", task_no: 1, result_md: "Too old to list" });
+    sqlOf(silos, created.license_id).run(
+      `UPDATE tasks SET created_at = ? WHERE task_no = 1`,
+      [new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString()],
+    );
+    assert.equal(await pingOpen(env, musePing), 0);
+    const mine = await mcp(env, muse, "tasks", { action: "list" });
+    assert.doesNotMatch(mine.text, /Too old to list/);
+    assert.equal(await pingOpen(env, musePing), 0);
+  });
+
+  it("does not wake an AI for a task it requested and then did itself", async () => {
+    const { env } = await makeEnv();
+    await register(env);
+    const muse = await onboard(env, "Muse");
+    const musePing = await mintPing(env, "Muse");
+    const queued = await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Muse does its own work",
+      assigned_ai: "Muse",
+      requested_by: "Muse",
+    });
+    assert.equal(queued.isError, false, queued.text);
+    await mcp(env, muse, "tasks", { action: "claim", task_no: 1 });
+    await mcp(env, muse, "tasks", { action: "complete", task_no: 1, result_md: "Self result" });
+    assert.equal(await pingOpen(env, musePing), 0);
+    const mine = await mcp(env, muse, "tasks", { action: "list" });
+    assert.doesNotMatch(mine.text, /finished task/);
+  });
+
+  it("records requested_by on an owner panel queue and wakes the requester when a child finishes", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env);
+    await onboard(env, "Muse");
+    const codex = await onboard(env, "Codex");
+    await onboard(env, "Antigravity");
+    const musePing = await mintPing(env, "Muse");
+    const queued = await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Panel look at 2050",
+      mode: "panel",
+      assignees: ["Codex", "Antigravity"],
+      requested_by: "Muse",
+    });
+    assert.equal(queued.isError, false, queued.text);
+    const sql = sqlOf(silos, created.license_id);
+    const museId = sql.all(`SELECT id FROM connections WHERE vendor = 'Muse'`)[0].id;
+    const children = sql.all(`SELECT task_no, created_by_connection, assigned_ai FROM tasks WHERE parent_task_id IS NOT NULL ORDER BY task_no`);
+    assert.equal(children.length, 2);
+    assert.equal(children[0].created_by_connection, museId);
+    assert.equal(children[1].created_by_connection, museId);
+    const childNo = children.find(row => row.assigned_ai === "Codex").task_no;
+    await mcp(env, codex, "tasks", { action: "claim", task_no: childNo });
+    await mcp(env, codex, "tasks", { action: "complete", task_no: childNo, result_md: "Panel child result" });
+    assert.equal(await pingOpen(env, musePing), 1);
+    const mine = await mcp(env, KEY, "tasks", { action: "list", ai: "Muse" });
+    assert.match(mine.text, /Panel child result/);
+    assert.equal(await pingOpen(env, musePing), 0);
+  });
+
   it("keeps held trial keys from using MCP", async () => {
     const { env } = await makeEnv();
     const created = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/signup", {

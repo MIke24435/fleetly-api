@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import worker, { sendHeldTrialKeys } from "../worker.js";
+import worker, { runTrialMaintenance, sendHeldTrialKeys } from "../worker.js";
 import { ADMIN_KEY, makeEnv } from "../v1/harness.js";
 import { TRIAL_MS } from "../v1/plans.js";
 import {
@@ -192,6 +192,51 @@ describe("held trial keys", () => {
     assert.equal(row.trial_started_at, sendAt.toISOString());
     assert.equal(row.trial_ends_at, stored.trial_ends_at);
 
+    const opened = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + key },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks", arguments: { action: "list" } } }),
+    }), env);
+    assert.equal(opened.status, 200);
+  });
+
+  it("keeps a sent key usable when the D1 billing sync fails", async () => {
+    const { env, shared } = await makeEnv();
+    mockMail(env);
+    await signup(env, "sync-fail@example.com");
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const orig = shared.syncBilling.bind(shared);
+    shared.syncBilling = async () => { throw new Error("d1_down"); };
+    const result = await sendHeldTrialKeys(env, { now: new Date("2027-01-02T17:00:00.000Z"), dryRun: false });
+    shared.syncBilling = orig;
+    assert.equal(result.sent, 1);
+    const key = await env.LICENSES.get("license-email:sync-fail@example.com");
+    const stored = await env.LICENSES.get("license:" + key, "json");
+    assert.equal(stored.plan_status, "trialing");
+    assert.equal((await shared.db.all(`SELECT plan_status FROM licenses`))[0].plan_status, "held");
+
+    const opened = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + key },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks", arguments: { action: "list" } } }),
+    }), env);
+    assert.equal(opened.status, 200);
+    assert.equal((await shared.db.all(`SELECT plan_status FROM licenses`))[0].plan_status, "trialing");
+  });
+
+  it("repairs a lagged D1 held row during nightly trial maintenance", async () => {
+    const { env, shared } = await makeEnv();
+    mockMail(env);
+    await signup(env, "nightly-repair@example.com");
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const sendAt = new Date("2027-01-02T17:00:00.000Z");
+    await sendHeldTrialKeys(env, { now: sendAt, dryRun: false });
+    const key = await env.LICENSES.get("license-email:nightly-repair@example.com");
+    await shared.db.run(`UPDATE licenses SET plan_status = 'held', trial_started_at = NULL, trial_ends_at = NULL`);
+    await runTrialMaintenance(env, new Date("2027-01-03T17:00:00.000Z"));
+    const row = (await shared.db.all(`SELECT plan_status, trial_started_at FROM licenses`))[0];
+    assert.equal(row.plan_status, "trialing");
+    assert.equal(row.trial_started_at, sendAt.toISOString());
     const opened = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
       method: "POST",
       headers: { "content-type": "application/json", authorization: "Bearer " + key },
