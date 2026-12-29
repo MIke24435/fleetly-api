@@ -186,11 +186,15 @@ describe("held trial keys", () => {
     assert.equal(result.sent, 1);
     assert.equal(sent.length, 1);
     assert.match(sent[0].body, /FleetlyBots/);
-    assert.match(sent[0].body, /30-day Premium trial starts now, when this key is sent/);
+    assert.match(sent[0].body, /Your 30-day free Premium trial starts when this key is sent/);
     assert.equal(/Your Fleetly Premium trial has started/.test(sent[0].body), false);
+    assert.equal(/Authorization: Bearer/.test(sent[0].body), false);
     const payload = JSON.parse(sent[0].body);
     assert.equal(payload.from, "FleetlyBots <hello@fleetlybots.com>");
-    assert.equal(payload.subject, "Your FleetlyBots Premium trial key");
+    assert.equal(payload.subject, "Your FleetlyBots 30-day free Premium trial key");
+    assert.equal(typeof payload.text, "string");
+    assert.equal(payload.text.length > 0, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(payload, "reply_to"), false);
 
     const key = await env.LICENSES.get("license-email:send-clock@example.com");
     assert.match(sent[0].body, new RegExp(key));
