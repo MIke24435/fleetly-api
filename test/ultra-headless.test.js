@@ -5,6 +5,9 @@ import { flushSilo, makeEnv, sqlOf, ADMIN_KEY } from "../v1/harness.js";
 import {
   CAP_REACHED_MESSAGE,
   CLAIM_LEASE_MS,
+  PAST_DUE_MESSAGE,
+  REQUIRES_ULTRA_MESSAGE,
+  TEMP_UNAVAILABLE_MESSAGE,
   claimHeadlessCredits,
   releaseHeadlessCredits,
   utcMonthKey,
@@ -84,18 +87,21 @@ async function makeUltra(env, key, created) {
 }
 
 describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
-  it("leaves flag-off behavior unchanged for Ultra and non-Ultra licenses", async () => {
+  it("refuses flag-off DeepSeek and GLM queueing with 503 and creates no task", async () => {
     const { env, silos } = await makeEnv();
     const created = await register(env, KEY);
     await makeUltra(env, KEY, created);
     const ai = mockAi(() => { throw new Error("AI.run must not be called"); });
     env.AI = ai;
-    await mcp(env, KEY, "tasks", { action: "queue", request: "Flag off ultra", assigned_ai: "CloudDeepSeek" });
+    const refused = await mcp(env, KEY, "tasks", { action: "queue", request: "Flag off ultra", assigned_ai: "CloudDeepSeek" });
+    assert.equal(refused.isError, true, refused.text);
+    assert.equal(refused.status, 503);
+    assert.match(refused.text, /temporarily unavailable/);
     const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM tasks")[0].n, 0);
     assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 0);
-    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "inbox");
   });
 
   it("refuses a non-Ultra license when the flag is on", async () => {
@@ -104,8 +110,12 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     env.HEADLESS_AI_ULTRA_ENABLED = "on";
     const ai = mockAi(() => { throw new Error("AI.run must not be called"); });
     env.AI = ai;
-    await mcp(env, KEY, "tasks", { action: "queue", request: "Premium refused", assigned_ai: "CloudDeepSeek" });
+    const refused = await mcp(env, KEY, "tasks", { action: "queue", request: "Premium refused", assigned_ai: "CloudDeepSeek" });
+    assert.equal(refused.isError, true, refused.text);
+    assert.equal(refused.status, 403);
+    assert.match(refused.text, /DeepSeek and GLM are included with FleetlyBots Ultra/);
     const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM tasks")[0].n, 0);
     assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 0);
@@ -155,20 +165,19 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     await mcp(env, KEY, "tasks", { action: "queue", request: "First credit", assigned_ai: "CloudDeepSeek" });
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 1);
-    await mcp(env, KEY, "tasks", { action: "queue", request: "Over cap", assigned_ai: "CloudGLM" });
-    await fireAlarm(silos, created.license_id);
+    const over = await mcp(env, KEY, "tasks", { action: "queue", request: "Over cap", assigned_ai: "CloudGLM" });
+    assert.equal(over.isError, true, over.text);
+    assert.equal(over.status, 429);
+    assert.match(over.text, /Monthly DeepSeek\/GLM limit reached for this license/);
     const sql = sqlOf(silos, created.license_id);
     assert.equal(ai.calls.length, 1);
-    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 2")[0].status, "blocked");
-    const note = sql.all("SELECT body_md FROM notes ORDER BY created_at DESC LIMIT 1")[0];
-    assert.equal(sql.all("SELECT error FROM headless_jobs WHERE task_id = (SELECT id FROM tasks WHERE task_no = 2)")[0].error, "monthly_headless_cap_reached");
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM tasks")[0].n, 1);
     const usage = await env.__testShared.db.all(
       `SELECT credits_used FROM headless_monthly_usage WHERE license_id = ?`,
       [created.license_id],
     );
     assert.equal(Number(usage[0].credits_used), 1);
     assert.equal(CAP_REACHED_MESSAGE.includes("Monthly DeepSeek/GLM limit reached"), true);
-    void note;
   });
 
   it("counts optional per-AI weights against the cap", async () => {
@@ -188,10 +197,12 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
       [created.license_id],
     );
     assert.equal(Number(usage[0].credits_used), 2);
-    await mcp(env, KEY, "tasks", { action: "queue", request: "DeepSeek after GLM", assigned_ai: "CloudDeepSeek" });
+    const over = await mcp(env, KEY, "tasks", { action: "queue", request: "DeepSeek after GLM", assigned_ai: "CloudDeepSeek" });
+    assert.equal(over.isError, true, over.text);
+    assert.equal(over.status, 429);
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 1);
-    assert.equal(sqlOf(silos, created.license_id).all("SELECT status FROM tasks WHERE task_no = 2")[0].status, "blocked");
+    assert.equal(sqlOf(silos, created.license_id).all("SELECT COUNT(*) AS n FROM tasks")[0].n, 1);
   });
 
   it("rolls the monthly counter over at the next UTC month", async () => {
@@ -395,11 +406,15 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     await mcp(env, KEY, "tasks", { action: "queue", request: "KV cap first", assigned_ai: "CloudDeepSeek" });
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 1);
-    await mcp(env, KEY, "tasks", { action: "queue", request: "KV cap blocks", assigned_ai: "CloudDeepSeek" });
+    const over = await mcp(env, KEY, "tasks", { action: "queue", request: "KV cap blocks", assigned_ai: "CloudDeepSeek" });
+    assert.equal(over.isError, true, over.text);
+    assert.equal(over.status, 429);
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 1);
     await env.LICENSES.put("headless-ai:ultra-enabled", "off");
-    await mcp(env, KEY, "tasks", { action: "queue", request: "KV flag off", assigned_ai: "CloudDeepSeek" });
+    const flagOff = await mcp(env, KEY, "tasks", { action: "queue", request: "KV flag off", assigned_ai: "CloudDeepSeek" });
+    assert.equal(flagOff.isError, true, flagOff.text);
+    assert.equal(flagOff.status, 503);
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 1);
   });
@@ -467,14 +482,17 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     await env.__testShared.setPlanTier(created.license_id, "ultra");
     const ai = mockAi(() => { throw new Error("AI.run must not be called"); });
     env.AI = ai;
-    await mcp(env, KEY, "tasks", {
+    const refused = await mcp(env, KEY, "tasks", {
       action: "queue",
       request: "D1 only",
       assigned_ai: "CloudDeepSeek",
       plan_tier: "ultra",
     });
+    assert.equal(refused.isError, true, refused.text);
+    assert.equal(refused.status, 403);
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 0);
+    assert.equal(sqlOf(silos, created.license_id).all("SELECT COUNT(*) AS n FROM tasks")[0].n, 0);
     assert.equal(sqlOf(silos, created.license_id).all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
   });
 
@@ -488,30 +506,62 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     await mcp(env, KEY, "tasks", { action: "queue", request: "Queued while Ultra", assigned_ai: "CloudDeepSeek" });
     const sql = sqlOf(silos, created.license_id);
     assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs WHERE status = 'queued'")[0].n, 1);
-    const record = await env.LICENSES.get("license:" + KEY, "json");
-    change(record);
-    await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+    const queuedRecord = await env.LICENSES.get("license:" + KEY, "json");
+    change(queuedRecord);
+    await env.LICENSES.put("license:" + KEY, JSON.stringify(queuedRecord));
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 0);
     const usage = await env.__testShared.db.all(`SELECT credits_used FROM headless_monthly_usage`);
     assert.equal(usage.length, 0);
-    assert.notEqual(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "blocked");
+    const record = await env.LICENSES.get("license:" + KEY, "json");
+    const authed = String(record.status || "").toLowerCase() === "active";
+    const got = authed
+      ? await mcp(env, KEY, "tasks", { action: "get", task_no: 1 })
+      : await siloTool(env, silos, created.license_id, "get", { task_no: 1 });
+    const listed = authed
+      ? await mcp(env, KEY, "tasks", { action: "list" })
+      : await siloTool(env, silos, created.license_id, "list", {});
+    assert.match(got.text, /blocked/);
+    assert.match(listed.text, /blocked/);
+    return { env, created, got, listed };
+  }
+
+  async function siloTool(env, silos, licenseId, action, args) {
+    env.LICENSE_SILO.get(env.LICENSE_SILO.idFromName(licenseId));
+    const res = await silos.get(licenseId).silo.fetch(new Request("https://silo.internal/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        op: "tool",
+        license_id: licenseId,
+        tool: "tasks",
+        action,
+        args: args || {},
+      }),
+    }));
+    const body = await res.json();
+    return { status: res.status, body, text: body.text || "", isError: body.ok === false, error: body.error };
   }
 
   it("refuses an already queued task after the license is revoked", async () => {
-    await refuseQueuedAfterLicenseChange(record => { record.status = "revoked"; });
+    const result = await refuseQueuedAfterLicenseChange(record => { record.status = "revoked"; });
+    assert.match(result.got.text, /DeepSeek and GLM are included with FleetlyBots Ultra/);
   });
 
   it("refuses an already queued task after the license is expired", async () => {
-    await refuseQueuedAfterLicenseChange(record => { record.status = "expired"; });
+    const result = await refuseQueuedAfterLicenseChange(record => { record.status = "expired"; });
+    assert.match(result.got.text, /DeepSeek and GLM are included with FleetlyBots Ultra/);
   });
 
   it("refuses an already queued task after the license is refunded", async () => {
-    await refuseQueuedAfterLicenseChange(record => { record.status = "refunded"; });
+    const result = await refuseQueuedAfterLicenseChange(record => { record.status = "refunded"; });
+    assert.match(result.got.text, /DeepSeek and GLM are included with FleetlyBots Ultra/);
   });
 
   it("refuses an already queued task when the Ultra plan is past_due", async () => {
-    await refuseQueuedAfterLicenseChange(record => { record.plan_status = "past_due"; });
+    const result = await refuseQueuedAfterLicenseChange(record => { record.plan_status = "past_due"; });
+    assert.match(result.got.text, /payment is past due/);
   });
 
   it("refunds a claim only once when two releases race", async () => {
@@ -560,5 +610,165 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     assert.equal(rows.length, 1);
     assert.equal(rows[0].ai, "CloudDeepSeek");
     assert.equal(rows[0].model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+  });
+
+  async function restQueue(env, key, args) {
+    const res = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + key },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "tasks", arguments: args || {} },
+      }),
+    }), env);
+    const body = await res.json();
+    const text = body.result && body.result.content ? body.result.content[0].text : "";
+    return { status: res.status, body, text, isError: !!(body.result && body.result.isError) };
+  }
+
+  it("refuses Premium, Free, past_due, revoked, expired, and refunded creates with the Bob wording", async () => {
+    const cases = [
+      { name: "premium", setup: async () => {}, status: 403, code: "headless_ai_requires_ultra", message: REQUIRES_ULTRA_MESSAGE },
+      { name: "free", setup: async (env, created) => {
+        const record = await env.LICENSES.get("license:" + KEY, "json");
+        record.plan = "free";
+        record.plan_tier = "free";
+        record.paid_tier = "free";
+        await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+        await env.__testShared.setPlanTier(created.license_id, "free");
+      }, status: 403, code: "headless_ai_requires_ultra", message: REQUIRES_ULTRA_MESSAGE },
+      { name: "past_due", setup: async (env, created) => {
+        await makeUltra(env, KEY, created);
+        const record = await env.LICENSES.get("license:" + KEY, "json");
+        record.plan_status = "past_due";
+        await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+      }, status: 403, code: "headless_ai_payment_past_due", message: PAST_DUE_MESSAGE },
+      { name: "revoked", setup: async (env, created) => {
+        await makeUltra(env, KEY, created);
+        const record = await env.LICENSES.get("license:" + KEY, "json");
+        record.status = "revoked";
+        await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+      }, status: 403, code: "headless_ai_requires_ultra", message: REQUIRES_ULTRA_MESSAGE },
+      { name: "expired", setup: async (env, created) => {
+        await makeUltra(env, KEY, created);
+        const record = await env.LICENSES.get("license:" + KEY, "json");
+        record.status = "expired";
+        await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+      }, status: 403, code: "headless_ai_requires_ultra", message: REQUIRES_ULTRA_MESSAGE },
+      { name: "refunded", setup: async (env, created) => {
+        await makeUltra(env, KEY, created);
+        const record = await env.LICENSES.get("license:" + KEY, "json");
+        record.status = "refunded";
+        await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+      }, status: 403, code: "headless_ai_requires_ultra", message: REQUIRES_ULTRA_MESSAGE },
+    ];
+    for (const item of cases) {
+      const { env, silos } = await makeEnv();
+      const created = await register(env, KEY);
+      env.HEADLESS_AI_ULTRA_ENABLED = "on";
+      env.AI = mockAi(() => { throw new Error("AI.run must not be called"); });
+      await item.setup(env, created);
+      const ended = item.name === "revoked" || item.name === "expired" || item.name === "refunded";
+      if (ended) {
+        // Auth rejects a revoked key, so initialize the silo while the key is
+        // still usable, then re-apply the ended status for the queue check.
+        const record = await env.LICENSES.get("license:" + KEY, "json");
+        const endedStatus = record.status;
+        record.status = "active";
+        await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+        await mcp(env, KEY, "tasks", { action: "list" });
+        record.status = endedStatus;
+        await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+      }
+      const mcpRefused = ended
+        ? await siloTool(env, silos, created.license_id, "queue", { request: item.name + " deepseek", assigned_ai: "CloudDeepSeek" })
+        : await mcp(env, KEY, "tasks", { action: "queue", request: item.name + " deepseek", assigned_ai: "CloudDeepSeek" });
+      assert.equal(mcpRefused.isError, true, item.name + " " + mcpRefused.text);
+      assert.equal(mcpRefused.status, item.status, item.name);
+      if (!ended) assert.equal(mcpRefused.body.result.data.error, item.code, item.name);
+      else assert.equal(mcpRefused.error, item.code, item.name);
+      const visible = item.message.replace(/\s+/g, "\\s+");
+      assert.match(mcpRefused.text, new RegExp(visible));
+      if (!ended) {
+        const restRefused = await restQueue(env, KEY, { action: "queue", request: item.name + " glm", assigned_ai: "CloudGLM" });
+        assert.equal(restRefused.status, item.status, item.name + " rest");
+        assert.equal(restRefused.body.result.data.error, item.code, item.name + " rest");
+        assert.match(restRefused.text, new RegExp(visible));
+      }
+      assert.equal(sqlOf(silos, created.license_id).all("SELECT COUNT(*) AS n FROM tasks")[0].n, 0, item.name);
+    }
+  });
+
+  it("returns 503 when the AI binding is missing and creates no task", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    await makeUltra(env, KEY, created);
+    env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    delete env.AI;
+    const refused = await mcp(env, KEY, "tasks", { action: "queue", request: "No binding", assigned_ai: "CloudDeepSeek" });
+    assert.equal(refused.isError, true, refused.text);
+    assert.equal(refused.status, 503);
+    assert.equal(refused.body.result.data.error, "headless_ai_unavailable");
+    assert.match(refused.text, /temporarily unavailable/);
+    const rest = await restQueue(env, KEY, { action: "queue", request: "No binding rest", assigned_ai: "CloudGLM" });
+    assert.equal(rest.status, 503);
+    assert.match(rest.text, /temporarily unavailable/);
+    assert.equal(sqlOf(silos, created.license_id).all("SELECT COUNT(*) AS n FROM tasks")[0].n, 0);
+  });
+
+  it("blocks a queued Ultra task when the flag turns off or the worker disappears", async () => {
+    const flagOff = await makeEnv();
+    const createdFlag = await register(flagOff.env, KEY);
+    await makeUltra(flagOff.env, KEY, createdFlag);
+    flagOff.env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    const flagAi = mockAi(() => { throw new Error("AI.run must not be called"); });
+    flagOff.env.AI = flagAi;
+    await mcp(flagOff.env, KEY, "tasks", { action: "queue", request: "Queued then flag off", assigned_ai: "CloudDeepSeek" });
+    flagOff.env.HEADLESS_AI_ULTRA_ENABLED = "off";
+    await fireAlarm(flagOff.silos, createdFlag.license_id);
+    assert.equal(flagAi.calls.length, 0);
+    const flagSql = sqlOf(flagOff.silos, createdFlag.license_id);
+    assert.equal(flagSql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "blocked");
+    const flagGet = await mcp(flagOff.env, KEY, "tasks", { action: "get", task_no: 1 });
+    assert.match(flagGet.text, /temporarily unavailable/);
+
+    const missing = await makeEnv();
+    const createdMissing = await register(missing.env, KEY);
+    await makeUltra(missing.env, KEY, createdMissing);
+    missing.env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    missing.env.AI = mockAi(() => { throw new Error("AI.run must not be called"); });
+    await mcp(missing.env, KEY, "tasks", { action: "queue", request: "Queued then worker gone", assigned_ai: "CloudGLM" });
+    delete missing.env.AI;
+    await fireAlarm(missing.silos, createdMissing.license_id);
+    const missingSql = sqlOf(missing.silos, createdMissing.license_id);
+    assert.equal(missingSql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "blocked");
+    const missingGet = await mcp(missing.env, KEY, "tasks", { action: "get", task_no: 1 });
+    const missingList = await mcp(missing.env, KEY, "tasks", { action: "list" });
+    assert.match(missingGet.text, /temporarily unavailable/);
+    assert.match(missingList.text, /blocked/);
+    const usage = await missing.env.__testShared.db.all(`SELECT credits_used FROM headless_monthly_usage`);
+    assert.equal(usage.length, 0);
+  });
+
+  it("leaves Claude, Codex, and Gemini queueing unchanged", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    env.AI = mockAi(() => { throw new Error("AI.run must not be called"); });
+    for (const vendor of ["Claude", "Codex", "Gemini"]) {
+      const queued = await mcp(env, KEY, "tasks", {
+        action: "queue",
+        request: vendor + " stays queued",
+        assigned_ai: vendor,
+      });
+      assert.equal(queued.isError, false, queued.text);
+      assert.equal(queued.status, 200);
+    }
+    const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM tasks")[0].n, 3);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM tasks WHERE status = 'inbox'")[0].n, 3);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
   });
 });

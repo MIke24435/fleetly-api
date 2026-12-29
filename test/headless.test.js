@@ -175,13 +175,14 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
       request: "Write a haiku",
       assigned_to: "CloudDeepSeek",
     });
-    assert.equal(queued.isError, false, queued.text);
+    assert.equal(queued.isError, true, queued.text);
+    assert.equal(queued.status, 503);
+    assert.match(queued.text, /temporarily unavailable/);
     const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM tasks")[0].n, 0);
     assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
-    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "inbox");
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 0);
-    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "inbox");
   });
 
   it("enqueues, decrypts, strips reasoning, completes, and alerts for an allowed license", async () => {
@@ -425,7 +426,10 @@ describe("headless CloudDeepSeek worker", { concurrency: false }, () => {
     const ai = mockAi(() => { throw new Error("AI.run must not be called"); });
     env.AI = ai;
     env.HEADLESS_AI_ALLOWED_LICENSES = a.license_id;
-    await mcp(env, OTHER, "tasks", { action: "queue", request: "Not yours", assigned_ai: "CloudDeepSeek" });
+    const refused = await mcp(env, OTHER, "tasks", { action: "queue", request: "Not yours", assigned_ai: "CloudDeepSeek" });
+    assert.equal(refused.isError, true, refused.text);
+    assert.equal(refused.status, 503);
+    assert.equal(sqlOf(silos, b.license_id).all("SELECT COUNT(*) AS n FROM tasks")[0].n, 0);
     assert.equal(sqlOf(silos, b.license_id).all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
     await fireAlarm(silos, b.license_id);
     assert.equal(ai.calls.length, 0);

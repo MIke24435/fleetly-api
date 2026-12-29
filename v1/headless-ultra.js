@@ -52,6 +52,12 @@ export const DEFAULT_ULTRA_MAX_TOKENS = 8000;
 export const CLAIM_LEASE_MS = 15 * 60 * 1000;
 export const CAP_REACHED_MESSAGE = "Monthly DeepSeek/GLM limit reached for this license";
 export const TEMP_UNAVAILABLE_MESSAGE = "temporarily unavailable";
+export const REQUIRES_ULTRA_MESSAGE = "DeepSeek and GLM are included with FleetlyBots Ultra.";
+export const PAST_DUE_MESSAGE = "Your FleetlyBots Ultra payment is past due, so DeepSeek and GLM are paused until it's updated.";
+export const HEADLESS_REQUIRES_ULTRA_CODE = "headless_ai_requires_ultra";
+export const HEADLESS_PAST_DUE_CODE = "headless_ai_payment_past_due";
+export const HEADLESS_UNAVAILABLE_CODE = "headless_ai_unavailable";
+export const HEADLESS_CAP_CODE = "headless_ai_cap_reached";
 
 // Placeholder default. Mike still needs to confirm the Ultra monthly cap.
 export const CAP_DEFAULT_NOTE = "Mike decision pending; placeholder default 100 credits per UTC month";
@@ -306,9 +312,13 @@ async function licensePlanFromKv(ctx, licenseId) {
     const planStatus = String(record.plan_status || "").trim().toLowerCase();
     const paid = String(record.paid_tier || "").trim().toLowerCase();
     if (status === "active" && planStatus === "active" && paid === "ultra") {
-      return { ok: true, plan: "ultra" };
+      return { ok: true, plan: "ultra", reason: "ultra" };
     }
-    return { ok: true, plan: "not_ultra" };
+    const ended = status === "revoked" || status === "expired" || status === "refunded";
+    if (!ended && paid === "ultra" && (planStatus === "past_due" || status === "past_due")) {
+      return { ok: true, plan: "not_ultra", reason: "past_due" };
+    }
+    return { ok: true, plan: "not_ultra", reason: "not_ultra" };
   } catch (e) {
     return { ok: false, plan: null };
   }
@@ -317,29 +327,122 @@ async function licensePlanFromKv(ctx, licenseId) {
 // Owner allowlist stays available with the flag off or on.
 // Ultra access requires the flag and a KV record with status active,
 // plan_status active, and paid_tier ultra. past_due does not keep access.
+function unavailableAccess(reason, failClosed) {
+  return {
+    allowed: false,
+    reason,
+    message: TEMP_UNAVAILABLE_MESSAGE,
+    code: HEADLESS_UNAVAILABLE_CODE,
+    httpStatus: 503,
+    failClosed: !!failClosed,
+  };
+}
+
+export function refusalFromAccess(access) {
+  if (!access || access.allowed) return null;
+  if (access.reason === "past_due") {
+    return {
+      status: 403,
+      code: HEADLESS_PAST_DUE_CODE,
+      message: PAST_DUE_MESSAGE,
+    };
+  }
+  if (access.reason === "not_ultra") {
+    return {
+      status: 403,
+      code: HEADLESS_REQUIRES_ULTRA_CODE,
+      message: REQUIRES_ULTRA_MESSAGE,
+    };
+  }
+  if (access.reason === "cap") {
+    return {
+      status: 429,
+      code: HEADLESS_CAP_CODE,
+      message: CAP_REACHED_MESSAGE,
+    };
+  }
+  return {
+    status: 503,
+    code: HEADLESS_UNAVAILABLE_CODE,
+    message: TEMP_UNAVAILABLE_MESSAGE,
+  };
+}
+
 export async function resolveHeadlessAccess(ctx) {
   const env = (ctx && ctx.env) || {};
   const licenseId = ctx && ctx.license && ctx.license.id;
   if (!env.AI || typeof env.AI.run !== "function") {
-    return { allowed: false, reason: "no_ai", message: TEMP_UNAVAILABLE_MESSAGE };
+    return unavailableAccess("no_ai", true);
   }
-  if (!licenseId) return { allowed: false, reason: "no_license", message: TEMP_UNAVAILABLE_MESSAGE };
+  if (!licenseId) return unavailableAccess("no_license", true);
   if (ownerAllowlisted(env, licenseId)) {
     return { allowed: true, via: "allowlist", ultraPath: false };
   }
   const flag = await readUltraFlag(env);
-  if (!flag.ok) {
-    return { allowed: false, reason: "flag_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true };
-  }
-  if (!flag.on) return { allowed: false, reason: "flag_off", message: null };
+  if (!flag.ok) return unavailableAccess("flag_unreadable", true);
+  if (!flag.on) return unavailableAccess("flag_off", false);
   const plan = await licensePlanFromKv(ctx, licenseId);
-  if (!plan.ok) {
-    return { allowed: false, reason: "plan_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true };
+  if (!plan.ok) return unavailableAccess("plan_unreadable", true);
+  if (plan.reason === "past_due") {
+    return {
+      allowed: false,
+      reason: "past_due",
+      message: PAST_DUE_MESSAGE,
+      code: HEADLESS_PAST_DUE_CODE,
+      httpStatus: 403,
+    };
   }
   if (plan.plan !== "ultra") {
-    return { allowed: false, reason: "not_ultra", message: null };
+    return {
+      allowed: false,
+      reason: "not_ultra",
+      message: REQUIRES_ULTRA_MESSAGE,
+      code: HEADLESS_REQUIRES_ULTRA_CODE,
+      httpStatus: 403,
+    };
   }
   return { allowed: true, via: "ultra", ultraPath: true };
+}
+
+export async function peekHeadlessCap(ctx, assigned) {
+  const env = (ctx && ctx.env) || {};
+  const access = await resolveHeadlessAccess(ctx);
+  if (!access.allowed) return { ok: false, access };
+  const flag = await readUltraFlag(env);
+  const meter = access.via === "ultra" || (flag.ok && flag.on);
+  if (!meter) return { ok: true, access };
+  if (!flag.ok) return { ok: false, access: unavailableAccess("flag_unreadable", true) };
+  const cap = await monthlyCreditCap(env, { strict: true });
+  if (!cap.ok) return { ok: false, access: unavailableAccess("cap_unreadable", true) };
+  const weight = await creditsForAi(env, assigned, { strict: true });
+  if (!weight.ok) return { ok: false, access: unavailableAccess("weights_unreadable", true) };
+  const db = sharedDb(ctx);
+  if (!db) return { ok: false, access: unavailableAccess("d1_missing", true) };
+  try {
+    await ensureHeadlessUltraTables(db);
+    const month = utcMonthKey(ctx.now());
+    const rows = await db.all(
+      `SELECT credits_used FROM headless_monthly_usage WHERE license_id = ? AND month_utc = ?`,
+      [ctx.license.id, month],
+    );
+    const used = Number(rows[0] && rows[0].credits_used || 0);
+    if (used + weight.credits > cap.cap) {
+      return {
+        ok: false,
+        access: {
+          allowed: false,
+          reason: "cap",
+          message: CAP_REACHED_MESSAGE,
+          code: HEADLESS_CAP_CODE,
+          httpStatus: 429,
+          failClosed: true,
+        },
+      };
+    }
+    return { ok: true, access };
+  } catch (e) {
+    return { ok: false, access: unavailableAccess("counter_failed", true) };
+  }
 }
 
 export async function releaseStaleHeadlessClaims(db, nowIso) {

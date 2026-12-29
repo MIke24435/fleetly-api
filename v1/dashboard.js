@@ -623,7 +623,7 @@ export async function handleDashboardRequest(request, env, deps) {
       let body = {};
       try { body = await request.json(); } catch (e) { body = {}; }
       const result = await siloCall(env, session, { op: "dashboard-queue", args: body });
-      const status = result.body && result.body.ok ? 200 : 400;
+      const status = result.body && result.body.ok ? 200 : (result.status && result.status >= 400 ? result.status : 400);
       return jsonResponse(status, result.body);
     }
     if (path === "/app/api/ping-url" && (request.method === "GET" || request.method === "POST")) {

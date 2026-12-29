@@ -8,8 +8,10 @@ import {
   TEMP_UNAVAILABLE_MESSAGE,
   consumeHeadlessCredits,
   estimateCostUsd,
+  peekHeadlessCap,
   prepareUltraMeter,
   recordHeadlessCost,
+  refusalFromAccess,
   releaseHeadlessCredits,
   readUltraFlag,
   resolveHeadlessAccess,
@@ -313,6 +315,23 @@ function systemPromptFor(assigned) {
   ].join(" ");
 }
 
+function hasHeadlessWorkerTable(ctx) {
+  return hasHeadlessTable(ctx);
+}
+
+export async function headlessQueueRefusal(ctx, assigned) {
+  const env = (ctx && ctx.env) || {};
+  if (!isHeadlessAssignee(env, assigned)) return null;
+  if (!hasHeadlessWorkerTable(ctx)) {
+    return refusalFromAccess({ allowed: false, reason: "no_worker" });
+  }
+  const access = await resolveHeadlessAccess(ctx);
+  if (!access.allowed) return refusalFromAccess(access);
+  const peek = await peekHeadlessCap(ctx, assigned);
+  if (!peek.ok) return refusalFromAccess(peek.access);
+  return null;
+}
+
 export async function maybeEnqueueHeadless(ctx, task) {
   if (!ctx || !task || !task.id) return false;
   const env = ctx.env || {};
@@ -494,9 +513,12 @@ async function failAndBlock(ctx, job, task, code, explanation, nowIso, hooks) {
 async function meterOrBlock(ctx, job, task, assigned, hooks) {
   const prepared = await prepareUltraMeter(ctx, job, assigned);
   if (prepared.ok) return prepared;
+  const refusal = refusalFromAccess(prepared.access);
   const reason = prepared.access && prepared.access.reason;
-  const message = (prepared.access && prepared.access.message) || TEMP_UNAVAILABLE_MESSAGE;
-  const code = reason === "cap" ? "monthly_headless_cap_reached" : "headless_temporarily_unavailable";
+  const message = (refusal && refusal.message) || (prepared.access && prepared.access.message) || TEMP_UNAVAILABLE_MESSAGE;
+  const code = reason === "cap"
+    ? "headless_ai_cap_reached"
+    : ((refusal && refusal.code) || "headless_ai_unavailable");
   await failAndBlock(ctx, job, task, code, message, ctx.now(), hooks);
   return prepared;
 }
@@ -543,7 +565,11 @@ export async function runHeadlessAlarm(ctx, hooks) {
   if (!hasHeadlessTable(ctx)) return { ran: false };
   const access = await resolveHeadlessAccess(ctx);
   const flag = await readUltraFlag(env);
-  if (!access.allowed && !access.failClosed && !(flag.ok && flag.on)) return { ran: false };
+  // Keep draining queued jobs even after the flag turns off or the worker
+  // disappears, so a refused task is blocked instead of sitting in inbox.
+  if (!queuedRemain(ctx) && !access.allowed && !access.failClosed && !(flag.ok && flag.on)) {
+    return { ran: false };
+  }
 
   const nowIso = ctx.now();
   await recoverStaleJobs(ctx, nowIso, hooks);
@@ -572,10 +598,11 @@ export async function runHeadlessAlarm(ctx, hooks) {
 
     const liveAccess = await resolveHeadlessAccess(ctx);
     if (!liveAccess.allowed) {
+      const refusal = refusalFromAccess(liveAccess);
       await failAndBlock(
         ctx, job, task,
-        liveAccess.failClosed ? "headless_temporarily_unavailable" : "headless_ultra_refused",
-        liveAccess.message || "Headless Ultra access is not available for this license.",
+        refusal && refusal.code ? refusal.code : "headless_ai_unavailable",
+        (refusal && refusal.message) || liveAccess.message || TEMP_UNAVAILABLE_MESSAGE,
         ctx.now(),
         hooks,
       );

@@ -38,7 +38,14 @@ A Worker deploy is not required to change those KV values. During a deploy, an o
 
 ## Plan source of truth
 
-Ultra headless access is granted only when the KV license record has `status=active`, `plan_status=active`, and `paid_tier=ultra`. `past_due` does not keep access. The check runs again at task execution time, so a task queued while Ultra is refused if the license is later revoked, expired, refunded, or past due. D1 `licenses.plan_tier` is a sync cache and does not grant Ultra by itself.
+Ultra headless access is granted only when the KV license record has `status=active`, `plan_status=active`, and `paid_tier=ultra`. `past_due` does not keep access. Queueing DeepSeek or GLM is refused before a task is created:
+
+- Premium, Free, revoked, expired, or refunded: HTTP 403, `headless_ai_requires_ultra`, `DeepSeek and GLM are included with FleetlyBots Ultra.`
+- Ultra with `plan_status=past_due`: HTTP 403, `headless_ai_payment_past_due`, `Your FleetlyBots Ultra payment is past due, so DeepSeek and GLM are paused until it's updated.`
+- Flag off, or the worker or AI binding missing: HTTP 503, `headless_ai_unavailable`, `temporarily unavailable`
+- Monthly cap already reached: HTTP 429, `Monthly DeepSeek/GLM limit reached for this license`
+
+The same check runs again at task execution time. A task queued while Ultra is then blocked if the license is later revoked, expired, refunded, or past due, or if the flag turns off or the worker disappears. The blocked status and message are visible on tasks get and list. No model call and no credit is charged. D1 `licenses.plan_tier` is a sync cache and does not grant Ultra by itself.
 
 Admin grant:
 

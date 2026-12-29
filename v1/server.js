@@ -21,6 +21,7 @@ import {
   runTool,
   rememberLicense,
   storedLicense,
+  enqueueFiredHeadless,
   fireScheduled,
   dropSkippedCron,
   retireEmptyScheduled,
@@ -370,6 +371,7 @@ export class LicenseSilo {
               vendor: task.assigned_ai || "",
             },
           });
+          await enqueueFiredHeadless(ctx, task);
         } else {
           await retireEmptyScheduled(ctx, body.task_id);
           await dropSkippedCron(ctx, body.task_id);
@@ -451,11 +453,13 @@ export class LicenseSilo {
     } catch (err) {
       if (err instanceof SiloError) {
         const version = versionFor(body.channel || "stable");
+        const status = err.httpStatus || (err.code === "isolation" ? 403 : 200);
         return siloJson({
           ok: false,
           error: err.code,
+          message: err.message,
           text: formatToolText({ summary: err.message, link: null, version, elapsedMs: 0 }),
-        }, err.code === "isolation" ? 403 : 200);
+        }, status);
       }
       if (err && err.code === "migration_failed") {
         return siloJson({ ok: false, error: "migration_failed" }, 500);
@@ -1021,11 +1025,15 @@ async function handleMcp(request, env, execCtx, shared, auth, loadLicense) {
       version,
       elapsedMs: 0,
     });
+    const headlessRefusal = /^headless_ai_/.test(String(payload.error || ""));
+    const httpStatus = (headlessRefusal && result.status >= 400)
+      ? result.status
+      : (result.status >= 500 ? result.status : 200);
     return rpc(message.id, {
       content: [{ type: "text", text }],
-      data: payload.data || {},
+      data: payload.ok ? (payload.data || {}) : { error: payload.error || null, message: payload.message || payload.text || "" },
       isError: !payload.ok,
-    }, null, result.status >= 500 ? result.status : 200);
+    }, null, httpStatus);
   }
   return rpc(message.id, null, { code: -32601, message: "Method not found" });
 }

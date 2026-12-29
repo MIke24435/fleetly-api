@@ -33,11 +33,13 @@ import {
   hostedModelFor,
   hostedNameVariants,
   hostedNamesMatch,
+  headlessQueueRefusal,
   isHeadlessAllowed,
   isHeadlessAssignee,
   maybeEnqueueHeadless,
   runHeadlessAlarm,
 } from "./headless.js";
+import { refusalFromAccess, resolveHeadlessAccess } from "./headless-ultra.js";
 
 export const CATEGORIES = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 const CATEGORY_SET = new Set(CATEGORIES);
@@ -204,11 +206,49 @@ async function openMaybe(ctx, recordKey, stored) {
 }
 
 export class SiloError extends Error {
-  constructor(code, message) {
+  constructor(code, message, httpStatus) {
     super(message || code);
     this.name = "SiloError";
     this.code = code;
+    if (httpStatus) this.httpStatus = httpStatus;
   }
+}
+
+async function assertHeadlessQueueAllowed(ctx, assigned) {
+  const refusal = await headlessQueueRefusal(ctx, assigned);
+  if (!refusal) return;
+  throw new SiloError(refusal.code, refusal.message, refusal.status);
+}
+
+async function enqueueHeadlessOrBlock(ctx, task) {
+  if (!task || !isHeadlessAssignee(ctx.env || {}, task.assigned_ai)) {
+    await maybeEnqueueHeadless(ctx, task);
+    return;
+  }
+  if (task.status !== "inbox" && task.status !== "working") {
+    await maybeEnqueueHeadless(ctx, task);
+    return;
+  }
+  const queued = await maybeEnqueueHeadless(ctx, task);
+  if (queued) return;
+  const active = ctx.sql.all(
+    `SELECT id FROM headless_jobs WHERE task_id = ? AND status IN ('queued', 'running') LIMIT 1`,
+    [task.id],
+  )[0];
+  if (active) return;
+  const access = await resolveHeadlessAccess(ctx);
+  if (access.allowed) return;
+  const refusal = refusalFromAccess(access);
+  const now = ctx.now();
+  updateRow(ctx.sql, "tasks", task.id, {
+    status: "blocked",
+    updated_at: now,
+    claimed_by_connection: null,
+    result_delivered_at: null,
+  });
+  try {
+    await writeHeadlessNote(ctx, task, (refusal && refusal.message) || "temporarily unavailable");
+  } catch (e) { /* a missing note must not hide the blocked status */ }
 }
 
 export function normalizeCategory(value) {
@@ -598,6 +638,11 @@ async function listTasks(ctx, args) {
     ? page.length + (page.length === 1 ? " task" : " tasks") + " for " + who
     : "0 tasks for " + who;
   const lines = page.length ? taskLines(page) : ["Nothing is open."];
+  for (const row of page) {
+    if (row.status !== "blocked") continue;
+    const notes = await taskNotes(ctx, row);
+    if (notes.length) lines.push("#" + row.task_no + " notes: " + notes.join(" "));
+  }
   lines.push("Queued+working: " + counts.queued_working + ".");
   if (next) lines.push("More tasks: pass cursor=" + next + ".");
   if (cutoff && hiddenTaskCount(ctx, cutoff, "('inbox', 'working', 'needs_approval', 'blocked')", vendor)) lines.push(FREE_HISTORY_NOTE);
@@ -887,6 +932,7 @@ async function queueTask(ctx, args) {
     const requesterFields = requester
       ? { created_by_connection: requester.id, routing_reason: clip("ai:" + (requester.vendor || "connection"), 200) }
       : {};
+    for (const vendor of assignees) await assertHeadlessQueueAllowed(ctx, vendor);
     const parentPrepared = await prepareTask(ctx, Object.assign({}, base, { assigned_ai: null, mode: "panel" }, requesterFields));
     const childPrepared = [];
     for (const vendor of assignees) {
@@ -903,7 +949,7 @@ async function queueTask(ctx, args) {
       const children = childPrepared.map(row => commitTask(ctx, row));
       return { parent, children };
     });
-    for (const child of created.children) await maybeEnqueueHeadless(ctx, child);
+    for (const child of created.children) await enqueueHeadlessOrBlock(ctx, child);
     return spoken("Queued", [
       "Queued panel task " + created.parent.task_no + " for " + assignees.join(", ") + ".",
     ], {
@@ -914,6 +960,7 @@ async function queueTask(ctx, args) {
   }
 
   const assignment = await ownerAssignment(ctx, args.assigned_ai || args.assigned_to || args.ai || args.vendor || null);
+  await assertHeadlessQueueAllowed(ctx, assignment.assigned_ai);
   // Owner-level queue on behalf of an AI: only when the call names the
   // requesting AI in requested_by. Owner queues without it stay unattributed.
   const requester = await ownerNamedRequester(ctx, args.requested_by);
@@ -925,7 +972,7 @@ async function queueTask(ctx, args) {
     : {}));
   const task = commitTask(ctx, prepared);
   await addEntry(ctx, task, "request", request);
-  await maybeEnqueueHeadless(ctx, task);
+  await enqueueHeadlessOrBlock(ctx, task);
   return spoken("Queued", [
     "Queued task " + task.task_no + (task.assigned_ai ? " for " + task.assigned_ai : "") + ".",
   ], {
@@ -1373,6 +1420,7 @@ async function queueTaskFromConnection(ctx, args) {
   if (assignee.id === ctx.actor.connection_id) {
     throw new SiloError("self_assignment", "A connection cannot assign a task to itself.");
   }
+  await assertHeadlessQueueAllowed(ctx, assignee.vendor);
   const request = clip(requiredText(args.request || args.prompt, "request_required", "A request is required."), 8000);
   const prompt = args.prompt ? clip(String(args.prompt), 16000) : request;
   const hash = await lookupHash(ctx, request);
@@ -1448,7 +1496,7 @@ async function queueTaskFromConnection(ctx, args) {
     throw err;
   }
   const stored = reload(ctx, task.id);
-  await maybeEnqueueHeadless(ctx, stored);
+  await enqueueHeadlessOrBlock(ctx, stored);
   return spoken("Queued", [
     "Queued task " + stored.task_no + (stored.assigned_ai ? " for " + stored.assigned_ai : "") + ".",
   ], {
@@ -1759,6 +1807,9 @@ async function noteTask(ctx, args) {
   }
   if (Object.keys(patch).length) updateRow(ctx.sql, "tasks", task.id, patch);
   const updated = reload(ctx, task.id);
+  if (args.approve || args.another_round || args.next_round) {
+    await enqueueHeadlessOrBlock(ctx, updated);
+  }
   return spoken("Noted", [summary], {
     data: { task_no: updated.task_no, round: updated.round, status: updated.status },
     task: updated,
@@ -2746,6 +2797,10 @@ export function taskAwaitsApproval(task) {
   return !!(task && (task.status === "needs_approval" || (task.needs_approval && !task.approved_at)));
 }
 
+export async function enqueueFiredHeadless(ctx, task) {
+  await enqueueHeadlessOrBlock(ctx, task);
+}
+
 export function fireScheduled(sql, taskId, nowIso) {
   const rows = sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId]);
   const task = rows[0];
@@ -3718,6 +3773,7 @@ async function updateTask(ctx, args) {
   const patch = {};
   if (args.assigned_ai != null || args.assigned_to != null || args.ai != null) {
     const assignment = await ownerAssignment(ctx, args.assigned_ai || args.assigned_to || args.ai);
+    await assertHeadlessQueueAllowed(ctx, assignment.assigned_ai);
     patch.assigned_ai = assignment.assigned_ai;
     patch.assigned_connection = assignment.assigned_connection;
   }
@@ -3752,7 +3808,7 @@ async function updateTask(ctx, args) {
     created_at: now,
   });
   const updated = reload(ctx, task.id);
-  await maybeEnqueueHeadless(ctx, updated);
+  await enqueueHeadlessOrBlock(ctx, updated);
   return spoken("Updated", ["Updated task " + updated.task_no + "."], {
     data: {
       task_no: updated.task_no,
@@ -3788,8 +3844,11 @@ async function reopenTask(ctx, args) {
   };
   if (args.assigned_ai != null || args.assigned_to != null || args.ai != null) {
     const assignment = await ownerAssignment(ctx, args.assigned_ai || args.assigned_to || args.ai);
+    await assertHeadlessQueueAllowed(ctx, assignment.assigned_ai);
     patch.assigned_ai = assignment.assigned_ai;
     patch.assigned_connection = assignment.assigned_connection;
+  } else {
+    await assertHeadlessQueueAllowed(ctx, task.assigned_ai);
   }
   updateRow(ctx.sql, "tasks", task.id, patch);
   insertRow(ctx.sql, "task_audit", {
@@ -3805,7 +3864,7 @@ async function reopenTask(ctx, args) {
   if (updated.result_md !== originalResult || updated.completed_at !== originalCompletedAt || updated.completed_by !== originalCompletedBy) {
     throw new SiloError("reopen_integrity", "Reopen kept the prior result.");
   }
-  await maybeEnqueueHeadless(ctx, updated);
+  await enqueueHeadlessOrBlock(ctx, updated);
   return spoken("Reopened", [
     "Reopened task " + updated.task_no + (updated.assigned_ai ? " for " + updated.assigned_ai : "") + ".",
   ], {
