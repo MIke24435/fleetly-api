@@ -2798,6 +2798,7 @@ export function taskAwaitsApproval(task) {
 }
 
 export async function enqueueFiredHeadless(ctx, task) {
+  if (!task || task.status === "archived" || taskAwaitsApproval(task)) return;
   await enqueueHeadlessOrBlock(ctx, task);
 }
 

@@ -771,4 +771,81 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     assert.equal(sql.all("SELECT COUNT(*) AS n FROM tasks WHERE status = 'inbox'")[0].n, 3);
     assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
   });
+
+  it("does not run or charge an unapproved scheduled Ultra DeepSeek task", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    await makeUltra(env, KEY, created);
+    env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    const ai = mockAi(() => { throw new Error("AI.run must not be called"); });
+    env.AI = ai;
+    const future = "2999-01-01T00:00:00.000Z";
+    const queued = await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Unapproved scheduled DeepSeek",
+      assigned_ai: "CloudDeepSeek",
+      needs_approval: true,
+      next_run_at: future,
+    });
+    assert.equal(queued.isError, false, queued.text);
+    const sql = sqlOf(silos, created.license_id);
+    const before = sql.all("SELECT status, needs_approval, approved_at, next_run_at FROM tasks WHERE task_no = 1")[0];
+    assert.equal(before.status, "needs_approval");
+    assert.equal(Number(before.needs_approval), 1);
+    assert.equal(before.approved_at, null);
+    const past = "2000-01-01T00:00:00.000Z";
+    sql.run(`UPDATE tasks SET next_run_at = ? WHERE task_no = 1`, [past]);
+    await env.__testShared.db.run(
+      `UPDATE cron_index SET next_run_at = ? WHERE license_id = ?`,
+      [past, created.license_id],
+    );
+    const { runDueCrons } = await import("../v1/server.js");
+    await runDueCrons(env);
+    await fireAlarm(silos, created.license_id);
+    const after = sql.all("SELECT status, needs_approval, approved_at, next_run_at FROM tasks WHERE task_no = 1")[0];
+    assert.equal(after.status, "needs_approval");
+    assert.equal(Number(after.needs_approval), 1);
+    assert.equal(after.approved_at, null);
+    assert.equal(after.next_run_at, past);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
+    assert.equal(ai.calls.length, 0);
+    const usage = await env.__testShared.db.all(`SELECT credits_used FROM headless_monthly_usage`);
+    assert.equal(usage.length, 0);
+  });
+
+  it("keeps an approved future scheduled task scheduled instead of running it", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    await makeUltra(env, KEY, created);
+    env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    const ai = mockAi(() => { throw new Error("AI.run must not be called"); });
+    env.AI = ai;
+    const future = "2999-01-01T00:00:00.000Z";
+    await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Approve but keep scheduled",
+      assigned_ai: "CloudDeepSeek",
+      needs_approval: true,
+      next_run_at: future,
+    });
+    const approved = await mcp(env, KEY, "tasks", {
+      action: "note",
+      task_no: 1,
+      body: "Approved for later",
+      approve: true,
+    });
+    assert.equal(approved.isError, false, approved.text);
+    const sql = sqlOf(silos, created.license_id);
+    const row = sql.all("SELECT status, needs_approval, approved_at, next_run_at FROM tasks WHERE task_no = 1")[0];
+    assert.equal(row.status, "scheduled");
+    assert.equal(Number(row.needs_approval), 0);
+    assert.equal(!!row.approved_at, true);
+    assert.equal(row.next_run_at, future);
+    await fireAlarm(silos, created.license_id);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "scheduled");
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
+    assert.equal(ai.calls.length, 0);
+    const usage = await env.__testShared.db.all(`SELECT credits_used FROM headless_monthly_usage`);
+    assert.equal(usage.length, 0);
+  });
 });
