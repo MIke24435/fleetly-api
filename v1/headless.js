@@ -1,8 +1,22 @@
-// Owner-only headless Workers AI execution. Allowlisting comes only from
-// Worker env bindings. Non-allowed licenses never enqueue work or call AI.run.
+// Headless Workers AI execution. The owner allowlist still comes from
+// Worker env bindings. Ultra access is a separate default-off flag and is
+// decided from the D1 license plan, never from the client.
 
 import { insertRow, updateRow } from "./schema.js";
 import { ulid } from "./ulid.js";
+import {
+  TEMP_UNAVAILABLE_MESSAGE,
+  consumeHeadlessCredits,
+  estimateCostUsd,
+  peekHeadlessCap,
+  prepareUltraMeter,
+  recordHeadlessCost,
+  refusalFromAccess,
+  releaseHeadlessCredits,
+  readUltraFlag,
+  resolveHeadlessAccess,
+  ultraMaxTokens,
+} from "./headless-ultra.js";
 
 export const DEFAULT_HEADLESS_NAME = "CloudDeepSeek";
 export const CLOUD_GLM_NAME = "CloudGLM";
@@ -210,10 +224,10 @@ function isTruncatedFinish(reason) {
 }
 
 export function parseHeadlessResponse(raw) {
-  const empty = { text: "", finishReason: null, inputTokens: null, outputTokens: null };
+  const empty = { text: "", finishReason: null, inputTokens: null, outputTokens: null, reasoningTokens: null };
   if (raw == null) return empty;
   if (typeof raw === "string") {
-    return { text: stripThinkWrappers(raw), finishReason: null, inputTokens: null, outputTokens: null };
+    return { text: stripThinkWrappers(raw), finishReason: null, inputTokens: null, outputTokens: null, reasoningTokens: null };
   }
   if (typeof raw !== "object") return empty;
 
@@ -238,12 +252,26 @@ export function parseHeadlessResponse(raw) {
   const usage = raw.usage || (raw.result && raw.result.usage) || {};
   const inputTokens = numberOrNull(usage.prompt_tokens != null ? usage.prompt_tokens : usage.input_tokens);
   const outputTokens = numberOrNull(usage.completion_tokens != null ? usage.completion_tokens : usage.output_tokens);
+  const reasoningTokens = numberOrNull(usage.reasoning_tokens);
   return {
     text: stripThinkWrappers(content),
     finishReason: finishReason ? String(finishReason) : null,
     inputTokens,
     outputTokens,
+    reasoningTokens,
   };
+}
+
+export function billedOutputTokens(parsed) {
+  if (!parsed) return null;
+  const completion = parsed.outputTokens;
+  const reasoning = parsed.reasoningTokens;
+  // GLM bills reasoning tokens. A one-word answer can still report hundreds
+  // of output tokens when reasoning is counted separately from completion.
+  if (reasoning != null && (completion == null || reasoning > completion)) {
+    return (completion || 0) + reasoning;
+  }
+  return completion;
 }
 
 function numberOrNull(value) {
@@ -287,11 +315,28 @@ function systemPromptFor(assigned) {
   ].join(" ");
 }
 
+function hasHeadlessWorkerTable(ctx) {
+  return hasHeadlessTable(ctx);
+}
+
+export async function headlessQueueRefusal(ctx, assigned) {
+  const env = (ctx && ctx.env) || {};
+  if (!isHeadlessAssignee(env, assigned)) return null;
+  if (!hasHeadlessWorkerTable(ctx)) {
+    return refusalFromAccess({ allowed: false, reason: "no_worker" });
+  }
+  const access = await resolveHeadlessAccess(ctx);
+  if (!access.allowed) return refusalFromAccess(access);
+  const peek = await peekHeadlessCap(ctx, assigned);
+  if (!peek.ok) return refusalFromAccess(peek.access);
+  return null;
+}
+
 export async function maybeEnqueueHeadless(ctx, task) {
   if (!ctx || !task || !task.id) return false;
   const env = ctx.env || {};
-  const licenseId = ctx.license && ctx.license.id;
-  if (!isHeadlessAllowed(env, licenseId)) return false;
+  const access = await resolveHeadlessAccess(ctx);
+  if (!access.allowed) return false;
   if (task.status !== "inbox" && task.status !== "working") return false;
   if (task.status === "archived" || (task.needs_approval && !task.approved_at)) return false;
   if (!hasHeadlessTable(ctx)) return false;
@@ -465,11 +510,66 @@ async function failAndBlock(ctx, job, task, code, explanation, nowIso, hooks) {
   return current;
 }
 
+async function meterOrBlock(ctx, job, task, assigned, hooks) {
+  const prepared = await prepareUltraMeter(ctx, job, assigned);
+  if (prepared.ok) return prepared;
+  const refusal = refusalFromAccess(prepared.access);
+  const reason = prepared.access && prepared.access.reason;
+  const message = (refusal && refusal.message) || (prepared.access && prepared.access.message) || TEMP_UNAVAILABLE_MESSAGE;
+  const code = reason === "cap"
+    ? "headless_ai_cap_reached"
+    : ((refusal && refusal.code) || "headless_ai_unavailable");
+  await failAndBlock(ctx, job, task, code, message, ctx.now(), hooks);
+  return prepared;
+}
+
+async function finishMeter(ctx, job, ranModel) {
+  const db = ctx && ctx.shared && ctx.shared.db;
+  if (!db || !job) return;
+  try {
+    if (ranModel) await consumeHeadlessCredits(db, job.id);
+    else await releaseHeadlessCredits(db, job.id, ctx.now());
+  } catch (e) { /* a meter write failure must not hide the task result */ }
+}
+
+function aiForRanJob(env, job, fallbackAssigned) {
+  const model = String(job && job.model || "");
+  if (model) {
+    const glm = headlessModel(env, CLOUD_GLM_NAME);
+    const deepseek = headlessModel(env, DEFAULT_HEADLESS_NAME);
+    if (model === glm) return CLOUD_GLM_NAME;
+    if (model === deepseek) return DEFAULT_HEADLESS_NAME;
+  }
+  return canonicalHostedName(fallbackAssigned) || DEFAULT_HEADLESS_NAME;
+}
+
+async function logHeadlessCost(ctx, task, job, model, parsed, ranAi) {
+  const env = ctx.env || {};
+  const ai = ranAi || aiForRanJob(env, job, task && task.assigned_ai);
+  const estimated = estimateCostUsd(env, model, parsed && parsed.inputTokens, billedOutputTokens(parsed));
+  await recordHeadlessCost(ctx, {
+    licenseId: ctx.license && ctx.license.id,
+    ai,
+    model,
+    inputTokens: parsed && parsed.inputTokens,
+    outputTokens: billedOutputTokens(parsed),
+    estimatedCostUsd: estimated,
+    taskId: task && task.id,
+    jobId: job && job.id,
+    createdAt: ctx.now(),
+  });
+}
+
 export async function runHeadlessAlarm(ctx, hooks) {
   const env = ctx.env || {};
-  const licenseId = ctx.license && ctx.license.id;
   if (!hasHeadlessTable(ctx)) return { ran: false };
-  if (!isHeadlessAllowed(env, licenseId)) return { ran: false };
+  const access = await resolveHeadlessAccess(ctx);
+  const flag = await readUltraFlag(env);
+  // Keep draining queued jobs even after the flag turns off or the worker
+  // disappears, so a refused task is blocked instead of sitting in inbox.
+  if (!queuedRemain(ctx) && !access.allowed && !access.failClosed && !(flag.ok && flag.on)) {
+    return { ran: false };
+  }
 
   const nowIso = ctx.now();
   await recoverStaleJobs(ctx, nowIso, hooks);
@@ -478,6 +578,8 @@ export async function runHeadlessAlarm(ctx, hooks) {
   if (!job) return { ran: false };
 
   let task = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [job.task_id])[0] || null;
+  let metered = false;
+  let modelRan = false;
   try {
     if (!task) {
       failJob(ctx, job, "task_missing", ctx.now());
@@ -494,10 +596,13 @@ export async function runHeadlessAlarm(ctx, hooks) {
       return { ran: true };
     }
 
-    if (monthlyUsage(ctx, ctx.now()) > monthlyTaskCap(env)) {
+    const liveAccess = await resolveHeadlessAccess(ctx);
+    if (!liveAccess.allowed) {
+      const refusal = refusalFromAccess(liveAccess);
       await failAndBlock(
-        ctx, job, task, "monthly_headless_cap_reached",
-        "Headless monthly task cap reached. This task was blocked without calling the model.",
+        ctx, job, task,
+        refusal && refusal.code ? refusal.code : "headless_ai_unavailable",
+        (refusal && refusal.message) || liveAccess.message || TEMP_UNAVAILABLE_MESSAGE,
         ctx.now(),
         hooks,
       );
@@ -525,9 +630,25 @@ export async function runHeadlessAlarm(ctx, hooks) {
       return { ran: true };
     }
 
+    const meter = await meterOrBlock(ctx, job, task, task.assigned_ai, hooks);
+    if (!meter.ok) return { ran: true };
+    metered = !!meter.meter;
+    if (!meter.meter && monthlyUsage(ctx, ctx.now()) > monthlyTaskCap(env)) {
+      await failAndBlock(
+        ctx, job, task, "monthly_headless_cap_reached",
+        "Headless monthly task cap reached. This task was blocked without calling the model.",
+        ctx.now(),
+        hooks,
+      );
+      return { ran: true };
+    }
+
     task = startTaskIfPending(ctx, task);
     const model = job.model || headlessModel(env, task.assigned_ai);
-    const maxTokens = headlessMaxTokens(env);
+    const ranAi = aiForRanJob(env, job, task.assigned_ai);
+    const maxTokens = meter.access && meter.access.via === "ultra"
+      ? ultraMaxTokens(env)
+      : headlessMaxTokens(env);
     const started = Date.now();
     let raw;
     try {
@@ -538,7 +659,10 @@ export async function runHeadlessAlarm(ctx, hooks) {
         ],
         max_tokens: maxTokens,
       });
+      modelRan = true;
     } catch (err) {
+      modelRan = true;
+      if (metered) await finishMeter(ctx, job, true);
       await failAndBlock(
         ctx, job, task, "ai_run_failed",
         "Headless model call failed. The task was blocked.",
@@ -547,14 +671,16 @@ export async function runHeadlessAlarm(ctx, hooks) {
       );
       return { ran: true };
     }
+    if (metered) await finishMeter(ctx, job, true);
     task = reloadTask(ctx, task.id);
+    const latency = Math.max(0, Date.now() - started);
+    const parsed = parseHeadlessResponse(raw);
+    await logHeadlessCost(ctx, task, job, model, parsed, ranAi);
     if (taskChangedMidflight(env, task, job)) {
       failJob(ctx, job, "task_changed_midflight", ctx.now());
       await requeueIfReassignedHeadless(ctx, task);
       return { ran: true };
     }
-    const latency = Math.max(0, Date.now() - started);
-    const parsed = parseHeadlessResponse(raw);
     if (isTruncatedFinish(parsed.finishReason)) {
       updateRow(ctx.sql, "headless_jobs", job.id, {
         input_tokens: parsed.inputTokens,
@@ -595,6 +721,7 @@ export async function runHeadlessAlarm(ctx, hooks) {
     });
     return { ran: true };
   } catch (err) {
+    if (metered) await finishMeter(ctx, job, modelRan);
     const current = ctx.sql.all(`SELECT * FROM headless_jobs WHERE id = ?`, [job.id])[0];
     if (current && current.status === "running") {
       const code = err && err.code === "task_changed_midflight" ? "task_changed_midflight" : "headless_exception";

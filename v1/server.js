@@ -7,6 +7,7 @@ import { clearPurgeRetry, coordinatorUsedByActiveLicense, forgetUpdateLicense, g
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
 import { createShared } from "./shared.js";
+import { readHeadlessUsageReport, utcMonthKey } from "./headless-ultra.js";
 import { unwrapLicenseKeys, sha256Hex, hmacHex, generateDataKey, wrapDataKey, randomBytes, bytesToB64, contentAad, stagingSecretRejected } from "./crypto.js";
 import { ulid } from "./ulid.js";
 import { blobsFromR2, blobsFromS3, encryptingBlobs } from "./blobs.js";
@@ -20,6 +21,7 @@ import {
   runTool,
   rememberLicense,
   storedLicense,
+  enqueueFiredHeadless,
   fireScheduled,
   dropSkippedCron,
   retireEmptyScheduled,
@@ -369,6 +371,7 @@ export class LicenseSilo {
               vendor: task.assigned_ai || "",
             },
           });
+          await enqueueFiredHeadless(ctx, task);
         } else {
           await retireEmptyScheduled(ctx, body.task_id);
           await dropSkippedCron(ctx, body.task_id);
@@ -450,11 +453,13 @@ export class LicenseSilo {
     } catch (err) {
       if (err instanceof SiloError) {
         const version = versionFor(body.channel || "stable");
+        const status = err.httpStatus || (err.code === "isolation" ? 403 : 200);
         return siloJson({
           ok: false,
           error: err.code,
+          message: err.message,
           text: formatToolText({ summary: err.message, link: null, version, elapsedMs: 0 }),
-        }, err.code === "isolation" ? 403 : 200);
+        }, status);
       }
       if (err && err.code === "migration_failed") {
         return siloJson({ ok: false, error: "migration_failed" }, 500);
@@ -671,6 +676,10 @@ export async function handleV1Request(request, env, deps) {
     if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
     return adminRestoreRoute(request, env, shared);
   }
+  if (path === "/api/v1/admin/headless-usage") {
+    if (request.method !== "GET") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    return adminHeadlessUsageRoute(request, env, shared);
+  }
 
   const token = credentialFrom(request);
   let auth;
@@ -717,6 +726,9 @@ export async function handleV1Request(request, env, deps) {
   }
   if (path === "/api/v1/connections/ping-url" && (request.method === "GET" || request.method === "POST")) {
     return ownerPingUrlRoute(request, env, shared, auth);
+  }
+  if (path === "/api/v1/headless-usage" && request.method === "GET") {
+    return ownerHeadlessUsageRoute(request, env, shared, auth);
   }
   if (request.method === "POST" && path === "/api/v1/oauth/token") {
     return issueOauth(request, env, shared, auth);
@@ -782,6 +794,35 @@ async function ownerSignupEmail(env, shared, auth, loadLicense) {
 
 function ownerCredential(auth) {
   return !!(auth && !auth.connection_id);
+}
+
+async function adminHeadlessUsageRoute(request, env, shared) {
+  const gate = await requireOperator(request, env, shared);
+  if (!gate.ok) return v1Json(gate.body, gate.status, { admin: true });
+  const url = new URL(request.url);
+  const month = url.searchParams.get("month") || utcMonthKey();
+  const licenseId = url.searchParams.get("license_id") || "";
+  try {
+    const report = await readHeadlessUsageReport(shared.db, { month, licenseId });
+    await writeAudit(request, env, shared, gate.operator, "headless-usage", licenseId || month, "ok");
+    return v1Json({ ok: true, report }, 200, { admin: true });
+  } catch (e) {
+    return v1Json({ ok: false, error: "temporarily_unavailable" }, 503, { admin: true });
+  }
+}
+
+async function ownerHeadlessUsageRoute(request, env, shared, auth) {
+  if (!ownerCredential(auth)) {
+    return v1Json({ ok: false, error: "owner_only", message: "Only the license owner can read headless usage." }, 403);
+  }
+  const url = new URL(request.url);
+  const month = url.searchParams.get("month") || utcMonthKey();
+  try {
+    const report = await readHeadlessUsageReport(shared.db, { month, licenseId: auth.license_id });
+    return v1Json({ ok: true, report });
+  } catch (e) {
+    return v1Json({ ok: false, error: "temporarily_unavailable", message: "temporarily unavailable" }, 503);
+  }
 }
 
 async function ownerTaskCountsRoute(request, env, auth) {
@@ -984,11 +1025,15 @@ async function handleMcp(request, env, execCtx, shared, auth, loadLicense) {
       version,
       elapsedMs: 0,
     });
+    const headlessRefusal = /^headless_ai_/.test(String(payload.error || ""));
+    const httpStatus = (headlessRefusal && result.status >= 400)
+      ? result.status
+      : (result.status >= 500 ? result.status : 200);
     return rpc(message.id, {
       content: [{ type: "text", text }],
-      data: payload.data || {},
+      data: payload.ok ? (payload.data || {}) : { error: payload.error || null, message: payload.message || payload.text || "" },
       isError: !payload.ok,
-    }, null, result.status >= 500 ? result.status : 200);
+    }, null, httpStatus);
   }
   return rpc(message.id, null, { code: -32601, message: "Method not found" });
 }

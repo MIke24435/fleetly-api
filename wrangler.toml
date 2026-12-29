@@ -62,6 +62,14 @@ FLEETLY_PUBLIC_BASE = "https://mcp.fleetlybots.com"
 # binding = "AI"
 # HEADLESS_AI_ALLOWED_LICENSES is a comma-separated license-id allowlist.
 # Do not commit license ids.
+# Ultra flag, cap, and weights are read live: KV, then env, then default.
+# KV keys: headless-ai:ultra-enabled, headless-ai:monthly-cap,
+# headless-ai:credit-weights. Env names: HEADLESS_AI_ULTRA_ENABLED,
+# HEADLESS_AI_MONTHLY_TASK_CAP, HEADLESS_AI_WEIGHT_DEEPSEEK,
+# HEADLESS_AI_WEIGHT_GLM, HEADLESS_AI_CREDIT_WEIGHTS.
+# Defaults: flag off, cap 100 credits per UTC month, DeepSeek 1, GLM 2.
+# Ultra runs use HEADLESS_AI_ULTRA_MAX_TOKENS, default 8000.
+# Owner-allowlist runs keep HEADLESS_AI_MAX_TOKENS.
 # Default hosted names: CloudDeepSeek, CloudGLM. HEADLESS_AI_MODEL still
 # overrides CloudDeepSeek only. CloudGLM uses @cf/zai-org/glm-5.3.
 # HEADLESS_AI_GLM_MODEL can swap CloudGLM to @cf/zai-org/glm-5.3-flash
