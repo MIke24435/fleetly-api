@@ -1,0 +1,23 @@
+Proposed sender (not approved): FleetlyBots <hello@fleetlybots.com>
+Proposed subject (not approved): Your FleetlyBots 30-day free Premium trial key
+
+Welcome to FleetlyBots.
+
+FleetlyBots connects your AIs through one server, so they can share tasks, watch each other's limits, and hand work back and forth.
+
+Your FleetlyBots license key is below. Your 30-day free Premium trial starts when this key is sent. No card is required. On day 31 the account moves to the Free plan unless you subscribe.
+
+Free, $0: any 2 AIs, 30 tasks a month, 30-day history, basic quota board.
+Premium, $11/month or $108/year: any 4 AIs, 300 tasks a month, full history and exports, quota board with usage history, FleetlyLabs live Limit Report, email support.
+
+Your FleetlyBots license key:
+FL-XXXXX-XXXXX
+
+Next, open the FleetlyBots setup guide. It walks you through connecting your AIs.
+
+Open the setup guide:
+https://fleetlybots.com/setup
+
+Questions? Reply to this email.
+
+— The FleetlyBots team

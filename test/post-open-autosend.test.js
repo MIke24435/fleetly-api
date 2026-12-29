@@ -552,7 +552,8 @@ describe("post-open trial auto-send", () => {
     ))[0];
     assert.equal(claim.trial_started_at, firstAt);
     assert.equal(claim.sent_at, null);
-    assert.match(first[0].body, /2027-02-01/);
+    assert.equal(claim.trial_ends_at, "2027-02-01T23:50:00.000Z");
+    assert.equal(/2027-02-01/.test(first[0].body), false);
     await shared.db.run(
       `UPDATE trial_key_send_claims SET claimed_at = ? WHERE license_key_hash = ?`,
       [new Date(Date.parse(firstAt) - TRIAL_SEND_CLAIM_STALE_MS - 1000).toISOString(), hash],
@@ -658,8 +659,8 @@ describe("post-open trial auto-send", () => {
     assert.equal(retryMail.length, 1);
     assert.notEqual(idempotencyOf(retryMail[0]), idempotencyOf(first[0]));
     assert.match(idempotencyOf(retryMail[0]), /-s2$/);
-    assert.notEqual(retryMail[0].body, first[0].body);
-    assert.match(retryMail[0].body, /2027-02-03/);
+    assert.equal(retryMail[0].body, first[0].body);
+    assert.equal(/2027-02-03/.test(retryMail[0].body), false);
     const started = await licenseFor(env, "late-retry@example.com");
     assert.equal(started.stored.trial_started_at, later);
     assert.equal(started.stored.key_sent_at, later);

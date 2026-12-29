@@ -53,6 +53,8 @@ import {
 } from "./updates.js";
 
 import { SETUP_MAP_BYTES, SETUP_MAP_URL } from "./setup-map-bytes.js";
+import { TRIAL_KEY_EMAIL_LOGO_BYTES, TRIAL_KEY_EMAIL_LOGO_PATH } from "./email-lockup-bytes.js";
+import { trialKeyEmail } from "./trial-key-email.js";
 import {
   CLAIM_LEASE_MS,
   STUCK_SENDING_MS,
@@ -86,7 +88,6 @@ import {
   billingSnapshot,
   downgradeToFree,
   dueTrialNotices,
-  effectiveTier,
   isLegacyRecord,
   isTierBilling,
   noticeSentMap,
@@ -3806,25 +3807,6 @@ async function readSignupBody(request) {
   return await request.json();
 }
 
-function signupLiveTrial(record) {
-  if (!record || isLegacyRecord(record)) return false;
-  if (String(record.plan_status || "").toLowerCase() !== "trialing") return false;
-  const ends = Date.parse(record.trial_ends_at || "");
-  return Number.isFinite(ends) && Date.now() < ends;
-}
-
-function signupPlanLabel(record) {
-  if (isLegacyRecord(record)) {
-    const named = String(record.plan || record.plan_tier || record.legacy_plan || "Fleetly").trim();
-    return named ? named.charAt(0).toUpperCase() + named.slice(1) : "Fleetly";
-  }
-  const tier = effectiveTier(record, new Date());
-  if (tier === "ultra") return "Ultra";
-  if (tier === "premium") return "Premium";
-  if (tier === "free") return "Free";
-  return tier ? String(tier).charAt(0).toUpperCase() + String(tier).slice(1) : "Fleetly";
-}
-
 function trialKeyIdempotencyKey(licenseId, version, series) {
   const id = String(licenseId || "").trim();
   const issued = Number(version);
@@ -3847,21 +3829,10 @@ async function trialKeySendIdentity(shared, key) {
 }
 
 async function sendTrialEmail(env, email, key, record, created, idempotencyKey) {
+  void record;
+  void created;
   if (!env || !env.RESEND_API_KEY || !email) return { sent: false, reason: "no_api_key_or_email", rejected: true };
-  const base = ((env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com").replace(/\/$/, "");
-  const safeKey = escapeHtml(key);
-  const liveTrial = created || signupLiveTrial(record);
-  const ends = liveTrial ? escapeHtml(String(record.trial_ends_at || "").slice(0, 10)) : "";
-  const detail = liveTrial
-    ? "Your 30-day Premium trial starts now, when this key is sent. No card. It runs until " + ends
-      + ". On day 31 the account becomes Free unless you subscribe. Tasks already filed stay put, and this key keeps working."
-    : "Your FleetlyBots plan is " + escapeHtml(signupPlanLabel(record))
-      + ". This key keeps working, and tasks already filed stay put.";
-  const html = "<p>Your FleetlyBots license key is <strong>" + safeKey + "</strong>.</p>"
-    + "<p>" + detail + "</p>"
-    + "<p>Connect an AI with <code>Authorization: Bearer " + safeKey + "</code> at "
-    + escapeHtml(base + "/mcp") + ".</p>"
-    + "<p><a href=\"https://fleetlybots.com/#pricing\">Premium and Ultra plans</a></p>";
+  const mail = trialKeyEmail(key, env);
   try {
     const headers = {
       "Authorization": "Bearer " + env.RESEND_API_KEY,
@@ -3872,10 +3843,11 @@ async function sendTrialEmail(env, email, key, record, created, idempotencyKey) 
       method: "POST",
       headers,
       body: JSON.stringify({
-        from: "FleetlyBots <hello@fleetlybots.com>",
+        from: mail.from,
         to: [email],
-        subject: created ? "Your FleetlyBots Premium trial key" : "Your FleetlyBots key",
-        html,
+        subject: mail.subject,
+        html: mail.html,
+        text: mail.text,
       }),
     });
     if (!res || typeof res.status !== "number") {
@@ -4731,6 +4703,15 @@ export default {
       });
     }
 
+    if (request.method === "GET" && path === TRIAL_KEY_EMAIL_LOGO_PATH) {
+      return new Response(TRIAL_KEY_EMAIL_LOGO_BYTES, {
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=31536000, immutable",
+        },
+      });
+    }
+
     if (path === "/api/health" || path === "/") {
       return json({ ok: true, service: "fleetly-api" });
     }
@@ -4948,4 +4929,4 @@ export { LicenseSilo };
 // ("Incorrect type for map entry ... not of type 'function or
 // ExportedHandler'"). The string constants the tests need live in their
 // source modules (updates.js, setup-map-bytes.js) instead.
-export { newPurchaseLicenseEmail, runTrialMaintenance, sendHeldTrialKeys };
+export { newPurchaseLicenseEmail, runTrialMaintenance, sendHeldTrialKeys, trialKeyEmail };
