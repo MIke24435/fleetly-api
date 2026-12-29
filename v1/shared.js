@@ -6,7 +6,7 @@ import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 12;
+export const SHARED_VERSION = 13;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -194,6 +194,20 @@ export async function migrateShared(db, auditKey) {
       series INTEGER NOT NULL DEFAULT 1,
       lock_held INTEGER NOT NULL DEFAULT 1
     )`,
+    // Preview QA outbox. Harmless and unused unless PREVIEW_TEST_HOOKS is on
+    // in a non-production FLEETLY_ENV. Production never writes or reads it.
+    `CREATE TABLE IF NOT EXISTS preview_email_outbox (
+      id TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL,
+      to_email TEXT NOT NULL,
+      from_email TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      html TEXT NOT NULL,
+      text TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      license_id TEXT NOT NULL,
+      license_key TEXT NOT NULL
+    )`,
   ];
   for (const statement of statements) await db.run(statement);
   for (const extra of [
@@ -253,6 +267,19 @@ export async function migrateShared(db, auditKey) {
     series INTEGER NOT NULL DEFAULT 1,
     lock_held INTEGER NOT NULL DEFAULT 1
   )`);
+  await db.run(`CREATE TABLE IF NOT EXISTS preview_email_outbox (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    to_email TEXT NOT NULL,
+    from_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    html TEXT NOT NULL,
+    text TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    license_id TEXT NOT NULL,
+    license_key TEXT NOT NULL
+  )`);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_preview_email_outbox_to ON preview_email_outbox(to_email)`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_email ON licenses(email)`);
   await db.run(`DROP INDEX IF EXISTS idx_licenses_canonical_email`);
   await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_licenses_canonical_email ON licenses(canonical_email) WHERE canonical_email IS NOT NULL AND canonical_email != ''`);
@@ -929,6 +956,60 @@ export function createShared(db, options) {
         `UPDATE trial_key_send_claims SET sent_at = ? WHERE license_key_hash = ?`,
         [sentAt || new Date().toISOString(), hash],
       );
+    },
+
+    async ensurePreviewEmailOutbox() {
+      await db.run(`CREATE TABLE IF NOT EXISTS preview_email_outbox (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        to_email TEXT NOT NULL,
+        from_email TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        html TEXT NOT NULL,
+        text TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        license_id TEXT NOT NULL,
+        license_key TEXT NOT NULL
+      )`);
+      await db.run(`CREATE INDEX IF NOT EXISTS idx_preview_email_outbox_to ON preview_email_outbox(to_email)`);
+    },
+
+    async insertPreviewEmailOutbox(row) {
+      if (!row || !row.id) return false;
+      await this.ensurePreviewEmailOutbox();
+      await db.run(
+        `INSERT INTO preview_email_outbox (
+          id, created_at, to_email, from_email, subject, html, text,
+          idempotency_key, license_id, license_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          row.created_at,
+          row.to_email,
+          row.from_email,
+          row.subject,
+          row.html,
+          row.text == null ? "" : String(row.text),
+          row.idempotency_key || "",
+          row.license_id || "",
+          row.license_key || "",
+        ],
+      );
+      return true;
+    },
+
+    async listPreviewEmailOutbox() {
+      try {
+        await this.ensurePreviewEmailOutbox();
+        return await db.all(
+          `SELECT id, created_at, to_email, from_email, subject, html, text,
+                  idempotency_key, license_id, license_key
+           FROM preview_email_outbox
+           ORDER BY created_at ASC, id ASC`,
+        );
+      } catch (e) {
+        return [];
+      }
     },
 
     async releaseTrialKeySendClaim(licenseKeyHash) {

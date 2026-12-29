@@ -116,6 +116,16 @@ import {
   trialKeySendGate,
   trialsOpenRecorded,
 } from "./v1/trial-hold.js";
+import {
+  heldTrialMatchesOnlyEmails,
+  parseOnlyEmails,
+  parsePreviewClockOverride,
+  previewFloorNow,
+  previewHookFieldsPresent,
+  previewRecipientAllowed,
+  previewTestHooksActive,
+  warnIfPreviewTestHooksActive,
+} from "./v1/preview-test-hooks.js";
 import { handleOauthRequest, challengeMcpResponse } from "./v1/oauth.js";
 import { handleDashboardRequest } from "./v1/dashboard.js";
 import { sha256Hex, stagingSecretRejected } from "./v1/crypto.js";
@@ -3828,11 +3838,23 @@ async function trialKeySendIdentity(shared, key) {
   return { license_id: row.license_id, version };
 }
 
-async function sendTrialEmail(env, email, key, record, created, idempotencyKey) {
+export function buildTrialKeyEmail(env, email, key, record, created, idempotencyKey) {
   void record;
   void created;
-  if (!env || !env.RESEND_API_KEY || !email) return { sent: false, reason: "no_api_key_or_email", rejected: true };
   const mail = trialKeyEmail(key, env);
+  return {
+    from: mail.from,
+    to: [email],
+    subject: mail.subject,
+    html: mail.html,
+    text: mail.text,
+    idempotency_key: idempotencyKey ? String(idempotencyKey) : "",
+  };
+}
+
+async function sendTrialEmail(env, email, key, record, created, idempotencyKey) {
+  if (!env || !env.RESEND_API_KEY || !email) return { sent: false, reason: "no_api_key_or_email", rejected: true };
+  const payload = buildTrialKeyEmail(env, email, key, record, created, idempotencyKey);
   try {
     const headers = {
       "Authorization": "Bearer " + env.RESEND_API_KEY,
@@ -3843,11 +3865,11 @@ async function sendTrialEmail(env, email, key, record, created, idempotencyKey) 
       method: "POST",
       headers,
       body: JSON.stringify({
-        from: mail.from,
-        to: [email],
-        subject: mail.subject,
-        html: mail.html,
-        text: mail.text,
+        from: payload.from,
+        to: payload.to,
+        subject: payload.subject,
+        html: payload.html,
+        text: payload.text,
       }),
     });
     if (!res || typeof res.status !== "number") {
@@ -4225,6 +4247,11 @@ async function sendOneHeldTrialKey(env, item, now) {
     return { sent: false, skipped: true, reason: "already_sent" };
   }
   const email = String(afterClaim.email || "").trim().toLowerCase();
+  if (previewTestHooksActive(env) && !previewRecipientAllowed(env, email)) {
+    await releaseHeldTrialSendClaim(shared, item.key);
+    await markHeldTrialSendPending(env, item.key, email, "preview_recipient_blocked");
+    return { sent: false, skipped: false, reason: "preview_recipient_blocked" };
+  }
   let identity = null;
   try { identity = await trialKeySendIdentity(shared, item.key); } catch (e) { identity = null; }
   if (!identity) {
@@ -4260,7 +4287,19 @@ async function sendOneHeldTrialKey(env, item, now) {
   preview.trial_started_at = frozen.trial_started_at;
   preview.trial_ends_at = frozen.trial_ends_at;
   preview.key_sent_at = frozen.trial_started_at;
-  const mail = await sendTrialEmail(env, email, item.key, preview, true, idempotencyKey);
+  let mail;
+  if (previewTestHooksActive(env)) {
+    mail = await writePreviewTrialOutbox(env, shared, {
+      email,
+      key: item.key,
+      record: preview,
+      licenseId: identity.license_id,
+      idempotencyKey,
+      now,
+    });
+  } else {
+    mail = await sendTrialEmail(env, email, item.key, preview, true, idempotencyKey);
+  }
   if (!mail.sent) {
     if (mail.reason === "resend_409") {
       console.log(JSON.stringify({
@@ -4320,9 +4359,41 @@ async function sendOneHeldTrialKey(env, item, now) {
   return { sent: true, skipped: false, record: afterClaim };
 }
 
+async function writePreviewTrialOutbox(env, shared, options) {
+  if (!previewTestHooksActive(env)) {
+    return { sent: false, reason: "preview_test_hooks_inactive" };
+  }
+  if (!shared || typeof shared.insertPreviewEmailOutbox !== "function") {
+    return { sent: false, reason: "preview_outbox_unavailable" };
+  }
+  const email = options && options.email;
+  const key = options && options.key;
+  const record = options && options.record;
+  const payload = buildTrialKeyEmail(env, email, key, record, true, options && options.idempotencyKey);
+  const createdAt = (options && options.now instanceof Date ? options.now : new Date()).toISOString();
+  try {
+    const wrote = await shared.insertPreviewEmailOutbox({
+      id: crypto.randomUUID(),
+      created_at: createdAt,
+      to_email: email,
+      from_email: payload.from,
+      subject: payload.subject,
+      html: payload.html,
+      text: payload.text,
+      idempotency_key: payload.idempotency_key,
+      license_id: options && options.licenseId || "",
+      license_key: key,
+    });
+    if (!wrote) return { sent: false, reason: "preview_outbox_failed" };
+    return { sent: true };
+  } catch (e) {
+    return { sent: false, reason: "preview_outbox_failed" };
+  }
+}
+
 async function maybeAutoSendNewTrial(env, options) {
   const now = options && options.now instanceof Date ? options.now : trialClock(env);
-  const gate = await postOpenAutosendGate(env, now);
+  const gate = await postOpenAutosendGate(env, previewFloorNow(env, now));
   if (!gate.ok) return { sent: false, reason: gate.reason };
   const key = options && options.key;
   if (!key) return { sent: false, reason: "missing_key" };
@@ -4344,8 +4415,13 @@ async function listHeldTrialKeys(env) {
 async function sendHeldTrialKeys(env, options) {
   const now = options && options.now instanceof Date ? options.now : new Date(options && options.now || Date.now());
   const dryRun = !options || options.dryRun !== false;
-  const gate = await trialKeySendGate(env, now);
-  const held = env && env.LICENSES ? await listHeldTrialKeys(env) : [];
+  const floorNow = previewFloorNow(env, now, options && options.clockOverride);
+  const gate = await trialKeySendGate(env, floorNow);
+  let held = env && env.LICENSES ? await listHeldTrialKeys(env) : [];
+  const onlyCanonical = options && Array.isArray(options.onlyCanonical) ? options.onlyCanonical : null;
+  if (onlyCanonical && onlyCanonical.length) {
+    held = held.filter(item => heldTrialMatchesOnlyEmails(item.record, onlyCanonical));
+  }
   if (!gate.ok) {
     return {
       ok: false,
@@ -4418,12 +4494,65 @@ async function handleSendTrialKeys(request, env) {
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const dryRun = body.dry_run !== false;
-  const result = await sendHeldTrialKeys(env, { dryRun, now: trialClock(env) });
+  if (!previewTestHooksActive(env) && previewHookFieldsPresent(body)) {
+    return done(json({ ok: false, error: "preview_test_hooks_inactive" }, 400));
+  }
+  const sendOptions = { dryRun, now: trialClock(env) };
+  if (previewTestHooksActive(env)) {
+    if (previewHookFieldsPresent(body) && Object.prototype.hasOwnProperty.call(body, "preview_clock_override")) {
+      if (!parsePreviewClockOverride(body.preview_clock_override)) {
+        return done(json({ ok: false, error: "preview_clock_override_invalid" }, 400));
+      }
+      sendOptions.clockOverride = body.preview_clock_override;
+    }
+    const parsedOnly = parseOnlyEmails(body);
+    if (!parsedOnly.ok) {
+      return done(json({ ok: false, error: parsedOnly.error }, 400));
+    }
+    if (parsedOnly.emails) sendOptions.onlyCanonical = parsedOnly.emails;
+  }
+  const result = await sendHeldTrialKeys(env, sendOptions);
   const blob = JSON.stringify(result);
   if (/\bFL-[A-Z0-9]{5}-[A-Z0-9]{5}\b/.test(blob)) {
     return done(json({ ok: false, error: "redaction_failed" }, 500));
   }
   return done(json(result, result.blocked ? 409 : 200));
+}
+
+async function handlePreviewOutbox(request, env) {
+  const gate = await requireNamedAdmin(request, env);
+  if (gate.denied) return gate.denied;
+  const done = (response) => finishAdmin(request, env, gate.operator, "legacy.preview-outbox", response);
+  if (!previewTestHooksActive(env)) return done(json({ ok: false, error: "not_found" }, 404));
+  const shared = await trialSendStore(env);
+  if (!shared || typeof shared.listPreviewEmailOutbox !== "function") {
+    return done(json({ ok: false, error: "unavailable", retry: true }, 503));
+  }
+  const url = new URL(request.url);
+  const requested = String(url.searchParams.get("email") || "").trim().toLowerCase();
+  const requestedCanonical = requested ? canonicalizeEmail(requested) : "";
+  const rows = await shared.listPreviewEmailOutbox();
+  const records = [];
+  for (const row of rows) {
+    const to = String(row.to_email || "").trim().toLowerCase();
+    if (requested) {
+      const toCanonical = canonicalizeEmail(to);
+      if (to !== requested && toCanonical !== requestedCanonical) continue;
+    }
+    records.push({
+      id: row.id,
+      created_at: row.created_at,
+      to: row.to_email,
+      from: row.from_email,
+      subject: row.subject,
+      html: row.html,
+      text: row.text,
+      idempotency_key: row.idempotency_key,
+      license_id: row.license_id,
+      license_key: row.license_key,
+    });
+  }
+  return done(json({ ok: true, records }));
 }
 
 async function handleTrialRelease(request, env) {
@@ -4469,8 +4598,9 @@ async function handleTrialRelease(request, env) {
     return done(json({ ok: false, error: "method" }, 405));
   }
   const now = trialClock(env);
-  const snapshot = await trialKeySendGate(env, now);
-  const autosend = await postOpenAutosendGate(env, now);
+  const floorNow = previewFloorNow(env, now);
+  const snapshot = await trialKeySendGate(env, floorNow);
+  const autosend = await postOpenAutosendGate(env, floorNow);
   return done(json({
     ok: true,
     hands_free_polling: snapshot.hands_free_polling,
@@ -4672,6 +4802,7 @@ export default {
   async fetch(request, env, ctx) {
     env = withLicenseSilo(env, ctx);
     warnIfAuditDigestUnset(env);
+    warnIfPreviewTestHooksActive(env);
     if (stagingSecretRejected(env)) {
       return json({ ok: false, error: "qa_secret_rejected" }, 503);
     }
@@ -4733,6 +4864,12 @@ export default {
     if (path === "/api/admin/send-trial-keys") {
       if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
       return handleSendTrialKeys(request, env);
+    }
+
+    if (path === "/api/admin/preview-outbox") {
+      if (!previewTestHooksActive(env)) return json({ ok: false, error: "not_found" }, 404);
+      if (request.method !== "GET") return json({ ok: false, error: "method" }, 405);
+      return handlePreviewOutbox(request, env);
     }
 
     if (path === "/api/admin/trial-release") {
@@ -4886,6 +5023,7 @@ export default {
   async scheduled(event, env, ctx) {
     env = withLicenseSilo(env, ctx);
     warnIfAuditDigestUnset(env);
+    warnIfPreviewTestHooksActive(env);
     if (stagingSecretRejected(env)) {
       console.log(JSON.stringify({ event: "qa_secret_rejected" }));
       return;
