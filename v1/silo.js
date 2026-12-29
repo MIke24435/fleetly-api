@@ -847,6 +847,8 @@ async function queueTask(ctx, args) {
   const now = ctx.now();
   const scheduled = args.next_run_at && String(args.next_run_at) > now;
   const needsApproval = !!args.needs_approval;
+  const recurring = args.recurrence_rule === "daily" || args.recurrence_rule === "weekly";
+  const pastOneTime = args.next_run_at && String(args.next_run_at) <= now && !recurring;
   let status = "inbox";
   if (needsApproval) status = "needs_approval";
   else if (scheduled) status = "scheduled";
@@ -868,7 +870,7 @@ async function queueTask(ctx, args) {
     needs_approval: needsApproval ? 1 : 0,
     approved_at: needsApproval ? null : now,
     recurrence_rule: args.recurrence_rule ? clip(args.recurrence_rule, 40) : null,
-    next_run_at: args.next_run_at || null,
+    next_run_at: pastOneTime && !needsApproval ? null : (args.next_run_at || null),
     est_grok_units_saved: numberOrNull(args.est_grok_units_saved),
     external_ref: args.external_ref ? clip(args.external_ref, 200) : null,
     channel: ctx.license.channel,
@@ -1732,7 +1734,7 @@ async function noteTask(ctx, args) {
   });
   const patch = {};
   let summary = "Noted on task " + task.task_no + ".";
-  if (args.another_round || args.next_round) {
+  if ((args.another_round || args.next_round) && (args.approve || !taskAwaitsApproval(task))) {
     patch.round = Number(task.round || 1) + 1;
     patch.follow_ups = Number(task.follow_ups || 0) + 1;
     patch.status = "inbox";
@@ -1744,13 +1746,13 @@ async function noteTask(ctx, args) {
     const now = ctx.now();
     patch.approved_at = now;
     patch.needs_approval = 0;
-    if (task.status === "needs_approval" && !patch.status) {
+    if (task.status === "needs_approval") {
       const stillScheduled = task.next_run_at && String(task.next_run_at) > now;
       if (stillScheduled) {
-        patch.status = "scheduled";
+        if (!patch.status) patch.status = "scheduled";
       } else {
-        patch.status = "inbox";
-        patch.next_run_at = nextRecurringRunAfter(task, now);
+        if (!patch.status) patch.status = "inbox";
+        if (task.next_run_at) patch.next_run_at = nextRecurringRunAfter(task, now);
       }
     }
     summary = "Approved task " + task.task_no + ".";
@@ -2749,6 +2751,8 @@ export function fireScheduled(sql, taskId, nowIso) {
   const task = rows[0];
   if (!task || !task.next_run_at || task.next_run_at > nowIso) return null;
   if (task.status === "archived" || taskAwaitsApproval(task)) return null;
+  if (task.status === "inbox" || task.status === "working" || task.status === "expired" || task.status === "blocked") return null;
+  if (!task.request && !task.prompt) return null;
   updateRow(sql, "tasks", task.id, {
     status: "inbox",
     next_run_at: null,
@@ -3008,6 +3012,8 @@ async function syncCron(ctx, task) {
     && task.status !== "inbox"
     && task.status !== "working"
     && task.status !== "archived"
+    && task.status !== "expired"
+    && task.status !== "blocked"
     && !taskAwaitsApproval(task);
   await ctx.shared.upsertCron({
     license_id: ctx.license.id,
@@ -3021,13 +3027,47 @@ export async function dropSkippedCron(ctx, taskId) {
   if (!ctx || !ctx.shared || typeof ctx.shared.upsertCron !== "function" || !taskId) return;
   const rows = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId]);
   const task = rows[0];
-  if (task && task.status !== "archived" && !taskAwaitsApproval(task)) return;
+  if (task && task.next_run_at && String(task.next_run_at) > ctx.now()
+    && task.status === "scheduled" && !taskAwaitsApproval(task)
+    && (task.request || task.prompt)) {
+    return;
+  }
   await ctx.shared.upsertCron({
     license_id: ctx.license.id,
     task_id: taskId,
     status: task && task.status || "",
     next_run_at: null,
   });
+}
+
+export async function retireEmptyScheduled(ctx, taskId) {
+  if (!ctx || !taskId) return null;
+  const rows = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId]);
+  const task = rows[0];
+  if (!task) return null;
+  if (task.status === "archived" || taskAwaitsApproval(task)) return task;
+  if (task.request || task.prompt) return task;
+  const now = ctx.now();
+  if (task.status !== "expired" && task.status !== "blocked") {
+    updateRow(ctx.sql, "tasks", task.id, {
+      status: "expired",
+      next_run_at: null,
+      updated_at: now,
+    });
+  } else if (task.next_run_at) {
+    updateRow(ctx.sql, "tasks", task.id, { next_run_at: null, updated_at: now });
+  }
+  const note = "Scheduled task skipped because its content was removed by retention.";
+  await addEntry(ctx, task, "note", note);
+  const noteId = ulid(Date.parse(now));
+  insertRow(ctx.sql, "notes", {
+    id: noteId,
+    task_id: task.id,
+    author: "owner",
+    body_md: await sealText(ctx, "notes:" + noteId + ":body_md", note),
+    created_at: now,
+  });
+  return ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId])[0];
 }
 
 // status 'working' is the claimed state. claimed_by_connection and claimed_at

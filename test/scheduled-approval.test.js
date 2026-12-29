@@ -297,6 +297,122 @@ describe("scheduled task approval", { concurrency: false }, () => {
     assert.equal(sql.all(`SELECT status FROM tasks WHERE task_no = 1`)[0].status, "scheduled");
   });
 
+  it("runs a one-time task created with a past schedule exactly once", async () => {
+    const { env, shared, silos } = await makeEnv();
+    const created = await register(env, KEY_A, "sched-past-create@example.com");
+    const queued = await mcp(env, KEY_A, "tasks", {
+      action: "queue",
+      request: "Already due when created",
+      assigned_ai: "Claude",
+      next_run_at: PAST_A,
+    });
+    assert.equal(queued.isError, false, queued.text);
+    const sql = sqlOf(silos, created.license_id);
+    const row = sql.all(`SELECT status, next_run_at FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(row.status, "inbox");
+    assert.equal(row.next_run_at, null);
+    assert.equal((await shared.db.all(`SELECT * FROM cron_index WHERE license_id = ?`, [created.license_id])).length, 0);
+    await runDueCrons(env);
+    const again = sql.all(`SELECT status, round, next_run_at FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(again.status, "inbox");
+    assert.equal(Number(again.round), 1);
+    assert.equal(again.next_run_at, null);
+    assert.equal(sql.all(`SELECT COUNT(*) AS n FROM tasks`)[0].n, 1);
+    assert.equal((await shared.db.all(`SELECT * FROM cron_index WHERE license_id = ?`, [created.license_id])).length, 0);
+  });
+
+  it("runs an overdue task once when approve and another_round arrive together", async () => {
+    const { env, shared, silos } = await makeEnv();
+    const created = await register(env, KEY_A, "sched-both@example.com");
+    await mcp(env, KEY_A, "tasks", {
+      action: "queue",
+      request: "Approve and rerun",
+      assigned_ai: "Claude",
+      needs_approval: true,
+      next_run_at: FUTURE,
+    });
+    const sql = sqlOf(silos, created.license_id);
+    await markDue(env, sql, created.license_id, 1, PAST_A);
+    await runDueCrons(env);
+    const noted = await mcp(env, KEY_A, "tasks", {
+      action: "note",
+      task_no: 1,
+      body: "Approved and start another round",
+      approve: true,
+      another_round: true,
+    });
+    assert.equal(noted.isError, false, noted.text);
+    const after = sql.all(`SELECT status, round, next_run_at, needs_approval FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(after.status, "inbox");
+    assert.equal(Number(after.round), 2);
+    assert.equal(after.next_run_at, null);
+    assert.equal(Number(after.needs_approval), 0);
+    await runDueCrons(env);
+    const again = sql.all(`SELECT status, round, next_run_at FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(again.status, "inbox");
+    assert.equal(Number(again.round), 2);
+    assert.equal(again.next_run_at, null);
+    assert.equal(sql.all(`SELECT COUNT(*) AS n FROM tasks WHERE status = 'inbox'`)[0].n, 1);
+    assert.equal((await shared.db.all(`SELECT * FROM cron_index WHERE license_id = ?`, [created.license_id])).length, 0);
+  });
+
+  it("expires an approved due task whose content was removed by retention", async () => {
+    const { env, shared, silos } = await makeEnv();
+    const created = await register(env, KEY_A, "sched-retain@example.com");
+    await mcp(env, KEY_A, "tasks", {
+      action: "queue",
+      request: "Will be wiped",
+      assigned_ai: "Claude",
+      next_run_at: FUTURE,
+    });
+    const sql = sqlOf(silos, created.license_id);
+    await markDue(env, sql, created.license_id, 1, PAST_A);
+    sql.run(`UPDATE tasks SET request = NULL, prompt = NULL WHERE task_no = 1`);
+    await runDueCrons(env);
+    const row = sql.all(`SELECT status, request, prompt, next_run_at FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(row.status, "expired");
+    assert.equal(row.request, null);
+    assert.equal(row.prompt, null);
+    assert.equal(row.next_run_at, null);
+    assert.equal((await shared.db.all(`SELECT * FROM cron_index WHERE license_id = ?`, [created.license_id])).length, 0);
+    const got = await mcp(env, KEY_A, "tasks", { action: "get", task_no: 1 });
+    assert.equal(got.isError, false, got.text);
+    assert.match(got.text, /content was removed by retention/);
+    await runDueCrons(env);
+    assert.equal(sql.all(`SELECT status FROM tasks WHERE task_no = 1`)[0].status, "expired");
+    assert.equal(sql.all(`SELECT COUNT(*) AS n FROM tasks WHERE status = 'inbox'`)[0].n, 0);
+  });
+
+  it("does not move an unapproved task to the inbox on another_round alone", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY_A, "sched-round@example.com");
+    await mcp(env, KEY_A, "fleet", { action: "onboard", vendor: "Claude", plan: "pro" });
+    const minted = await mcp(env, KEY_A, "fleet", { action: "ping_url", vendor: "Claude" });
+    const token = pingUrlFrom(minted.text);
+    assert.ok(token, minted.text);
+    assert.equal((await getPing(env, token)).text, "{\"open\":0}");
+    await mcp(env, KEY_A, "tasks", {
+      action: "queue",
+      request: "Still needs approval",
+      assigned_ai: "Claude",
+      needs_approval: true,
+    });
+    const noted = await mcp(env, KEY_A, "tasks", {
+      action: "note",
+      task_no: 1,
+      body: "Please start another round",
+      another_round: true,
+    });
+    assert.equal(noted.isError, false, noted.text);
+    const sql = sqlOf(silos, created.license_id);
+    const row = sql.all(`SELECT status, needs_approval, approved_at, round FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(row.status, "needs_approval");
+    assert.equal(Number(row.needs_approval), 1);
+    assert.equal(row.approved_at, null);
+    assert.equal(Number(row.round), 1);
+    assert.equal((await getPing(env, token)).text, "{\"open\":0}");
+  });
+
   it("does not let an owner edit queue an unapproved scheduled task for headless", async () => {
     const { env, silos } = await makeEnv();
     const created = await register(env, KEY_A, "sched-headless@example.com");
