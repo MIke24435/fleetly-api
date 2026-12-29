@@ -21,6 +21,7 @@ import {
   rememberLicense,
   storedLicense,
   fireScheduled,
+  dropSkippedCron,
   persistSideEffects,
   runLicenseHeadlessAlarm,
   shredSilo,
@@ -367,6 +368,8 @@ export class LicenseSilo {
               vendor: task.assigned_ai || "",
             },
           });
+        } else {
+          await dropSkippedCron(ctx, body.task_id);
         }
         return siloJson({ ok: true, fired: !!task });
       }

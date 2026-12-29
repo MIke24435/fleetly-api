@@ -1741,9 +1741,18 @@ async function noteTask(ctx, args) {
     summary = "Noted on task " + task.task_no + " and started round " + patch.round + ".";
   }
   if (args.approve) {
-    patch.approved_at = ctx.now();
+    const now = ctx.now();
+    patch.approved_at = now;
     patch.needs_approval = 0;
-    if (task.status === "needs_approval" && !patch.status) patch.status = "inbox";
+    if (task.status === "needs_approval" && !patch.status) {
+      const stillScheduled = task.next_run_at && String(task.next_run_at) > now;
+      if (stillScheduled) {
+        patch.status = "scheduled";
+      } else {
+        patch.status = "inbox";
+        patch.next_run_at = nextRecurringRunAfter(task, now);
+      }
+    }
     summary = "Approved task " + task.task_no + ".";
   }
   if (Object.keys(patch).length) updateRow(ctx.sql, "tasks", task.id, patch);
@@ -2731,10 +2740,15 @@ function health(ctx) {
   });
 }
 
+export function taskAwaitsApproval(task) {
+  return !!(task && (task.status === "needs_approval" || (task.needs_approval && !task.approved_at)));
+}
+
 export function fireScheduled(sql, taskId, nowIso) {
   const rows = sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId]);
   const task = rows[0];
   if (!task || !task.next_run_at || task.next_run_at > nowIso) return null;
+  if (task.status === "archived" || taskAwaitsApproval(task)) return null;
   updateRow(sql, "tasks", task.id, {
     status: "inbox",
     next_run_at: null,
@@ -2990,12 +3004,29 @@ function markDeliveredResults(ctx, ids) {
 }
 
 async function syncCron(ctx, task) {
-  const due = task.next_run_at && task.status !== "inbox" && task.status !== "working" && task.status !== "archived";
+  const due = task.next_run_at
+    && task.status !== "inbox"
+    && task.status !== "working"
+    && task.status !== "archived"
+    && !taskAwaitsApproval(task);
   await ctx.shared.upsertCron({
     license_id: ctx.license.id,
     task_id: task.id,
     status: task.status,
     next_run_at: due ? task.next_run_at : null,
+  });
+}
+
+export async function dropSkippedCron(ctx, taskId) {
+  if (!ctx || !ctx.shared || typeof ctx.shared.upsertCron !== "function" || !taskId) return;
+  const rows = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId]);
+  const task = rows[0];
+  if (task && task.status !== "archived" && !taskAwaitsApproval(task)) return;
+  await ctx.shared.upsertCron({
+    license_id: ctx.license.id,
+    task_id: taskId,
+    status: task && task.status || "",
+    next_run_at: null,
   });
 }
 
@@ -4223,6 +4254,19 @@ function addDaysIso(iso, days) {
   if (Number.isNaN(date.getTime())) return null;
   date.setUTCDate(date.getUTCDate() + days);
   return date.toISOString();
+}
+
+function nextRecurringRunAfter(task, nowIso) {
+  const rule = task && task.recurrence_rule;
+  if (rule !== "daily" && rule !== "weekly") return null;
+  const days = rule === "weekly" ? 7 : 1;
+  const start = Date.parse(task.next_run_at || "");
+  const now = Date.parse(nowIso);
+  if (!Number.isFinite(start) || !Number.isFinite(now)) return addDaysIso(nowIso, days);
+  if (start > now) return task.next_run_at;
+  const step = days * 24 * 60 * 60 * 1000;
+  const jumps = Math.floor((now - start) / step) + 1;
+  return new Date(start + jumps * step).toISOString();
 }
 
 function decodeB64(value) {

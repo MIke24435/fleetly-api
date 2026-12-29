@@ -293,6 +293,7 @@ export async function maybeEnqueueHeadless(ctx, task) {
   const licenseId = ctx.license && ctx.license.id;
   if (!isHeadlessAllowed(env, licenseId)) return false;
   if (task.status !== "inbox" && task.status !== "working") return false;
+  if (task.status === "archived" || (task.needs_approval && !task.approved_at)) return false;
   if (!hasHeadlessTable(ctx)) return false;
 
   const wantedModel = modelForHeadlessAssignee(env, task.assigned_ai);
