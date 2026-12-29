@@ -264,7 +264,7 @@ describe("post-open trial auto-send", () => {
     assert.equal(idempotencyOf(failed[0]), idempotencyOf(sent[0]));
     const started = await licenseFor(env, "mail-fail@example.com");
     assert.equal(started.stored.plan_status, "trialing");
-    assert.equal(started.stored.key_sent_at, AFTER_OPEN);
+    assert.equal(started.stored.key_sent_at, "2027-01-02T17:20:00.000Z");
     assert.equal(await env.LICENSES.get("license-email-pending:" + held.key), null);
   });
 
@@ -460,7 +460,7 @@ describe("post-open trial auto-send", () => {
       assert.deepEqual(created.body, HELD);
       assert.equal(first.length, 1);
       const firstKey = idempotencyOf(first[0]);
-      assert.match(firstKey, /^trial-key-[A-Za-z0-9_-]+-v[0-9]+$/);
+      assert.match(firstKey, /^trial-key-[A-Za-z0-9_-]+-v[0-9]+-s[0-9]+$/);
       const row = await licenseFor(env, "idem-net@example.com");
       assert.equal(firstKey.includes(row.key), false);
       assert.equal(first[0].body.includes(row.key), true);
@@ -505,11 +505,14 @@ describe("post-open trial auto-send", () => {
     assert.deepEqual(created.body, HELD);
     const row = await licenseFor(env, "idem-4xx@example.com");
     const hash = await sha256Hex(row.key);
-    const claim = await shared.db.all(
-      `SELECT license_key_hash FROM trial_key_send_claims WHERE license_key_hash = ?`,
+    const claim = (await shared.db.all(
+      `SELECT lock_held, trial_started_at, series FROM trial_key_send_claims WHERE license_key_hash = ?`,
       [hash],
-    );
-    assert.equal(claim.length, 0);
+    ))[0];
+    assert.equal(!!claim, true);
+    assert.equal(Number(claim.lock_held), 0);
+    assert.equal(typeof claim.trial_started_at, "string");
+    assert.equal(Number(claim.series), 1);
     assert.equal(row.stored.plan_status, "held");
   });
 
@@ -563,8 +566,9 @@ describe("post-open trial auto-send", () => {
     assert.equal(idempotencyOf(retryMail[0]), idempotencyOf(first[0]));
     assert.equal(retryMail[0].body, first[0].body);
     const started = await licenseFor(env, "midnight@example.com");
-    assert.equal(started.stored.trial_started_at, firstAt);
-    assert.equal(started.stored.trial_ends_at, claim.trial_ends_at);
+    assert.equal(started.stored.trial_started_at, "2027-01-03T00:10:00.000Z");
+    assert.equal(started.stored.key_sent_at, "2027-01-03T00:10:00.000Z");
+    assert.equal(Date.parse(started.stored.trial_ends_at) - Date.parse(started.stored.trial_started_at), TRIAL_MS);
   });
 
   it("keeps the send claim after a Resend 409", async () => {
@@ -628,5 +632,107 @@ describe("post-open trial auto-send", () => {
     ))[0];
     assert.equal(!!claim, true);
     assert.equal(claim.sent_at, null);
+  });
+
+  it("starts a new send series after 48 hours with a fresh 30-day trial", async () => {
+    const { env, shared } = await makeEnv();
+    const first = mockMail(env, "network");
+    const firstAt = "2027-01-02T17:00:00.000Z";
+    env.__trialNow = firstAt;
+    env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    await signup(env, "late-retry@example.com");
+    assert.equal(first.length, 1);
+    const row = await licenseFor(env, "late-retry@example.com");
+    const hash = await sha256Hex(row.key);
+    await shared.db.run(
+      `UPDATE trial_key_send_claims SET claimed_at = ?, lock_held = 0 WHERE license_key_hash = ?`,
+      [firstAt, hash],
+    );
+
+    const later = "2027-01-04T17:00:00.000Z";
+    const retryMail = mockMail(env, 200);
+    const retry = await sendHeldTrialKeys(env, { now: new Date(later), dryRun: false });
+    assert.equal(retry.sent, 1);
+    assert.equal(retryMail.length, 1);
+    assert.notEqual(idempotencyOf(retryMail[0]), idempotencyOf(first[0]));
+    assert.match(idempotencyOf(retryMail[0]), /-s2$/);
+    assert.notEqual(retryMail[0].body, first[0].body);
+    assert.match(retryMail[0].body, /2027-02-03/);
+    const started = await licenseFor(env, "late-retry@example.com");
+    assert.equal(started.stored.trial_started_at, later);
+    assert.equal(started.stored.key_sent_at, later);
+    assert.equal(Date.parse(started.stored.trial_ends_at) - Date.parse(started.stored.trial_started_at), TRIAL_MS);
+    const claim = (await shared.db.all(
+      `SELECT series, first_attempt_at FROM trial_key_send_claims WHERE license_key_hash = ?`,
+      [hash],
+    ))[0];
+    assert.equal(Number(claim.series), 2);
+    assert.equal(claim.first_attempt_at, later);
+  });
+
+  it("reuses the same payload and Idempotency-Key on a retry within 23 hours", async () => {
+    const { env, shared } = await makeEnv();
+    const first = mockMail(env, "network");
+    env.__trialNow = AFTER_OPEN;
+    env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    await signup(env, "within-window@example.com");
+    const row = await licenseFor(env, "within-window@example.com");
+    const hash = await sha256Hex(row.key);
+    await shared.db.run(
+      `UPDATE trial_key_send_claims SET claimed_at = ? WHERE license_key_hash = ?`,
+      [new Date(Date.parse(AFTER_OPEN) - TRIAL_SEND_CLAIM_STALE_MS - 1000).toISOString(), hash],
+    );
+    const retryAt = "2027-01-03T15:00:00.000Z";
+    const retryMail = mockMail(env, 200);
+    const retry = await sendHeldTrialKeys(env, { now: new Date(retryAt), dryRun: false });
+    assert.equal(retry.sent, 1);
+    assert.equal(idempotencyOf(retryMail[0]), idempotencyOf(first[0]));
+    assert.equal(retryMail[0].body, first[0].body);
+    const started = await licenseFor(env, "within-window@example.com");
+    assert.equal(started.stored.key_sent_at, retryAt);
+    assert.equal(started.stored.trial_started_at, retryAt);
+  });
+
+  it("keeps the frozen series after an ambiguous send and a later 429", async () => {
+    const { env, shared } = await makeEnv();
+    const first = mockMail(env, "network");
+    env.__trialNow = AFTER_OPEN;
+    env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    await signup(env, "ambig-429@example.com");
+    const row = await licenseFor(env, "ambig-429@example.com");
+    const hash = await sha256Hex(row.key);
+    await shared.db.run(
+      `UPDATE trial_key_send_claims SET claimed_at = ? WHERE license_key_hash = ?`,
+      [new Date(Date.parse(AFTER_OPEN) - TRIAL_SEND_CLAIM_STALE_MS - 1000).toISOString(), hash],
+    );
+
+    const limited = mockMail(env, 429);
+    const limitedSend = await sendHeldTrialKeys(env, { now: new Date("2027-01-02T17:20:00.000Z"), dryRun: false });
+    assert.equal(limitedSend.sent, 0);
+    assert.equal(limited.length, 1);
+    assert.equal(idempotencyOf(limited[0]), idempotencyOf(first[0]));
+    assert.equal(limited[0].body, first[0].body);
+    const after429 = (await shared.db.all(
+      `SELECT lock_held, series, trial_started_at, sent_at FROM trial_key_send_claims WHERE license_key_hash = ?`,
+      [hash],
+    ))[0];
+    assert.equal(Number(after429.lock_held), 0);
+    assert.equal(Number(after429.series), 1);
+    assert.equal(after429.trial_started_at, AFTER_OPEN);
+    assert.equal(after429.sent_at, null);
+
+    const retryMail = mockMail(env, 200);
+    const retry = await sendHeldTrialKeys(env, { now: new Date("2027-01-02T17:25:00.000Z"), dryRun: false });
+    assert.equal(retry.sent, 1);
+    assert.equal(idempotencyOf(retryMail[0]), idempotencyOf(first[0]));
+    assert.equal(retryMail[0].body, first[0].body);
+    const started = await licenseFor(env, "ambig-429@example.com");
+    assert.equal(started.stored.key_sent_at, "2027-01-02T17:25:00.000Z");
   });
 });

@@ -6,7 +6,7 @@ import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 11;
+export const SHARED_VERSION = 12;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -190,7 +190,9 @@ export async function migrateShared(db, auditKey) {
       sent_at TEXT,
       first_attempt_at TEXT,
       trial_started_at TEXT,
-      trial_ends_at TEXT
+      trial_ends_at TEXT,
+      series INTEGER NOT NULL DEFAULT 1,
+      lock_held INTEGER NOT NULL DEFAULT 1
     )`,
   ];
   for (const statement of statements) await db.run(statement);
@@ -225,6 +227,8 @@ export async function migrateShared(db, auditKey) {
     `ALTER TABLE trial_key_send_claims ADD COLUMN first_attempt_at TEXT`,
     `ALTER TABLE trial_key_send_claims ADD COLUMN trial_started_at TEXT`,
     `ALTER TABLE trial_key_send_claims ADD COLUMN trial_ends_at TEXT`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN series INTEGER NOT NULL DEFAULT 1`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN lock_held INTEGER NOT NULL DEFAULT 1`,
   ]) {
     try {
       await db.run(extra);
@@ -245,7 +249,9 @@ export async function migrateShared(db, auditKey) {
     sent_at TEXT,
     first_attempt_at TEXT,
     trial_started_at TEXT,
-    trial_ends_at TEXT
+    trial_ends_at TEXT,
+    series INTEGER NOT NULL DEFAULT 1,
+    lock_held INTEGER NOT NULL DEFAULT 1
   )`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_email ON licenses(email)`);
   await db.run(`DROP INDEX IF EXISTS idx_licenses_canonical_email`);
@@ -855,32 +861,43 @@ export function createShared(db, options) {
       const at = claimedAt || new Date().toISOString();
       const inserted = await db.run(
         `INSERT OR IGNORE INTO trial_key_send_claims
-           (license_key_hash, claimed_at, sent_at, first_attempt_at, trial_started_at, trial_ends_at)
-         VALUES (?, ?, NULL, ?, NULL, NULL)`,
+           (license_key_hash, claimed_at, sent_at, first_attempt_at, trial_started_at, trial_ends_at, series, lock_held)
+         VALUES (?, ?, NULL, ?, NULL, NULL, 1, 1)`,
         [hash, at, at],
       );
       if (Number(inserted && inserted.changes || 0) > 0) return true;
-      if (!staleBefore) return false;
       const taken = await db.run(
         `UPDATE trial_key_send_claims
-         SET claimed_at = ?
-         WHERE license_key_hash = ? AND sent_at IS NULL AND claimed_at < ?`,
-        [at, hash, staleBefore],
+         SET claimed_at = ?, lock_held = 1
+         WHERE license_key_hash = ? AND sent_at IS NULL
+           AND (lock_held = 0 OR claimed_at < ?)`,
+        [at, hash, staleBefore || at],
       );
       return Number(taken && taken.changes || 0) > 0;
     },
 
-    async freezeTrialKeySendPayload(licenseKeyHash, trialStartedAt, trialEndsAt) {
+    async freezeTrialKeySendPayload(licenseKeyHash, trialStartedAt, trialEndsAt, firstAttemptAt, windowMs) {
       const hash = String(licenseKeyHash || "").trim();
       if (!hash || !trialStartedAt || !trialEndsAt) return null;
-      await db.run(
-        `UPDATE trial_key_send_claims
-         SET first_attempt_at = COALESCE(first_attempt_at, claimed_at),
-             trial_started_at = COALESCE(trial_started_at, ?),
-             trial_ends_at = COALESCE(trial_ends_at, ?)
-         WHERE license_key_hash = ? AND sent_at IS NULL`,
-        [trialStartedAt, trialEndsAt, hash],
-      );
+      const current = await this.getTrialKeySendClaim(hash);
+      if (!current || current.sent_at) return current;
+      const started = Date.parse(current.first_attempt_at || current.claimed_at || "");
+      const attempt = Date.parse(firstAttemptAt || trialStartedAt || "");
+      const window = Number(windowMs);
+      const expired = Number.isFinite(started) && Number.isFinite(attempt) && Number.isFinite(window)
+        && (attempt - started) >= window;
+      if (expired || !current.trial_started_at || !current.trial_ends_at) {
+        const nextSeries = expired ? Number(current.series || 1) + 1 : Number(current.series || 1);
+        await db.run(
+          `UPDATE trial_key_send_claims
+           SET first_attempt_at = ?,
+               trial_started_at = ?,
+               trial_ends_at = ?,
+               series = ?
+           WHERE license_key_hash = ? AND sent_at IS NULL`,
+          [firstAttemptAt || trialStartedAt, trialStartedAt, trialEndsAt, nextSeries, hash],
+        );
+      }
       return this.getTrialKeySendClaim(hash);
     },
 
@@ -898,7 +915,7 @@ export function createShared(db, options) {
       const hash = String(licenseKeyHash || "").trim();
       if (!hash) return null;
       const rows = await db.all(
-        `SELECT license_key_hash, claimed_at, sent_at, first_attempt_at, trial_started_at, trial_ends_at
+        `SELECT license_key_hash, claimed_at, sent_at, first_attempt_at, trial_started_at, trial_ends_at, series, lock_held
          FROM trial_key_send_claims WHERE license_key_hash = ?`,
         [hash],
       );
@@ -918,7 +935,8 @@ export function createShared(db, options) {
       const hash = String(licenseKeyHash || "").trim();
       if (!hash) return;
       await db.run(
-        `DELETE FROM trial_key_send_claims
+        `UPDATE trial_key_send_claims
+         SET lock_held = 0
          WHERE license_key_hash = ? AND sent_at IS NULL`,
         [hash],
       );

@@ -11,6 +11,7 @@ export const POST_OPEN_AUTOSEND_KV = "trial-release:post-open-autosend";
 export const TRIALS_OPEN_KV = "trial-release:trials-open";
 export const HELD_PLAN_STATUS = "held";
 export const TRIAL_SEND_CLAIM_STALE_MS = 15 * 60 * 1000;
+export const TRIAL_SEND_IDEMPOTENCY_WINDOW_MS = 23 * 60 * 60 * 1000;
 
 export const SIGNUP_HELD_PUBLIC = {
   ok: true,
