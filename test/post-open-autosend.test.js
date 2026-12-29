@@ -1,0 +1,272 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import worker, { sendHeldTrialKeys } from "../worker.js";
+import { ADMIN_KEY, makeEnv } from "../v1/harness.js";
+import { TRIAL_MS } from "../v1/plans.js";
+import {
+  POST_OPEN_AUTOSEND_KV,
+  TRIALS_OPEN_KV,
+} from "../v1/trial-hold.js";
+
+const HELD = {
+  ok: true,
+  message: "You're signed up for the FleetlyBots Premium trial. We'll email your license key when trials open. The 30 days start when the key is sent.",
+};
+const SENT = {
+  ok: true,
+  message: "You're signed up for the FleetlyBots Premium trial. We emailed your license key. The 30 days start when the key is sent.",
+};
+
+const AFTER_OPEN = "2027-01-02T17:00:00.000Z";
+const BEFORE_FLOOR = "2027-01-01T04:59:59.000Z";
+
+async function signup(env, email, extra) {
+  const headers = Object.assign({
+    "content-type": extra && extra.contentType || "application/json",
+    "cf-connecting-ip": extra && extra.ip || "203.0.113.80",
+  }, extra && extra.headers || {});
+  const res = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/signup", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ email, name: extra && extra.name || "Auto User" }),
+  }), env);
+  return { status: res.status, body: await res.json() };
+}
+
+function mockMail(env, status) {
+  const sent = [];
+  env.RESEND_API_KEY = "re_test";
+  env.fetch = async (url, init) => {
+    sent.push({ url: String(url), body: init && init.body ? String(init.body) : "" });
+    return new Response("{}", { status: status == null ? 200 : status });
+  };
+  return sent;
+}
+
+async function licenseFor(env, email) {
+  const key = await env.LICENSES.get("license-email:" + String(email).trim().toLowerCase());
+  const stored = key ? await env.LICENSES.get("license:" + key, "json") : null;
+  return { key, stored };
+}
+
+async function openTrials(env, now) {
+  await env.LICENSES.put("trial-release:hands-free-polling", "on");
+  return sendHeldTrialKeys(env, { now: new Date(now || AFTER_OPEN), dryRun: false });
+}
+
+describe("post-open trial auto-send", () => {
+  it("keeps the held signup path when the flag is off", async () => {
+    const { env } = await makeEnv();
+    const sent = mockMail(env);
+    env.__trialNow = AFTER_OPEN;
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    const created = await signup(env, "flag-off@example.com");
+    assert.equal(created.status, 200);
+    assert.deepEqual(created.body, HELD);
+    assert.equal(sent.length, 0);
+    const row = await licenseFor(env, "flag-off@example.com");
+    assert.equal(row.stored.plan_status, "held");
+    assert.equal(row.stored.trial_started_at, null);
+    assert.equal(row.stored.key_sent_at, null);
+  });
+
+  it("holds a new signup when the flag is on but trials are not open", async () => {
+    const { env } = await makeEnv();
+    const sent = mockMail(env);
+    env.__trialNow = AFTER_OPEN;
+    env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const created = await signup(env, "not-open@example.com");
+    assert.equal(created.status, 200);
+    assert.deepEqual(created.body, HELD);
+    assert.equal(sent.length, 0);
+    const row = await licenseFor(env, "not-open@example.com");
+    assert.equal(row.stored.plan_status, "held");
+    assert.equal(await env.LICENSES.get(TRIALS_OPEN_KV), null);
+  });
+
+  it("does not open trials from the clock alone", async () => {
+    const { env } = await makeEnv();
+    const sent = mockMail(env);
+    env.__trialNow = AFTER_OPEN;
+    await env.LICENSES.put(POST_OPEN_AUTOSEND_KV, "on");
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const created = await signup(env, "clock-only@example.com");
+    assert.deepEqual(created.body, HELD);
+    assert.equal(sent.length, 0);
+    assert.equal((await licenseFor(env, "clock-only@example.com")).stored.plan_status, "held");
+  });
+
+  it("holds before the January 1 America/New_York floor even if the flag and open state are on", async () => {
+    const { env } = await makeEnv();
+    const sent = mockMail(env);
+    env.__trialNow = BEFORE_FLOOR;
+    env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    const created = await signup(env, "before-floor@example.com");
+    assert.equal(created.status, 200);
+    assert.deepEqual(created.body, HELD);
+    assert.equal(sent.length, 0);
+    const row = await licenseFor(env, "before-floor@example.com");
+    assert.equal(row.stored.plan_status, "held");
+    assert.equal(row.stored.trial_started_at, null);
+  });
+
+  it("sends the key once and starts the trial after the first admin batch", async () => {
+    const { env, shared } = await makeEnv();
+    const sent = mockMail(env);
+    env.__trialNow = AFTER_OPEN;
+    env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    const first = await signup(env, "first-batch@example.com", { ip: "203.0.113.81" });
+    assert.deepEqual(first.body, HELD);
+    assert.equal(sent.length, 0);
+
+    const batch = await openTrials(env, AFTER_OPEN);
+    assert.equal(batch.sent, 1);
+    assert.equal(await env.LICENSES.get(TRIALS_OPEN_KV), "on");
+    assert.equal(sent.length, 1);
+
+    const second = await signup(env, "after-open@example.com", { ip: "203.0.113.82" });
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.body, SENT);
+    assert.equal(JSON.stringify(second.body).includes("FL-"), false);
+    assert.equal(sent.length, 2);
+    assert.match(sent[1].body, /FleetlyBots/);
+    const row = await licenseFor(env, "after-open@example.com");
+    assert.equal(row.stored.plan_status, "trialing");
+    assert.equal(row.stored.trial_started_at, AFTER_OPEN);
+    assert.equal(row.stored.key_sent_at, AFTER_OPEN);
+    assert.equal(Date.parse(row.stored.trial_ends_at) - Date.parse(row.stored.trial_started_at), TRIAL_MS);
+    const d1 = (await shared.db.all(
+      `SELECT plan_status, trial_started_at FROM licenses WHERE email = ?`,
+      ["after-open@example.com"],
+    ))[0];
+    assert.equal(d1.plan_status, "trialing");
+    assert.equal(d1.trial_started_at, AFTER_OPEN);
+    const pending = await env.LICENSES.get("trial-signup:after-open@example.com", "json");
+    assert.equal(pending.key_held, false);
+
+    const opened = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + row.key },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks", arguments: { action: "list" } } }),
+    }), env);
+    assert.equal(opened.status, 200);
+  });
+
+  it("sends one key when the same inbox signs up twice or concurrently", async () => {
+    const sequential = await makeEnv();
+    const sequentialMail = mockMail(sequential.env);
+    sequential.env.__trialNow = AFTER_OPEN;
+    sequential.env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await sequential.env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await sequential.env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    const first = await signup(sequential.env, "once@example.com", { ip: "203.0.113.83" });
+    assert.deepEqual(first.body, SENT);
+    const again = await signup(sequential.env, "once@example.com", { ip: "203.0.113.83" });
+    assert.equal(again.status, 200);
+    assert.deepEqual(again.body, HELD);
+    assert.equal(sequentialMail.length, 1);
+    const keys = [];
+    for (const name of sequential.env.LICENSES.store.keys()) {
+      if (String(name).startsWith("license:")) keys.push(name);
+    }
+    assert.equal(keys.length, 1);
+
+    const raced = await makeEnv();
+    const racedMail = mockMail(raced.env);
+    raced.env.__trialNow = AFTER_OPEN;
+    raced.env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await raced.env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await raced.env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    const pair = await Promise.all([
+      signup(raced.env, "race-auto@example.com", { ip: "203.0.113.84" }),
+      signup(raced.env, "race-auto@example.com", { ip: "203.0.113.84" }),
+      signup(raced.env, "race-auto+again@example.com", { ip: "203.0.113.84" }),
+    ]);
+    assert.equal(pair.every(row => row.status === 200), true);
+    assert.equal(racedMail.length, 1);
+    const racedKeys = [];
+    for (const name of raced.env.LICENSES.store.keys()) {
+      if (String(name).startsWith("license:")) racedKeys.push(name);
+    }
+    assert.equal(racedKeys.length, 1);
+    const stored = await raced.env.LICENSES.get(racedKeys[0], "json");
+    assert.equal(stored.plan_status, "trialing");
+    assert.equal(pair.some(row => row.body.message === SENT.message), true);
+  });
+
+  it("still enforces the signup rate limit when auto-send is on", async () => {
+    const { env } = await makeEnv();
+    mockMail(env);
+    env.__trialNow = AFTER_OPEN;
+    env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    let last;
+    for (let i = 0; i < 5; i++) {
+      last = await signup(env, "limit-auto@example.com", { ip: "198.51.100.19" });
+      assert.equal(last.status, 200);
+    }
+    const blocked = await signup(env, "limit-auto@example.com", { ip: "198.51.100.19" });
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.body.error, "rate_limited");
+  });
+
+  it("leaves the trial held when email fails, then the admin batch sends it", async () => {
+    const { env } = await makeEnv();
+    const failed = mockMail(env, 500);
+    env.__trialNow = AFTER_OPEN;
+    env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    const created = await signup(env, "mail-fail@example.com");
+    assert.equal(created.status, 200);
+    assert.deepEqual(created.body, HELD);
+    assert.equal(failed.length, 1);
+    const held = await licenseFor(env, "mail-fail@example.com");
+    assert.equal(held.stored.plan_status, "held");
+    assert.equal(held.stored.trial_started_at, null);
+    assert.equal(held.stored.key_sent_at, null);
+    const pending = await env.LICENSES.get("license-email-pending:" + held.key, "json");
+    assert.equal(pending.email, "mail-fail@example.com");
+
+    const sent = mockMail(env, 200);
+    const batch = await sendHeldTrialKeys(env, { now: new Date(AFTER_OPEN), dryRun: false });
+    assert.equal(batch.sent, 1);
+    assert.equal(sent.length, 1);
+    const started = await licenseFor(env, "mail-fail@example.com");
+    assert.equal(started.stored.plan_status, "trialing");
+    assert.equal(started.stored.key_sent_at, AFTER_OPEN);
+    assert.equal(await env.LICENSES.get("license-email-pending:" + held.key), null);
+  });
+
+  it("records trials open from the admin release setting and reports the flag", async () => {
+    const { env } = await makeEnv();
+    mockMail(env);
+    env.__trialNow = AFTER_OPEN;
+    const denied = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/admin/trial-release", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ hands_free_polling: true, post_open_autosend: true, trials_open: true }),
+    }), env);
+    assert.equal(denied.status, 401);
+
+    const release = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/admin/trial-release", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ hands_free_polling: true, post_open_autosend: true, trials_open: true }),
+    }), env);
+    assert.equal(release.status, 200);
+    const body = await release.json();
+    assert.equal(body.post_open_autosend, true);
+    assert.equal(body.trials_open, true);
+    assert.equal(body.autosend_allowed, true);
+
+    const created = await signup(env, "admin-open@example.com");
+    assert.deepEqual(created.body, SENT);
+    assert.equal((await licenseFor(env, "admin-open@example.com")).stored.plan_status, "trialing");
+  });
+});

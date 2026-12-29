@@ -99,10 +99,19 @@ import {
 } from "./v1/plans.js";
 import {
   HANDS_FREE_RELEASE_KV,
+  POST_OPEN_AUTOSEND_KV,
   SIGNUP_HELD_PUBLIC,
+  SIGNUP_SENT_PUBLIC,
+  TRIAL_SEND_CLAIM_STALE_MS,
+  TRIALS_OPEN_KV,
   flagOn,
   isHeldTrial,
+  markTrialsOpen,
+  postOpenAutosendEnabled,
+  postOpenAutosendGate,
+  trialClock,
   trialKeySendGate,
+  trialsOpenRecorded,
 } from "./v1/trial-hold.js";
 import { handleOauthRequest, challengeMcpResponse } from "./v1/oauth.js";
 import { handleDashboardRequest } from "./v1/dashboard.js";
@@ -3780,6 +3789,7 @@ async function signupRateLimited(env, ip, email) {
 }
 
 const SIGNUP_PUBLIC = SIGNUP_HELD_PUBLIC;
+const SIGNUP_SENT = SIGNUP_SENT_PUBLIC;
 const SIGNUP_SILENT_STATUS = new Set(["revoked", "refunded", "disputed", "deactivated"]);
 
 async function readSignupBody(request) {
@@ -3983,7 +3993,7 @@ async function handleNoCardSignup(request, env) {
     }
     return signupJson({ ok: false, error: "key_collision" }, 500);
   }
-  const signedUpAt = new Date();
+  const signedUpAt = trialClock(env);
   const record = trialLicenseRecord({ email, name, now: signedUpAt, held: true });
   record.canonical_email = canonical;
   record.signup_ip_hash = await signupIpHash(env, request);
@@ -4032,6 +4042,21 @@ async function handleNoCardSignup(request, env) {
     console.log(JSON.stringify({ event: "trial_signup_failed", license_ending: licenseEnding(key) }));
     return signupJson({ ok: false, error: "unavailable", retry: true }, 503);
   }
+  const auto = await maybeAutoSendNewTrial(env, {
+    key,
+    email,
+    canonical,
+    now: signedUpAt,
+  });
+  if (auto && auto.sent) {
+    console.log(JSON.stringify({
+      event: "trial_signup_sent",
+      license_ending: licenseEnding(key),
+      signed_up_at: record.signed_up_at,
+      plan_status: "trialing",
+    }));
+    return signupJson(SIGNUP_SENT);
+  }
   console.log(JSON.stringify({
     event: "trial_signup_held",
     license_ending: licenseEnding(key),
@@ -4039,6 +4064,115 @@ async function handleNoCardSignup(request, env) {
     plan_status: record.plan_status,
   }));
   return signupJson(SIGNUP_PUBLIC);
+}
+
+async function claimHeldTrialSend(env, shared, key, now) {
+  const hash = await sha256Hex(key);
+  const claimedAt = (now instanceof Date ? now : new Date()).toISOString();
+  const staleBefore = new Date(Date.parse(claimedAt) - TRIAL_SEND_CLAIM_STALE_MS).toISOString();
+  if (shared && typeof shared.claimTrialKeySend === "function") {
+    try {
+      return await shared.claimTrialKeySend(hash, claimedAt, staleBefore);
+    } catch (e) {
+      return false;
+    }
+  }
+  const lockKey = "trial-send:" + hash;
+  const existing = await env.LICENSES.get(lockKey, "json");
+  if (existing && existing.sent_at) return false;
+  if (existing && existing.claimed_at && existing.claimed_at >= staleBefore) return false;
+  await env.LICENSES.put(lockKey, JSON.stringify({ claimed_at: claimedAt, sent_at: null }));
+  return true;
+}
+
+async function markHeldTrialSendClaim(env, shared, key, now) {
+  const hash = await sha256Hex(key);
+  const sentAt = (now instanceof Date ? now : new Date()).toISOString();
+  if (shared && typeof shared.markTrialKeySendClaimed === "function") {
+    try { await shared.markTrialKeySendClaimed(hash, sentAt); } catch (e) { /* KV clock is source of truth */ }
+  }
+  try {
+    await env.LICENSES.put("trial-send:" + hash, JSON.stringify({ claimed_at: sentAt, sent_at: sentAt }));
+  } catch (e) { /* already sent */ }
+}
+
+async function releaseHeldTrialSendClaim(env, shared, key) {
+  const hash = await sha256Hex(key);
+  if (shared && typeof shared.releaseTrialKeySendClaim === "function") {
+    try { await shared.releaseTrialKeySendClaim(hash); } catch (e) { /* retry can reclaim a stale row */ }
+  }
+  try { await env.LICENSES.delete("trial-send:" + hash); } catch (e) { /* already gone */ }
+}
+
+async function sendOneHeldTrialKey(env, item, now) {
+  const stored = await env.LICENSES.get(licenseStorageKey(item.key, false), "json");
+  if (!isHeldTrial(stored) || stored.key_sent_at) {
+    return { sent: false, skipped: true, reason: "not_held" };
+  }
+  let shared = null;
+  try { shared = await ensureShared(env); } catch (e) { shared = null; }
+  const claimed = await claimHeldTrialSend(env, shared, item.key, now);
+  if (!claimed) {
+    const again = await env.LICENSES.get(licenseStorageKey(item.key, false), "json");
+    if (again && String(again.plan_status || "") === "trialing" && again.key_sent_at) {
+      return { sent: false, skipped: true, reason: "already_sent" };
+    }
+    return { sent: false, skipped: true, reason: "send_in_flight" };
+  }
+  const email = String(stored.email || "").trim().toLowerCase();
+  const preview = Object.assign({}, stored);
+  startTrialClock(preview, now);
+  const mail = await sendTrialEmail(env, email, item.key, preview, true);
+  if (!mail.sent) {
+    await releaseHeldTrialSendClaim(env, shared, item.key);
+    await env.LICENSES.put("license-email-pending:" + item.key, JSON.stringify({
+      email,
+      reason: mail.reason || "not_sent",
+    }));
+    return { sent: false, skipped: false, reason: mail.reason || "not_sent" };
+  }
+  startTrialClock(stored, now);
+  await env.LICENSES.put(licenseStorageKey(item.key, false), JSON.stringify(stored));
+  const canonical = stored.canonical_email || canonicalizeEmail(email);
+  if (canonical) {
+    await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify({
+      email,
+      name: stored.name || "",
+      canonical_email: canonical,
+      signed_up_at: stored.signed_up_at || stored.created,
+      key_held: false,
+      key_sent_at: stored.key_sent_at,
+    }));
+  }
+  try { await env.LICENSES.delete("license-email-pending:" + item.key); } catch (e) { /* already gone */ }
+  await markHeldTrialSendClaim(env, shared, item.key, now);
+  let synced = false;
+  for (let attempt = 0; attempt < 3 && !synced; attempt++) {
+    synced = await syncTrialToD1(env, item.key, stored);
+  }
+  if (!synced) {
+    console.log(JSON.stringify({
+      event: "trial_sync_failed",
+      license_ending: licenseEnding(item.key),
+    }));
+  }
+  console.log(JSON.stringify({
+    event: "trial_started",
+    license_ending: licenseEnding(item.key),
+    trial_started_at: stored.trial_started_at,
+    trial_ends_at: stored.trial_ends_at,
+    plan_status: stored.plan_status,
+  }));
+  return { sent: true, skipped: false, record: stored };
+}
+
+async function maybeAutoSendNewTrial(env, options) {
+  const now = options && options.now instanceof Date ? options.now : trialClock(env);
+  const gate = await postOpenAutosendGate(env, now);
+  if (!gate.ok) return { sent: false, reason: gate.reason };
+  const key = options && options.key;
+  if (!key) return { sent: false, reason: "missing_key" };
+  return sendOneHeldTrialKey(env, { key }, now);
 }
 
 async function listHeldTrialKeys(env) {
@@ -4086,50 +4220,12 @@ async function sendHeldTrialKeys(env, options) {
   let sent = 0;
   let failed = 0;
   for (const item of held) {
-    const email = String(item.record.email || "").trim().toLowerCase();
-    const preview = Object.assign({}, item.record);
-    startTrialClock(preview, now);
-    const mail = await sendTrialEmail(env, email, item.key, preview, true);
-    if (!mail.sent) {
-      failed += 1;
-      await env.LICENSES.put("license-email-pending:" + item.key, JSON.stringify({
-        email,
-        reason: mail.reason || "not_sent",
-      }));
-      continue;
-    }
-    startTrialClock(item.record, now);
-    await env.LICENSES.put(licenseStorageKey(item.key, false), JSON.stringify(item.record));
-    const canonical = item.record.canonical_email || canonicalizeEmail(email);
-    if (canonical) {
-      await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify({
-        email,
-        name: item.record.name || "",
-        canonical_email: canonical,
-        signed_up_at: item.record.signed_up_at || item.record.created,
-        key_held: false,
-        key_sent_at: item.record.key_sent_at,
-      }));
-    }
-    try { await env.LICENSES.delete("license-email-pending:" + item.key); } catch (e) { /* already gone */ }
-    let synced = false;
-    for (let attempt = 0; attempt < 3 && !synced; attempt++) {
-      synced = await syncTrialToD1(env, item.key, item.record);
-    }
-    if (!synced) {
-      console.log(JSON.stringify({
-        event: "trial_sync_failed",
-        license_ending: licenseEnding(item.key),
-      }));
-    }
-    console.log(JSON.stringify({
-      event: "trial_started",
-      license_ending: licenseEnding(item.key),
-      trial_started_at: item.record.trial_started_at,
-      trial_ends_at: item.record.trial_ends_at,
-      plan_status: item.record.plan_status,
-    }));
-    sent += 1;
+    const result = await sendOneHeldTrialKey(env, item, now);
+    if (result.sent) sent += 1;
+    else if (!result.skipped) failed += 1;
+  }
+  try { await markTrialsOpen(env); } catch (e) {
+    console.log(JSON.stringify({ event: "trials_open_mark_failed" }));
   }
   return {
     ok: failed === 0,
@@ -4138,6 +4234,7 @@ async function sendHeldTrialKeys(env, options) {
     held: held.length,
     sent,
     failed,
+    trials_open: true,
   };
 }
 
@@ -4148,7 +4245,7 @@ async function handleSendTrialKeys(request, env) {
   let body = {};
   try { body = await request.json(); } catch (e) { body = {}; }
   const dryRun = body.dry_run !== false;
-  const result = await sendHeldTrialKeys(env, { dryRun, now: new Date() });
+  const result = await sendHeldTrialKeys(env, { dryRun, now: trialClock(env) });
   const blob = JSON.stringify(result);
   if (/\bFL-[A-Z0-9]{5}-[A-Z0-9]{5}\b/.test(blob)) {
     return done(json({ ok: false, error: "redaction_failed" }, 500));
@@ -4170,10 +4267,18 @@ async function handleTrialRelease(request, env) {
       return done(json({ ok: false, error: "hands_free_polling_required" }, 400));
     }
     await env.LICENSES.put(HANDS_FREE_RELEASE_KV, body.hands_free_polling ? "on" : "off");
+    if (typeof body.post_open_autosend === "boolean") {
+      await env.LICENSES.put(POST_OPEN_AUTOSEND_KV, body.post_open_autosend ? "on" : "off");
+    }
+    if (typeof body.trials_open === "boolean") {
+      await env.LICENSES.put(TRIALS_OPEN_KV, body.trials_open ? "on" : "off");
+    }
   } else if (request.method !== "GET") {
     return done(json({ ok: false, error: "method" }, 405));
   }
-  const snapshot = await trialKeySendGate(env, new Date());
+  const now = trialClock(env);
+  const snapshot = await trialKeySendGate(env, now);
+  const autosend = await postOpenAutosendGate(env, now);
   return done(json({
     ok: true,
     hands_free_polling: snapshot.hands_free_polling,
@@ -4182,6 +4287,10 @@ async function handleTrialRelease(request, env) {
     timezone: snapshot.timezone,
     send_allowed: snapshot.ok,
     env_flag: flagOn(env.TRIAL_HANDS_FREE_POLLING),
+    post_open_autosend: await postOpenAutosendEnabled(env),
+    post_open_autosend_env: flagOn(env.TRIAL_POST_OPEN_AUTOSEND),
+    trials_open: await trialsOpenRecorded(env),
+    autosend_allowed: autosend.ok,
   }));
 }
 

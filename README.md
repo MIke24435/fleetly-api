@@ -6,9 +6,18 @@ Cloudflare Worker behind `api.fleetlybots.com`.
   key against the `fleetly-licenses` KV namespace and returns the skill
   instructions. Invalid/missing key → 403 with a "get a license" message.
 - `GET /api/health` — health check.
-- `POST /api/signup` — stores a no-card Premium trial request (`email`, optional `name`). JSON or form body. The license key is held and is not emailed at signup. The 30-day clock does not start yet.
+- `POST /api/signup` — stores a no-card Premium trial request (`email`, optional `name`). JSON or form body. The license key is held and is not emailed at signup unless post-open auto-send is on and trials are already open. The 30-day clock does not start until the key is sent.
 
-Held keys stay unsent until 1 January 2027 America/New_York **and** the hands-free polling release is on. That release defaults to off (`TRIAL_HANDS_FREE_POLLING` unset, KV `trial-release:hands-free-polling` unset). `POST /api/admin/send-trial-keys` is the operator send path. It defaults to `dry_run: true` and refuses to mail while either gate is closed. Each trial starts when that person's key is actually sent.
+Held keys stay unsent until 1 January 2027 America/New_York **and** the hands-free polling release is on. That release defaults to off (`TRIAL_HANDS_FREE_POLLING` unset, KV `trial-release:hands-free-polling` unset). `POST /api/admin/send-trial-keys` is the operator send path. It defaults to `dry_run: true` and refuses to mail while either gate is closed. A successful non-dry-run send records KV `trial-release:trials-open=on`. Time alone never opens trials. Each trial starts when that person's key is actually sent.
+
+Post-open auto-send defaults off. Leave it off to keep the current hold-and-batch behavior. Turn it on only after you intend new signups to receive a key without another manual batch:
+
+1. Set env `TRIAL_POST_OPEN_AUTOSEND=on`, or put KV `trial-release:post-open-autosend` to `on`.
+2. Keep the Jan 1 2027 America/New_York floor and the hands-free polling release.
+3. Open trials with the first successful `POST /api/admin/send-trial-keys` `{ "dry_run": false }`, or set `trials_open: true` on `POST /api/admin/trial-release` (that route still requires `hands_free_polling`).
+4. `GET /api/admin/trial-release` reports `post_open_autosend`, `trials_open`, and `autosend_allowed`.
+
+With auto-send on, a new signup after those gates pass emails the key once, starts the 30-day clock, and returns that the key was emailed. If the email fails, the trial stays held for a later admin batch. Repeat or concurrent signups for the same inbox still mint one license and send at most one key.
 
 Skill content is embedded in `worker.js` (seeded from the Fleet Skills
 registry). License keys live in KV as `license:<KEY>` →

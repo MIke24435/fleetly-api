@@ -6,7 +6,7 @@ import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 9;
+export const SHARED_VERSION = 10;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -184,6 +184,11 @@ export async function migrateShared(db, auditKey) {
       license_id TEXT,
       claimed_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS trial_key_send_claims (
+      license_key_hash TEXT PRIMARY KEY,
+      claimed_at TEXT NOT NULL,
+      sent_at TEXT
+    )`,
   ];
   for (const statement of statements) await db.run(statement);
   for (const extra of [
@@ -227,6 +232,11 @@ export async function migrateShared(db, auditKey) {
     canonical_email TEXT PRIMARY KEY,
     license_id TEXT,
     claimed_at TEXT NOT NULL
+  )`);
+  await db.run(`CREATE TABLE IF NOT EXISTS trial_key_send_claims (
+    license_key_hash TEXT PRIMARY KEY,
+    claimed_at TEXT NOT NULL,
+    sent_at TEXT
   )`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_email ON licenses(email)`);
   await db.run(`DROP INDEX IF EXISTS idx_licenses_canonical_email`);
@@ -827,6 +837,45 @@ export function createShared(db, options) {
         `DELETE FROM signup_email_claims
          WHERE canonical_email = ? AND (license_id IS NULL OR license_id = '')`,
         [email],
+      );
+    },
+
+    async claimTrialKeySend(licenseKeyHash, claimedAt, staleBefore) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash) return false;
+      const at = claimedAt || new Date().toISOString();
+      const inserted = await db.run(
+        `INSERT OR IGNORE INTO trial_key_send_claims (license_key_hash, claimed_at, sent_at)
+         VALUES (?, ?, NULL)`,
+        [hash, at],
+      );
+      if (Number(inserted && inserted.changes || 0) > 0) return true;
+      if (!staleBefore) return false;
+      const taken = await db.run(
+        `UPDATE trial_key_send_claims
+         SET claimed_at = ?
+         WHERE license_key_hash = ? AND sent_at IS NULL AND claimed_at < ?`,
+        [at, hash, staleBefore],
+      );
+      return Number(taken && taken.changes || 0) > 0;
+    },
+
+    async markTrialKeySendClaimed(licenseKeyHash, sentAt) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash) return;
+      await db.run(
+        `UPDATE trial_key_send_claims SET sent_at = ? WHERE license_key_hash = ?`,
+        [sentAt || new Date().toISOString(), hash],
+      );
+    },
+
+    async releaseTrialKeySendClaim(licenseKeyHash) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash) return;
+      await db.run(
+        `DELETE FROM trial_key_send_claims
+         WHERE license_key_hash = ? AND sent_at IS NULL`,
+        [hash],
       );
     },
 
