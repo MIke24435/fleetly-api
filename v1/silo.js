@@ -3027,9 +3027,20 @@ export async function dropSkippedCron(ctx, taskId) {
   if (!ctx || !ctx.shared || typeof ctx.shared.upsertCron !== "function" || !taskId) return;
   const rows = ctx.sql.all(`SELECT * FROM tasks WHERE id = ?`, [taskId]);
   const task = rows[0];
-  if (task && task.next_run_at && String(task.next_run_at) > ctx.now()
-    && task.status === "scheduled" && !taskAwaitsApproval(task)
-    && (task.request || task.prompt)) {
+  const future = !!(task && task.next_run_at && String(task.next_run_at) > ctx.now());
+  const drop = !task
+    || task.status === "archived"
+    || task.status === "expired"
+    || task.status === "blocked"
+    || taskAwaitsApproval(task)
+    || !future;
+  if (!drop) {
+    await ctx.shared.upsertCron({
+      license_id: ctx.license.id,
+      task_id: taskId,
+      status: task.status,
+      next_run_at: task.next_run_at,
+    });
     return;
   }
   await ctx.shared.upsertCron({

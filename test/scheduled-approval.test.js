@@ -31,10 +31,10 @@ async function register(env, key, email) {
   return res.json();
 }
 
-async function mcp(env, key, name, args) {
+async function mcp(env, key, name, args, bearer) {
   const res = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer " + key },
+    headers: { "content-type": "application/json", authorization: "Bearer " + (bearer || key) },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args || {} } }),
   }), env);
   const body = await res.json();
@@ -411,6 +411,54 @@ describe("scheduled task approval", { concurrency: false }, () => {
     assert.equal(row.approved_at, null);
     assert.equal(Number(row.round), 1);
     assert.equal((await getPing(env, token)).text, "{\"open\":0}");
+  });
+
+  it("keeps a completed recurring task repeating after a stale due entry", async () => {
+    const { env, shared, silos } = await makeEnv();
+    const created = await register(env, KEY_A, "sched-recur-stale@example.com");
+    const onboard = await mcp(env, KEY_A, "fleet", { action: "onboard", vendor: "Claude", plan: "pro" });
+    const connectionKey = onboard.text.match(/FC-[A-Z0-9]{5}-[A-Z0-9]{5}/)[0];
+    await mcp(env, KEY_A, "tasks", {
+      action: "queue",
+      request: "Daily repeat",
+      assigned_ai: "Claude",
+      recurrence_rule: "daily",
+    });
+    await mcp(env, KEY_A, "tasks", { action: "claim", task_no: 1 }, connectionKey);
+    const completed = await mcp(env, KEY_A, "tasks", {
+      action: "complete",
+      task_no: 1,
+      result_md: "done once",
+    }, connectionKey);
+    assert.equal(completed.isError, false, completed.text);
+    const sql = sqlOf(silos, created.license_id);
+    const done = sql.all(`SELECT id, status, next_run_at FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(done.status, "done");
+    assert.equal(!!done.next_run_at, true);
+    assert.equal(String(done.next_run_at) > new Date().toISOString(), true);
+    await env.__testShared.db.run(
+      `INSERT INTO cron_index (license_id, task_id, status, next_run_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(license_id, task_id) DO UPDATE SET
+         status = excluded.status,
+         next_run_at = excluded.next_run_at`,
+      [created.license_id, done.id, "done", PAST_A],
+    );
+    await runDueCrons(env);
+    const kept = await shared.db.all(
+      `SELECT status, next_run_at FROM cron_index WHERE license_id = ? AND task_id = ?`,
+      [created.license_id, done.id],
+    );
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0].next_run_at, done.next_run_at);
+    assert.equal(sql.all(`SELECT status FROM tasks WHERE task_no = 1`)[0].status, "done");
+
+    await markDue(env, sql, created.license_id, 1, PAST_A);
+    await runDueCrons(env);
+    const fired = sql.all(`SELECT status, round, next_run_at FROM tasks WHERE task_no = 1`)[0];
+    assert.equal(fired.status, "inbox");
+    assert.equal(Number(fired.round), 2);
+    assert.equal(fired.next_run_at, null);
   });
 
   it("does not let an owner edit queue an unapproved scheduled task for headless", async () => {
