@@ -129,6 +129,16 @@ async function kvRecordForLicense(env, licenseId, loadLicense) {
   return found.record;
 }
 
+async function kvHeldForLicense(env, licenseId, loadLicense) {
+  if (!env || !env.LICENSES || !licenseId || typeof loadLicense !== "function") return false;
+  let key;
+  try { key = await env.LICENSES.get("license-id:" + licenseId); } catch (e) { return false; }
+  if (!key) return false;
+  let found;
+  try { found = await loadLicense(key); } catch (e) { return false; }
+  return !!(found && found.record && String(found.record.plan_status || "").toLowerCase() === "held");
+}
+
 // D1 can lag KV after a trial send. KV is the source of truth: a still-held
 // key stays blocked, and a key whose clock has started is repaired into D1.
 async function repairHeldFromKv(shared, row, token, loadLicense, env) {
@@ -200,6 +210,10 @@ export async function resolveCredential(shared, token, loadLicense, env) {
     }
     if (!found || found.unknown) {
       // KV miss from an error or timeout. D1 already says the key is active.
+    } else if (found.record && String(found.record.plan_status || "").toLowerCase() === "held") {
+      // KV is the source of truth for a held trial. A D1 row that already
+      // says trialing must not admit the first request while KV is still held.
+      return null;
     } else if (found.record && found.record.status !== "active") {
       // Any KV status other than active ends this credential. An account-level
       // ending on the current key ends the license. A rotated-out key
@@ -227,6 +241,8 @@ export async function resolveCredential(shared, token, loadLicense, env) {
       if (found.record.email) row.email = found.record.email;
     }
   } else if (row.kind === "oauth" || row.kind === "connection") {
+    const kvHeld = await kvHeldForLicense(env, row.license_id, loadLicense);
+    if (kvHeld) return null;
     const kvRecord = await kvRecordForLicense(env, row.license_id, loadLicense);
     await applyBillingSnapshot(shared, row, kvRecord || billingRecordFromAuth(row));
     if (kvRecord && kvRecord.email) row.email = kvRecord.email;
