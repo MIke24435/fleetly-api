@@ -7,6 +7,7 @@ import { clearPurgeRetry, coordinatorUsedByActiveLicense, forgetUpdateLicense, g
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
 import { createShared } from "./shared.js";
+import { readHeadlessUsageReport, utcMonthKey } from "./headless-ultra.js";
 import { unwrapLicenseKeys, sha256Hex, hmacHex, generateDataKey, wrapDataKey, randomBytes, bytesToB64, contentAad, stagingSecretRejected } from "./crypto.js";
 import { ulid } from "./ulid.js";
 import { blobsFromR2, blobsFromS3, encryptingBlobs } from "./blobs.js";
@@ -671,6 +672,10 @@ export async function handleV1Request(request, env, deps) {
     if (request.method !== "POST") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
     return adminRestoreRoute(request, env, shared);
   }
+  if (path === "/api/v1/admin/headless-usage") {
+    if (request.method !== "GET") return v1Json({ ok: false, error: "method" }, 405, { admin: true });
+    return adminHeadlessUsageRoute(request, env, shared);
+  }
 
   const token = credentialFrom(request);
   let auth;
@@ -717,6 +722,9 @@ export async function handleV1Request(request, env, deps) {
   }
   if (path === "/api/v1/connections/ping-url" && (request.method === "GET" || request.method === "POST")) {
     return ownerPingUrlRoute(request, env, shared, auth);
+  }
+  if (path === "/api/v1/headless-usage" && request.method === "GET") {
+    return ownerHeadlessUsageRoute(request, env, shared, auth);
   }
   if (request.method === "POST" && path === "/api/v1/oauth/token") {
     return issueOauth(request, env, shared, auth);
@@ -782,6 +790,35 @@ async function ownerSignupEmail(env, shared, auth, loadLicense) {
 
 function ownerCredential(auth) {
   return !!(auth && !auth.connection_id);
+}
+
+async function adminHeadlessUsageRoute(request, env, shared) {
+  const gate = await requireOperator(request, env, shared);
+  if (!gate.ok) return v1Json(gate.body, gate.status, { admin: true });
+  const url = new URL(request.url);
+  const month = url.searchParams.get("month") || utcMonthKey();
+  const licenseId = url.searchParams.get("license_id") || "";
+  try {
+    const report = await readHeadlessUsageReport(shared.db, { month, licenseId });
+    await writeAudit(request, env, shared, gate.operator, "headless-usage", licenseId || month, "ok");
+    return v1Json({ ok: true, report }, 200, { admin: true });
+  } catch (e) {
+    return v1Json({ ok: false, error: "temporarily_unavailable" }, 503, { admin: true });
+  }
+}
+
+async function ownerHeadlessUsageRoute(request, env, shared, auth) {
+  if (!ownerCredential(auth)) {
+    return v1Json({ ok: false, error: "owner_only", message: "Only the license owner can read headless usage." }, 403);
+  }
+  const url = new URL(request.url);
+  const month = url.searchParams.get("month") || utcMonthKey();
+  try {
+    const report = await readHeadlessUsageReport(shared.db, { month, licenseId: auth.license_id });
+    return v1Json({ ok: true, report });
+  } catch (e) {
+    return v1Json({ ok: false, error: "temporarily_unavailable", message: "temporarily unavailable" }, 503);
+  }
 }
 
 async function ownerTaskCountsRoute(request, env, auth) {

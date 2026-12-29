@@ -147,6 +147,13 @@ other enums stay plaintext. Report and query names are looked up by
 `name_hash`. `fleet.notifications` and `GET /api/v1/notifications` show
 masked alert settings. Only the owner can change them.
 
+Headless CloudDeepSeek and CloudGLM stay owner-allowlisted while
+`HEADLESS_AI_ULTRA_ENABLED` is off. Turn the flag on only after Mike
+confirms the monthly cap. Ultra access is read from D1 `licenses.plan_tier`.
+The monthly counter is UTC and lives in D1. Cost rows store license id, AI,
+model, tokens, estimated USD, task id, and timestamp. They do not store
+prompts or results. See `docs/ultra-headless-cost.md`.
+
 Tests need Node 22 (`node:sqlite`). Run `npm test`.
 
 Secrets are wrangler secrets, never committed. Names: `DATA_KEY_MASTER`

@@ -1,0 +1,537 @@
+// Ultra-plan headless DeepSeek/GLM access, monthly credit cap, and cost log.
+// Flag defaults OFF. Owner HEADLESS_AI_ALLOWED_LICENSES stays an explicit override.
+// Calendar month is UTC. No Stage 2b 1x/2x plan was found in the repo or docs;
+// default weights are 1 per hosted AI and can be changed in config.
+
+import { ulid } from "./ulid.js";
+
+const DEFAULT_HEADLESS_NAME = "CloudDeepSeek";
+const CLOUD_GLM_NAME = "CloudGLM";
+
+function canonicalHostedName(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  if (!key) return "";
+  if (key === "clouddeepseek" || key === "cds" || key === "cdeepseek") return DEFAULT_HEADLESS_NAME;
+  if (key === "cloudglm" || key === "glm" || key === "cglm") return CLOUD_GLM_NAME;
+  return String(raw || "").trim();
+}
+
+function timingSafeEqualText(left, right) {
+  const a = String(left);
+  const b = String(right);
+  const len = Math.max(a.length, b.length);
+  let diff = a.length === b.length ? 0 : 1;
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+function ownerAllowlisted(env, licenseId) {
+  if (!env || !env.AI || typeof env.AI.run !== "function") return false;
+  const id = String(licenseId || "").trim();
+  if (!id) return false;
+  const allowed = String(env.HEADLESS_AI_ALLOWED_LICENSES || "")
+    .split(",")
+    .map(item => item.trim())
+    .filter(Boolean);
+  if (!allowed.length) return false;
+  let matched = false;
+  for (const item of allowed) {
+    if (timingSafeEqualText(item, id)) matched = true;
+  }
+  return matched;
+}
+
+export const HEADLESS_AI_ULTRA_KV = "headless-ai:ultra-enabled";
+export const DEFAULT_HEADLESS_CREDIT_CAP = 100;
+export const CAP_REACHED_MESSAGE = "Monthly DeepSeek/GLM limit reached for this license";
+export const TEMP_UNAVAILABLE_MESSAGE = "temporarily unavailable";
+
+// Placeholder default. Mike still needs to confirm the Ultra monthly cap.
+export const CAP_DEFAULT_NOTE = "Mike decision pending; placeholder default 100 credits per UTC month";
+
+const DEFAULT_WEIGHTS = {
+  [DEFAULT_HEADLESS_NAME]: 1,
+  [CLOUD_GLM_NAME]: 1,
+};
+
+// Published Cloudflare Workers AI token prices, checked 2026-12-29.
+// https://developers.cloudflare.com/workers-ai/platform/pricing/
+const DEFAULT_PRICES = {
+  "@cf/deepseek-ai/deepseek-v4.1-flash-1214": { input: 0.30, output: 1.20 },
+  "@cf/deepseek-ai/deepseek-v4.1-flash-1017": { input: 0.30, output: 1.20 },
+  "@cf/zai-org/glm-5.3": { input: 1.40, output: 4.40 },
+  "@cf/zai-org/glm-5.3-flash": { input: 0.15, output: 0.50 },
+};
+
+export const HEADLESS_ULTRA_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS headless_monthly_usage (
+    license_id TEXT NOT NULL,
+    month_utc TEXT NOT NULL,
+    credits_used INTEGER NOT NULL DEFAULT 0,
+    tasks_run INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (license_id, month_utc)
+  )`,
+  `CREATE TABLE IF NOT EXISTS headless_usage_claims (
+    job_id TEXT PRIMARY KEY,
+    license_id TEXT NOT NULL,
+    month_utc TEXT NOT NULL,
+    credits INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    claimed_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_headless_usage_claims_license_month
+    ON headless_usage_claims(license_id, month_utc, status)`,
+  `CREATE TABLE IF NOT EXISTS headless_cost_log (
+    id TEXT PRIMARY KEY,
+    license_id TEXT NOT NULL,
+    ai TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    estimated_cost_usd REAL,
+    task_id TEXT NOT NULL,
+    job_id TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_headless_cost_log_license_created
+    ON headless_cost_log(license_id, created_at)`,
+];
+
+function envText(env, key) {
+  if (!env || env[key] == null) return "";
+  return String(env[key]);
+}
+
+export function flagOn(value) {
+  return /^(1|true|on|yes)$/i.test(String(value == null ? "" : value).trim());
+}
+
+export function utcMonthKey(nowIso) {
+  const date = new Date(nowIso || Date.now());
+  const safe = Number.isNaN(date.getTime()) ? new Date() : date;
+  const month = String(safe.getUTCMonth() + 1).padStart(2, "0");
+  return safe.getUTCFullYear() + "-" + month;
+}
+
+export async function readUltraFlag(env) {
+  const raw = env && env.HEADLESS_AI_ULTRA_ENABLED;
+  if (raw != null && String(raw).trim() !== "") {
+    return { ok: true, on: flagOn(raw) };
+  }
+  if (!env || !env.LICENSES || typeof env.LICENSES.get !== "function") {
+    return { ok: true, on: false };
+  }
+  try {
+    return { ok: true, on: flagOn(await env.LICENSES.get(HEADLESS_AI_ULTRA_KV)) };
+  } catch (e) {
+    return { ok: false, on: false };
+  }
+}
+
+export function monthlyCreditCap(env, options) {
+  const strict = !!(options && options.strict);
+  const raw = env && env.HEADLESS_AI_MONTHLY_TASK_CAP;
+  if (raw == null || String(raw).trim() === "") {
+    return { ok: true, cap: DEFAULT_HEADLESS_CREDIT_CAP };
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || Math.floor(n) <= 0) {
+    if (strict) return { ok: false, cap: null };
+    return { ok: true, cap: DEFAULT_HEADLESS_CREDIT_CAP };
+  }
+  return { ok: true, cap: Math.floor(n) };
+}
+
+function parseWeight(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.floor(n);
+}
+
+export function creditWeights(env, options) {
+  const strict = !!(options && options.strict);
+  const weights = Object.assign({}, DEFAULT_WEIGHTS);
+  const deepseek = envText(env, "HEADLESS_AI_WEIGHT_DEEPSEEK").trim();
+  const glm = envText(env, "HEADLESS_AI_WEIGHT_GLM").trim();
+  if (deepseek) {
+    const parsed = parseWeight(deepseek);
+    if (parsed == null) return strict ? { ok: false, weights: null } : { ok: true, weights };
+    weights[DEFAULT_HEADLESS_NAME] = parsed;
+  }
+  if (glm) {
+    const parsed = parseWeight(glm);
+    if (parsed == null) return strict ? { ok: false, weights: null } : { ok: true, weights };
+    weights[CLOUD_GLM_NAME] = parsed;
+  }
+  const raw = envText(env, "HEADLESS_AI_CREDIT_WEIGHTS").trim();
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return strict ? { ok: false, weights: null } : { ok: true, weights };
+      }
+      for (const [key, value] of Object.entries(parsed)) {
+        const name = canonicalHostedName(key);
+        const weight = parseWeight(value);
+        if (!name || weight == null) {
+          if (strict) return { ok: false, weights: null };
+          continue;
+        }
+        weights[name] = weight;
+      }
+    } catch (e) {
+      return strict ? { ok: false, weights: null } : { ok: true, weights };
+    }
+  }
+  return { ok: true, weights };
+}
+
+export function creditsForAi(env, assigned, options) {
+  const parsed = creditWeights(env, options);
+  if (!parsed.ok) return { ok: false, credits: null };
+  const name = canonicalHostedName(assigned) || DEFAULT_HEADLESS_NAME;
+  const credits = parsed.weights[name] != null ? parsed.weights[name] : 1;
+  return { ok: true, credits };
+}
+
+function priceFromEnv(env, model) {
+  const key = String(model || "");
+  if (key.includes("glm-5.3-flash")) {
+    return {
+      input: numberOrDefault(env && env.HEADLESS_AI_PRICE_GLM_FLASH_INPUT_PER_MTOK, DEFAULT_PRICES["@cf/zai-org/glm-5.3-flash"].input),
+      output: numberOrDefault(env && env.HEADLESS_AI_PRICE_GLM_FLASH_OUTPUT_PER_MTOK, DEFAULT_PRICES["@cf/zai-org/glm-5.3-flash"].output),
+    };
+  }
+  if (key.includes("glm")) {
+    return {
+      input: numberOrDefault(env && env.HEADLESS_AI_PRICE_GLM_INPUT_PER_MTOK, DEFAULT_PRICES["@cf/zai-org/glm-5.3"].input),
+      output: numberOrDefault(env && env.HEADLESS_AI_PRICE_GLM_OUTPUT_PER_MTOK, DEFAULT_PRICES["@cf/zai-org/glm-5.3"].output),
+    };
+  }
+  return {
+    input: numberOrDefault(env && env.HEADLESS_AI_PRICE_DEEPSEEK_INPUT_PER_MTOK, DEFAULT_PRICES["@cf/deepseek-ai/deepseek-v4.1-flash-1214"].input),
+    output: numberOrDefault(env && env.HEADLESS_AI_PRICE_DEEPSEEK_OUTPUT_PER_MTOK, DEFAULT_PRICES["@cf/deepseek-ai/deepseek-v4.1-flash-1214"].output),
+  };
+}
+
+function numberOrDefault(value, fallback) {
+  if (value == null || String(value).trim() === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+export function estimateCostUsd(env, model, inputTokens, outputTokens) {
+  if (inputTokens == null && outputTokens == null) return null;
+  const price = priceFromEnv(env, model);
+  const input = inputTokens == null ? 0 : Number(inputTokens);
+  const output = outputTokens == null ? 0 : Number(outputTokens);
+  if (!Number.isFinite(input) || !Number.isFinite(output)) return null;
+  return (input / 1e6) * price.input + (output / 1e6) * price.output;
+}
+
+function sharedDb(ctx) {
+  return ctx && ctx.shared && ctx.shared.db ? ctx.shared.db : null;
+}
+
+export async function ensureHeadlessUltraTables(db) {
+  if (!db) throw new Error("d1_missing");
+  for (const statement of HEADLESS_ULTRA_SCHEMA) await db.run(statement);
+}
+
+async function licensePlanFromD1(ctx, licenseId) {
+  if (!ctx || !ctx.shared || typeof ctx.shared.getLicense !== "function") {
+    return { ok: false, plan: null };
+  }
+  try {
+    const row = await ctx.shared.getLicense(licenseId);
+    if (!row) return { ok: false, plan: null };
+    return { ok: true, plan: String(row.plan_tier || "").trim().toLowerCase() };
+  } catch (e) {
+    return { ok: false, plan: null };
+  }
+}
+
+// Owner allowlist stays available with the flag off or on.
+// Ultra access requires the flag, a readable D1 license row, and plan_tier ultra.
+export async function resolveHeadlessAccess(ctx) {
+  const env = (ctx && ctx.env) || {};
+  const licenseId = ctx && ctx.license && ctx.license.id;
+  if (!env.AI || typeof env.AI.run !== "function") {
+    return { allowed: false, reason: "no_ai", message: TEMP_UNAVAILABLE_MESSAGE };
+  }
+  if (!licenseId) return { allowed: false, reason: "no_license", message: TEMP_UNAVAILABLE_MESSAGE };
+  if (ownerAllowlisted(env, licenseId)) {
+    return { allowed: true, via: "allowlist", ultraPath: false };
+  }
+  const flag = await readUltraFlag(env);
+  if (!flag.ok) {
+    return { allowed: false, reason: "flag_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true };
+  }
+  if (!flag.on) return { allowed: false, reason: "flag_off", message: null };
+  const plan = await licensePlanFromD1(ctx, licenseId);
+  if (!plan.ok) {
+    return { allowed: false, reason: "plan_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true };
+  }
+  if (plan.plan !== "ultra") {
+    return { allowed: false, reason: "not_ultra", message: null };
+  }
+  return { allowed: true, via: "ultra", ultraPath: true };
+}
+
+export async function claimHeadlessCredits(db, claim) {
+  await ensureHeadlessUltraTables(db);
+  const jobId = String(claim.jobId || "");
+  const licenseId = String(claim.licenseId || "");
+  const monthUtc = String(claim.monthUtc || "");
+  const credits = Number(claim.credits);
+  const cap = Number(claim.cap);
+  const nowIso = claim.nowIso || new Date().toISOString();
+  if (!jobId || !licenseId || !monthUtc || !Number.isFinite(credits) || credits <= 0 || !Number.isFinite(cap) || cap <= 0) {
+    return { ok: false, reason: "bad_claim" };
+  }
+
+  const existing = await db.all(`SELECT status, credits FROM headless_usage_claims WHERE job_id = ?`, [jobId]);
+  if (existing[0] && (existing[0].status === "claimed" || existing[0].status === "consumed")) {
+    return { ok: true, reused: true };
+  }
+
+  if (existing[0] && existing[0].status === "released") {
+    await db.run(
+      `UPDATE headless_usage_claims SET status = 'claimed', credits = ?, month_utc = ?, claimed_at = ?
+       WHERE job_id = ? AND status = 'released'`,
+      [credits, monthUtc, nowIso, jobId],
+    );
+  } else {
+    try {
+      await db.run(
+        `INSERT INTO headless_usage_claims (job_id, license_id, month_utc, credits, status, claimed_at)
+         VALUES (?, ?, ?, ?, 'claimed', ?)`,
+        [jobId, licenseId, monthUtc, credits, nowIso],
+      );
+    } catch (e) {
+      const again = await db.all(`SELECT status FROM headless_usage_claims WHERE job_id = ?`, [jobId]);
+      if (again[0] && (again[0].status === "claimed" || again[0].status === "consumed")) {
+        return { ok: true, reused: true };
+      }
+      throw e;
+    }
+  }
+
+  await db.run(
+    `INSERT OR IGNORE INTO headless_monthly_usage (license_id, month_utc, credits_used, tasks_run, updated_at)
+     VALUES (?, ?, 0, 0, ?)`,
+    [licenseId, monthUtc, nowIso],
+  );
+  const updated = await db.run(
+    `UPDATE headless_monthly_usage
+     SET credits_used = credits_used + ?, tasks_run = tasks_run + 1, updated_at = ?
+     WHERE license_id = ? AND month_utc = ? AND credits_used + ? <= ?`,
+    [credits, nowIso, licenseId, monthUtc, credits, cap],
+  );
+  if (!updated || !updated.changes) {
+    await db.run(
+      `UPDATE headless_usage_claims SET status = 'released' WHERE job_id = ? AND status = 'claimed'`,
+      [jobId],
+    );
+    return { ok: false, reason: "cap" };
+  }
+  return { ok: true, reused: false };
+}
+
+export async function releaseHeadlessCredits(db, jobId, nowIso) {
+  if (!db || !jobId) return false;
+  const rows = await db.all(`SELECT * FROM headless_usage_claims WHERE job_id = ?`, [jobId]);
+  const claim = rows[0];
+  if (!claim || claim.status !== "claimed") return false;
+  await db.run(
+    `UPDATE headless_monthly_usage
+     SET credits_used = CASE WHEN credits_used >= ? THEN credits_used - ? ELSE 0 END,
+         tasks_run = CASE WHEN tasks_run >= 1 THEN tasks_run - 1 ELSE 0 END,
+         updated_at = ?
+     WHERE license_id = ? AND month_utc = ?`,
+    [claim.credits, claim.credits, nowIso || new Date().toISOString(), claim.license_id, claim.month_utc],
+  );
+  await db.run(
+    `UPDATE headless_usage_claims SET status = 'released' WHERE job_id = ? AND status = 'claimed'`,
+    [jobId],
+  );
+  return true;
+}
+
+export async function consumeHeadlessCredits(db, jobId) {
+  if (!db || !jobId) return false;
+  const result = await db.run(
+    `UPDATE headless_usage_claims SET status = 'consumed' WHERE job_id = ? AND status = 'claimed'`,
+    [jobId],
+  );
+  return !!(result && result.changes);
+}
+
+export async function prepareUltraMeter(ctx, job, assigned) {
+  const env = (ctx && ctx.env) || {};
+  const access = await resolveHeadlessAccess(ctx);
+  if (!access.allowed) return { ok: false, access };
+  const flag = await readUltraFlag(env);
+  const meter = access.via === "ultra" || (flag.ok && flag.on);
+  if (!meter) return { ok: true, access, meter: false };
+  if (!flag.ok) {
+    return { ok: false, access: { allowed: false, reason: "flag_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
+  }
+  const cap = monthlyCreditCap(env, { strict: true });
+  if (!cap.ok) {
+    return { ok: false, access: { allowed: false, reason: "cap_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
+  }
+  const weight = creditsForAi(env, assigned, { strict: true });
+  if (!weight.ok) {
+    return { ok: false, access: { allowed: false, reason: "weights_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
+  }
+  const db = sharedDb(ctx);
+  if (!db) {
+    return { ok: false, access: { allowed: false, reason: "d1_missing", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
+  }
+  try {
+    const claimed = await claimHeadlessCredits(db, {
+      jobId: job.id,
+      licenseId: ctx.license.id,
+      monthUtc: utcMonthKey(ctx.now()),
+      credits: weight.credits,
+      cap: cap.cap,
+      nowIso: ctx.now(),
+    });
+    if (!claimed.ok && claimed.reason === "cap") {
+      return { ok: false, access: { allowed: false, reason: "cap", message: CAP_REACHED_MESSAGE, failClosed: true } };
+    }
+    if (!claimed.ok) {
+      return { ok: false, access: { allowed: false, reason: "claim_failed", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
+    }
+    return { ok: true, access, meter: true, reused: !!claimed.reused, credits: weight.credits };
+  } catch (e) {
+    return { ok: false, access: { allowed: false, reason: "counter_failed", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
+  }
+}
+
+export async function recordHeadlessCost(ctx, row) {
+  const env = (ctx && ctx.env) || {};
+  const db = sharedDb(ctx);
+  const payload = {
+    event: "headless_cost",
+    license_id: row.licenseId,
+    ai: row.ai,
+    model: row.model,
+    input_tokens: row.inputTokens,
+    output_tokens: row.outputTokens,
+    estimated_cost_usd: row.estimatedCostUsd,
+    task_id: row.taskId,
+    job_id: row.jobId || null,
+    created_at: row.createdAt,
+  };
+  console.log(JSON.stringify(payload));
+  if (!db) return false;
+  try {
+    await ensureHeadlessUltraTables(db);
+    await db.run(
+      `INSERT INTO headless_cost_log
+        (id, license_id, ai, model, input_tokens, output_tokens, estimated_cost_usd, task_id, job_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        ulid(Date.parse(row.createdAt) || Date.now()),
+        row.licenseId,
+        row.ai,
+        row.model,
+        row.inputTokens,
+        row.outputTokens,
+        row.estimatedCostUsd,
+        row.taskId,
+        row.jobId || null,
+        row.createdAt,
+      ],
+    );
+    return true;
+  } catch (e) {
+    console.log(JSON.stringify({
+      event: "headless_cost_write_failed",
+      license_id: row.licenseId,
+      task_id: row.taskId,
+    }));
+    return false;
+  }
+}
+
+export async function readHeadlessUsageReport(db, options) {
+  await ensureHeadlessUltraTables(db);
+  const month = String((options && options.month) || utcMonthKey()).trim();
+  const licenseId = options && options.licenseId ? String(options.licenseId).trim() : "";
+  const start = month + "-01T00:00:00.000Z";
+  const endDate = new Date(start);
+  endDate.setUTCMonth(endDate.getUTCMonth() + 1);
+  const end = endDate.toISOString();
+  const usageSql = licenseId
+    ? `SELECT license_id, month_utc, credits_used, tasks_run, updated_at
+       FROM headless_monthly_usage WHERE month_utc = ? AND license_id = ?`
+    : `SELECT license_id, month_utc, credits_used, tasks_run, updated_at
+       FROM headless_monthly_usage WHERE month_utc = ? ORDER BY license_id`;
+  const usage = licenseId
+    ? await db.all(usageSql, [month, licenseId])
+    : await db.all(usageSql, [month]);
+  const costSql = licenseId
+    ? `SELECT license_id,
+              COUNT(*) AS runs,
+              SUM(COALESCE(input_tokens, 0)) AS input_tokens,
+              SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+              SUM(COALESCE(estimated_cost_usd, 0)) AS estimated_cost_usd
+       FROM headless_cost_log
+       WHERE created_at >= ? AND created_at < ? AND license_id = ?
+       GROUP BY license_id`
+    : `SELECT license_id,
+              COUNT(*) AS runs,
+              SUM(COALESCE(input_tokens, 0)) AS input_tokens,
+              SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+              SUM(COALESCE(estimated_cost_usd, 0)) AS estimated_cost_usd
+       FROM headless_cost_log
+       WHERE created_at >= ? AND created_at < ?
+       GROUP BY license_id
+       ORDER BY license_id`;
+  const costs = licenseId
+    ? await db.all(costSql, [start, end, licenseId])
+    : await db.all(costSql, [start, end]);
+  const byLicense = new Map();
+  for (const row of usage) {
+    byLicense.set(row.license_id, {
+      license_id: row.license_id,
+      month_utc: row.month_utc,
+      credits_used: Number(row.credits_used || 0),
+      tasks_run: Number(row.tasks_run || 0),
+      runs: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      estimated_cost_usd: 0,
+    });
+  }
+  for (const row of costs) {
+    const current = byLicense.get(row.license_id) || {
+      license_id: row.license_id,
+      month_utc: month,
+      credits_used: 0,
+      tasks_run: 0,
+      runs: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      estimated_cost_usd: 0,
+    };
+    current.runs = Number(row.runs || 0);
+    current.input_tokens = Number(row.input_tokens || 0);
+    current.output_tokens = Number(row.output_tokens || 0);
+    current.estimated_cost_usd = Number(row.estimated_cost_usd || 0);
+    byLicense.set(row.license_id, current);
+  }
+  return {
+    month_utc: month,
+    timezone: "UTC",
+    cap_default: DEFAULT_HEADLESS_CREDIT_CAP,
+    cap_note: CAP_DEFAULT_NOTE,
+    licenses: Array.from(byLicense.values()),
+  };
+}
