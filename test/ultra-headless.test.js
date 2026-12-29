@@ -807,6 +807,10 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     assert.equal(Number(after.needs_approval), 1);
     assert.equal(after.approved_at, null);
     assert.equal(after.next_run_at, past);
+    assert.equal((await env.__testShared.db.all(
+      `SELECT * FROM cron_index WHERE license_id = ?`,
+      [created.license_id],
+    )).length, 0);
     assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
     assert.equal(ai.calls.length, 0);
     const usage = await env.__testShared.db.all(`SELECT credits_used FROM headless_monthly_usage`);
@@ -847,5 +851,135 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     assert.equal(ai.calls.length, 0);
     const usage = await env.__testShared.db.all(`SELECT credits_used FROM headless_monthly_usage`);
     assert.equal(usage.length, 0);
+  });
+
+  it("does not let 50 overdue unapproved tasks on one license delay another license", async () => {
+    const { env, silos } = await makeEnv();
+    const createdA = await register(env, KEY);
+    const keyB = "FL-ULTRA-BBBB";
+    const createdB = await register(env, keyB);
+    const older = "2000-01-01T00:00:00.000Z";
+    const newer = "2000-01-02T00:00:00.000Z";
+    const future = "2999-01-01T00:00:00.000Z";
+    for (let i = 0; i < 50; i++) {
+      const queued = await mcp(env, KEY, "tasks", {
+        action: "queue",
+        request: "Unapproved overdue " + i,
+        assigned_ai: "Claude",
+        needs_approval: true,
+        next_run_at: future,
+        force: true,
+      });
+      assert.equal(queued.isError, false, queued.text);
+    }
+    const sqlA = sqlOf(silos, createdA.license_id);
+    sqlA.run(`UPDATE tasks SET next_run_at = ?`, [older]);
+    await env.__testShared.db.run(
+      `UPDATE cron_index SET next_run_at = ? WHERE license_id = ?`,
+      [older, createdA.license_id],
+    );
+    const queuedB = await mcp(env, keyB, "tasks", {
+      action: "queue",
+      request: "Approved due on B",
+      assigned_ai: "Claude",
+      next_run_at: future,
+    });
+    assert.equal(queuedB.isError, false, queuedB.text);
+    const sqlB = sqlOf(silos, createdB.license_id);
+    sqlB.run(`UPDATE tasks SET next_run_at = ? WHERE task_no = 1`, [newer]);
+    await env.__testShared.db.run(
+      `UPDATE cron_index SET next_run_at = ? WHERE license_id = ?`,
+      [newer, createdB.license_id],
+    );
+    const { runDueCrons } = await import("../v1/server.js");
+    const first = await runDueCrons(env);
+    assert.equal(first.due, 50);
+    assert.equal(sqlB.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "scheduled");
+    const second = await runDueCrons(env);
+    assert.equal(second.due, 1);
+    assert.equal(sqlB.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "inbox");
+    assert.equal(sqlA.all("SELECT COUNT(*) AS n FROM tasks WHERE status = 'needs_approval'")[0].n, 50);
+  });
+
+  it("fires an unapproved overdue task after it is approved", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    const future = "2999-01-01T00:00:00.000Z";
+    await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Approve after due",
+      assigned_ai: "Claude",
+      needs_approval: true,
+      next_run_at: future,
+    });
+    const sql = sqlOf(silos, created.license_id);
+    const past = "2000-01-01T00:00:00.000Z";
+    sql.run(`UPDATE tasks SET next_run_at = ? WHERE task_no = 1`, [past]);
+    await env.__testShared.db.run(
+      `UPDATE cron_index SET next_run_at = ? WHERE license_id = ?`,
+      [past, created.license_id],
+    );
+    const { runDueCrons } = await import("../v1/server.js");
+    await runDueCrons(env);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "needs_approval");
+    assert.equal((await env.__testShared.db.all(`SELECT * FROM cron_index WHERE license_id = ?`, [created.license_id])).length, 0);
+    const approved = await mcp(env, KEY, "tasks", {
+      action: "note",
+      task_no: 1,
+      body: "Approved after due",
+      approve: true,
+    });
+    assert.equal(approved.isError, false, approved.text);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "inbox");
+  });
+
+  it("reindexes an approved future task and an unarchived scheduled task", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    const future = "2999-01-01T00:00:00.000Z";
+    await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Approve future after skip",
+      assigned_ai: "Claude",
+      needs_approval: true,
+      next_run_at: future,
+    });
+    const sql = sqlOf(silos, created.license_id);
+    const approved = await mcp(env, KEY, "tasks", {
+      action: "note",
+      task_no: 1,
+      body: "Approved for later",
+      approve: true,
+    });
+    assert.equal(approved.isError, false, approved.text);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "scheduled");
+    const taskId = sql.all("SELECT id FROM tasks WHERE task_no = 1")[0].id;
+    const rows = await env.__testShared.db.all(
+      `SELECT status, next_run_at FROM cron_index WHERE license_id = ? AND task_id = ?`,
+      [created.license_id, taskId],
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "scheduled");
+    assert.equal(rows[0].next_run_at, future);
+
+    await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "Archive then restore",
+      assigned_ai: "Claude",
+      next_run_at: future,
+      force: true,
+    });
+    const archived = await mcp(env, KEY, "tasks", { action: "archive", task_no: 2 });
+    assert.equal(archived.isError, false, archived.text);
+    const restored = await mcp(env, KEY, "tasks", { action: "unarchive", task_no: 2 });
+    assert.equal(restored.isError, false, restored.text);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 2")[0].status, "scheduled");
+    const restoredId = sql.all("SELECT id FROM tasks WHERE task_no = 2")[0].id;
+    const restoredIndex = await env.__testShared.db.all(
+      `SELECT status, next_run_at FROM cron_index WHERE license_id = ? AND task_id = ?`,
+      [created.license_id, restoredId],
+    );
+    assert.equal(restoredIndex.length, 1);
+    assert.equal(restoredIndex[0].next_run_at, future);
   });
 });
