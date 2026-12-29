@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import worker, { runTrialMaintenance } from "../worker.js";
+import worker, { runTrialMaintenance, sendHeldTrialKeys } from "../worker.js";
 import { ADMIN_KEY, makeEnv, sqlOf } from "../v1/harness.js";
 import { metricPlan } from "../v1/silo.js";
 import { runSweeps } from "../v1/server.js";
@@ -37,6 +37,22 @@ async function signup(env, email, extra) {
   const body = await res.json();
   const key = await env.LICENSES.get("license-email:" + String(email || "").trim().toLowerCase());
   return { status: res.status, body, key };
+}
+
+async function startTrial(env, email, extra) {
+  const created = await signup(env, email, extra);
+  const prevFetch = env.fetch;
+  const prevResend = env.RESEND_API_KEY;
+  env.RESEND_API_KEY = "re_test";
+  env.fetch = async () => new Response("{}", { status: 200 });
+  await env.LICENSES.put("trial-release:hands-free-polling", "on");
+  await sendHeldTrialKeys(env, { now: new Date("2027-01-02T17:00:00.000Z"), dryRun: false });
+  if (prevFetch) env.fetch = prevFetch;
+  else delete env.fetch;
+  if (prevResend) env.RESEND_API_KEY = prevResend;
+  else delete env.RESEND_API_KEY;
+  await env.LICENSES.put("trial-release:hands-free-polling", "off");
+  return created;
 }
 
 async function mcp(env, key, name, args) {
@@ -158,7 +174,7 @@ describe("free premium ultra trial", () => {
     ).action, "ignore");
   });
 
-  it("starts a no-card Premium trial in KV and D1, and repeats the same email", async () => {
+  it("stores a held no-card signup in KV and D1, and repeats the same email", async () => {
     const { env, shared } = await makeEnv();
     const logs = [];
     const orig = console.log;
@@ -172,29 +188,35 @@ describe("free premium ultra trial", () => {
       assert.equal(created.status, 200);
       assert.deepEqual(created.body, {
         ok: true,
-        message: "Check your email for your Fleetly setup link and license key.",
+        message: "You're signed up for the FleetlyBots Premium trial. We'll email your license key when trials open. The 30 days start when the key is sent.",
       });
       assert.equal(JSON.stringify(created.body).includes("FL-"), false);
       assert.match(created.key, /^FL-/);
       const stored = await env.LICENSES.get("license:" + created.key, "json");
-      assert.equal(Date.parse(stored.trial_ends_at) - Date.parse(stored.trial_started_at), TRIAL_MS);
-      assert.equal(logs.some(line => line.includes("trial_started") && line.includes(stored.trial_started_at)), true);
+      assert.equal(stored.trial_started_at, null);
+      assert.equal(stored.trial_ends_at, null);
+      assert.equal(stored.key_sent_at, null);
+      assert.equal(logs.some(line => line.includes("trial_signup_held")), true);
+      assert.equal(logs.some(line => line.includes("\"event\":\"trial_started\"")), false);
       assert.equal(logs.some(line => line.includes(created.key)), false);
 
       assert.equal(stored.status, "active");
-      assert.equal(stored.plan_status, "trialing");
+      assert.equal(stored.plan_status, "held");
       assert.equal(stored.plan, "premium");
       assert.equal(stored.legacy_plan, null);
+      assert.equal(stored.name, "Trial User");
       assert.equal(await env.LICENSES.get("license-email:ada.trial@example.com"), created.key);
+      const pending = await env.LICENSES.get("trial-signup:ada.trial@example.com", "json");
+      assert.equal(pending.email, "ada.trial@example.com");
+      assert.equal(pending.key_held, true);
 
       const row = (await shared.db.all(
         `SELECT plan_tier, plan_status, trial_started_at, trial_ends_at, paid_tier, legacy_plan, status
          FROM licenses`,
       ))[0];
-      assert.equal(row.plan_tier, "premium");
-      assert.equal(row.plan_status, "trialing");
-      assert.equal(row.trial_ends_at, stored.trial_ends_at);
-      assert.equal(row.trial_started_at, stored.trial_started_at);
+      assert.equal(row.plan_status, "held");
+      assert.equal(row.trial_ends_at, null);
+      assert.equal(row.trial_started_at, null);
       assert.equal(row.paid_tier, null);
       assert.equal(row.legacy_plan, null);
       assert.equal(row.status, "active");
@@ -227,7 +249,7 @@ describe("free premium ultra trial", () => {
     assert.match(blocked.body.message, /hour/);
   });
 
-  it("emails setup when Resend is configured", async () => {
+  it("does not email a key at signup even when Resend is configured", async () => {
     const { env } = await makeEnv();
     const sent = [];
     env.RESEND_API_KEY = "re_test";
@@ -238,18 +260,15 @@ describe("free premium ultra trial", () => {
     const created = await signup(env, "mail@example.com");
     assert.deepEqual(created.body, {
       ok: true,
-      message: "Check your email for your Fleetly setup link and license key.",
+      message: "You're signed up for the FleetlyBots Premium trial. We'll email your license key when trials open. The 30 days start when the key is sent.",
     });
     assert.equal(JSON.stringify(created.body).includes(created.key), false);
-    assert.equal(sent.length, 1);
-    assert.match(sent[0].url, /api\.resend\.com/);
-    assert.match(sent[0].body, /Premium trial, no card/);
-    assert.match(sent[0].body, new RegExp(created.key));
+    assert.equal(sent.length, 0);
   });
 
   it("drops an expired trial to Free on read without deleting tasks or the key", async () => {
     const { env, shared, silos } = await makeEnv();
-    const created = await signup(env, "expire@example.com");
+    const created = await startTrial(env, "expire@example.com");
     const key = created.key;
     const queued = await mcp(env, key, "tasks", { action: "queue", request: "keep this task" });
     assert.equal(queued.isError, false);
@@ -292,7 +311,7 @@ describe("free premium ultra trial", () => {
 
   it("enforces named AI slots and the monthly task cap, and still serves reads", async () => {
     const { env, silos, shared } = await makeEnv();
-    const created = await signup(env, "caps@example.com");
+    const created = await startTrial(env, "caps@example.com");
     const key = created.key;
     const record = await env.LICENSES.get("license:" + key, "json");
     record.trial_ends_at = new Date(Date.now() - 1000).toISOString();
@@ -337,7 +356,7 @@ describe("free premium ultra trial", () => {
   it("caps Premium at 4 slots and 300 tasks, and Ultra at 1500 tasks with every slot", async () => {
     const { env, silos, shared } = await makeEnv();
     async function asPaid(email, tier) {
-      const created = await signup(env, email);
+      const created = await startTrial(env, email);
       const record = await env.LICENSES.get("license:" + created.key, "json");
       record.plan_status = "active";
       record.paid_tier = tier;
@@ -415,7 +434,7 @@ describe("free premium ultra trial", () => {
 
   it("sends trial notices once and stamps the nightly downgrade", async () => {
     const { env } = await makeEnv();
-    const created = await signup(env, "notices@example.com");
+    const created = await startTrial(env, "notices@example.com");
     const key = created.key;
     const record = await env.LICENSES.get("license:" + key, "json");
     const started = new Date("2026-01-01T00:00:00.000Z");
@@ -626,7 +645,7 @@ describe("free premium ultra trial", () => {
 
   it("runs trial maintenance from the nightly cron", async () => {
     const { env } = await makeEnv();
-    const created = await signup(env, "cron@example.com");
+    const created = await startTrial(env, "cron@example.com");
     const record = await env.LICENSES.get("license:" + created.key, "json");
     record.trial_started_at = new Date(Date.now() - 31 * DAY).toISOString();
     record.trial_ends_at = new Date(Date.now() - DAY).toISOString();
@@ -651,24 +670,24 @@ describe("free premium ultra trial", () => {
       return new Response("{}", { status: 200 });
     };
     const created = await signup(env, "revoked@example.com");
-    assert.equal(sent.length, 1);
+    assert.equal(sent.length, 0);
     const record = await env.LICENSES.get("license:" + created.key, "json");
     record.status = "revoked";
     await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
     const again = await signup(env, "revoked@example.com");
     assert.equal(again.status, 200);
     assert.deepEqual(again.body, created.body);
-    assert.equal(sent.length, 1);
+    assert.equal(sent.length, 0);
     assert.equal(JSON.stringify(again.body).includes(created.key), false);
     record.status = "deactivated";
     await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
     const deactivated = await signup(env, "revoked@example.com");
     assert.equal(deactivated.status, 200);
     assert.deepEqual(deactivated.body, created.body);
-    assert.equal(sent.length, 1);
+    assert.equal(sent.length, 0);
   });
 
-  it("resends setup email with the paid or legacy plan, not trial copy", async () => {
+  it("does not email a key on repeat signup for a paid or legacy plan", async () => {
     const { env } = await makeEnv();
     const sent = [];
     env.RESEND_API_KEY = "re_test";
@@ -677,8 +696,7 @@ describe("free premium ultra trial", () => {
       return new Response("{}", { status: 200 });
     };
     const created = await signup(env, "plan-mail@example.com");
-    assert.match(sent[0], /Premium trial, no card/);
-    assert.match(sent[0], /On day 31/);
+    assert.equal(sent.length, 0);
     const record = await env.LICENSES.get("license:" + created.key, "json");
     record.plan_status = "active";
     record.paid_tier = "ultra";
@@ -688,12 +706,7 @@ describe("free premium ultra trial", () => {
     await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
     const paid = await signup(env, "plan-mail@example.com");
     assert.deepEqual(paid.body, created.body);
-    assert.equal(sent.length, 2);
-    assert.match(sent[1], /Your Fleetly plan is Ultra/);
-    assert.match(sent[1], new RegExp(created.key));
-    assert.equal(/Premium trial/.test(sent[1]), false);
-    assert.equal(/day 31/.test(sent[1]), false);
-    assert.equal(/runs until/.test(sent[1]), false);
+    assert.equal(sent.length, 0);
 
     record.legacy_plan = "membership";
     record.plan = "membership";
@@ -703,16 +716,12 @@ describe("free premium ultra trial", () => {
     await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
     const legacy = await signup(env, "plan-mail@example.com");
     assert.deepEqual(legacy.body, created.body);
-    assert.equal(sent.length, 3);
-    assert.match(sent[2], /Your Fleetly plan is Membership/);
-    assert.equal(/Premium trial/.test(sent[2]), false);
-    assert.equal(/day 31/.test(sent[2]), false);
-    assert.equal(/runs until/.test(sent[2]), false);
+    assert.equal(sent.length, 0);
   });
 
   it("hides Free history older than 30 days without deleting it", async () => {
     const { env, shared, silos } = await makeEnv();
-    const created = await signup(env, "history@example.com");
+    const created = await startTrial(env, "history@example.com");
     const record = await env.LICENSES.get("license:" + created.key, "json");
     record.trial_ends_at = new Date(Date.now() - 1000).toISOString();
     await env.LICENSES.put("license:" + created.key, JSON.stringify(record));
@@ -752,7 +761,7 @@ describe("free premium ultra trial", () => {
   it("syncs trial expiry and Stripe upgrades for OAuth and connection keys", async () => {
     const { env, shared } = await makeEnv();
     stripeEnv(env);
-    const created = await signup(env, "oauth-tier@example.com");
+    const created = await startTrial(env, "oauth-tier@example.com");
     const tokenRes = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/oauth/token", {
       method: "POST",
       headers: { authorization: "Bearer " + created.key },
@@ -802,7 +811,7 @@ describe("free premium ultra trial", () => {
   it("recovers a paid tier when checkout follows subscription.created and when invoice.paid arrives", async () => {
     const { env } = await makeEnv();
     stripeEnv(env);
-    const created = await signup(env, "late-pay@example.com");
+    const created = await startTrial(env, "late-pay@example.com");
     const early = await postWebhook(env, {
       id: "evt_sub_before_checkout",
       livemode: true,

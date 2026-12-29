@@ -45,6 +45,7 @@ export const BLOCKED_COLUMNS = new Set([
   "notify_email",
   "schedule_json",
   "ping_token_hash",
+  "ping_token_enc",
   "wrapped_data_key",
   "key_hash",
   "token",

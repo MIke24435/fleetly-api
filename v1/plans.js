@@ -58,6 +58,7 @@ export function effectiveTier(record, now = new Date()) {
   if (isLegacyRecord(record)) return legacyTier(record);
   const status = String(record.plan_status || "").trim().toLowerCase();
   const nowMs = asDate(now).getTime();
+  if (status === "held") return "free";
   if (status === "trialing") {
     const ends = Date.parse(record.trial_ends_at || "");
     if (Number.isFinite(ends) && nowMs < ends) return "premium";
@@ -76,7 +77,7 @@ export function effectiveTier(record, now = new Date()) {
 export function isTierBilling(record) {
   if (!record || isLegacyRecord(record)) return false;
   const status = String(record.plan_status || "").trim().toLowerCase();
-  if (status === "trialing" || status === "active" || status === "past_due" || status === "canceled" || status === "free") {
+  if (status === "held" || status === "trialing" || status === "active" || status === "past_due" || status === "canceled" || status === "free") {
     return true;
   }
   return NEW_TIERS.has(planName(record));
@@ -90,15 +91,16 @@ export function trialWindow(now = new Date()) {
   };
 }
 
-export function trialLicenseRecord({ email, name, now }) {
-  const window = trialWindow(now || new Date());
+export function trialLicenseRecord({ email, name, now, held }) {
+  const created = asDate(now || new Date()).toISOString();
+  const window = held ? { trial_started_at: null, trial_ends_at: null } : trialWindow(now || new Date());
   return {
     email: email,
     name: name || "",
     status: "active",
     plan: "premium",
     plan_tier: "premium",
-    plan_status: "trialing",
+    plan_status: held ? "held" : "trialing",
     trial_started_at: window.trial_started_at,
     trial_ends_at: window.trial_ends_at,
     downgraded_at: null,
@@ -106,10 +108,22 @@ export function trialLicenseRecord({ email, name, now }) {
     stripe_price_id: null,
     legacy_plan: null,
     trial_notice_sent: null,
-    created: window.trial_started_at,
+    created: created,
     source: "no_card_trial",
     test: false,
+    key_sent_at: held ? null : created,
   };
+}
+
+export function startTrialClock(record, now) {
+  const window = trialWindow(now || new Date());
+  record.plan_status = "trialing";
+  record.plan = "premium";
+  record.plan_tier = "premium";
+  record.trial_started_at = window.trial_started_at;
+  record.trial_ends_at = window.trial_ends_at;
+  record.key_sent_at = window.trial_started_at;
+  return record;
 }
 
 export function noticeSentMap(value) {
@@ -163,8 +177,14 @@ function same(left, right) {
 export function billingSnapshot(record, now = new Date()) {
   const legacy = isLegacyRecord(record);
   const sent = noticeSentString(noticeSentMap(record && record.trial_notice_sent));
+  const status = record && record.plan_status ? String(record.plan_status).trim().toLowerCase() : "";
+  // Held keys are unusable, but the stored tier stays the Premium trial they
+  // signed up for. Access is gated on plan_status, not on this column.
+  const heldTier = !legacy && status === "held"
+    ? String((record && (record.plan_tier || record.plan)) || "premium").trim().toLowerCase() || "premium"
+    : null;
   return {
-    plan_tier: effectiveTier(record, now),
+    plan_tier: heldTier || effectiveTier(record, now),
     plan_status: legacy ? null : (record && record.plan_status ? String(record.plan_status) : null),
     trial_started_at: record && record.trial_started_at || null,
     trial_ends_at: record && record.trial_ends_at || null,
