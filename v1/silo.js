@@ -271,6 +271,7 @@ function spoken(view, lines, extra) {
     data: opts.data,
     task: opts.task,
     write: opts.write,
+    deliver: opts.deliver || null,
   };
 }
 
@@ -358,6 +359,7 @@ export async function runTool(ctx, tool, action, args) {
   const result = await perform(ctx, tool, action, args || {});
   const elapsedMs = Math.max(0, Math.round(performance.now() - started));
   await persistSideEffects(ctx, result, elapsedMs);
+  markDeliveredResults(ctx, result.deliver);
   return {
     summary: result.summary,
     link: result.link || null,
@@ -620,13 +622,6 @@ async function listTasks(ctx, args) {
         result_md: resultText || null,
       });
     }
-    const deliveredAt = ctx.now();
-    for (const row of finished) {
-      ctx.sql.run(
-        "UPDATE tasks SET result_delivered_at = ? WHERE id = ? AND result_delivered_at IS NULL",
-        [deliveredAt, row.id],
-      );
-    }
   }
   return spoken("My Tasks", lines, {
     summary: finished.length
@@ -642,6 +637,7 @@ async function listTasks(ctx, args) {
       finished_requested: finishedData,
     },
     write: finished.length ? { stage: "list", status: "open", task_category: "ops", vendor: vendor || "" } : null,
+    deliver: finished.map(row => row.id),
   });
 }
 
@@ -1006,13 +1002,6 @@ async function listConnectionTasks(ctx, args) {
         result_md: resultText || null,
       });
     }
-    const deliveredAt = ctx.now();
-    for (const row of finished) {
-      ctx.sql.run(
-        "UPDATE tasks SET result_delivered_at = ? WHERE id = ? AND result_delivered_at IS NULL",
-        [deliveredAt, row.id],
-      );
-    }
   }
   const openSummary = rows.length
     ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who
@@ -1045,6 +1034,7 @@ async function listConnectionTasks(ctx, args) {
       task_category: "ops",
       vendor: ctx.actor.vendor,
     },
+    deliver: finished.map(row => row.id),
   });
 }
 
@@ -2975,7 +2965,28 @@ async function syncOpenCounts(ctx) {
   );
   const counts = {};
   for (const row of rows) counts[row.vendor] = Number(row.n);
-  await writeOpenCounts(ctx.kv, ctx.license.id, counts);
+  try {
+    await writeOpenCounts(ctx.kv, ctx.license.id, counts);
+  } catch (err) {
+    // The task write already committed. A KV 429 or outage must not turn
+    // that saved work into HTTP 500. The next successful write refreshes counts.
+    console.log(JSON.stringify({
+      event: "open_counts_write_failed",
+      source_id: ctx.pepper && ctx.license ? await hmacHex(ctx.pepper, ctx.license.id) : "redacted",
+    }));
+  }
+}
+
+function markDeliveredResults(ctx, ids) {
+  if (!ids || !ids.length) return;
+  if (!tableColumns(ctx.sql, "tasks").has("result_delivered_at")) return;
+  const deliveredAt = ctx.now();
+  for (const id of ids) {
+    ctx.sql.run(
+      "UPDATE tasks SET result_delivered_at = ? WHERE id = ? AND result_delivered_at IS NULL",
+      [deliveredAt, id],
+    );
+  }
 }
 
 async function syncCron(ctx, task) {
@@ -4127,8 +4138,22 @@ export async function runLicenseHeadlessAlarm(ctx) {
 export async function persistSideEffects(ctx, result, elapsedMs = 0) {
   if (!result || !result.write) return;
   await syncOpenCounts(ctx);
-  if (result.task) await syncCron(ctx, result.task);
-  await emit(ctx, Object.assign({}, result.write, { tool_latency_ms: elapsedMs }));
+  try {
+    if (result.task) await syncCron(ctx, result.task);
+  } catch (err) {
+    console.log(JSON.stringify({
+      event: "cron_sync_failed",
+      source_id: ctx.pepper && ctx.license ? await hmacHex(ctx.pepper, ctx.license.id) : "redacted",
+    }));
+  }
+  try {
+    await emit(ctx, Object.assign({}, result.write, { tool_latency_ms: elapsedMs }));
+  } catch (err) {
+    console.log(JSON.stringify({
+      event: "metric_write_failed",
+      source_id: ctx.pepper && ctx.license ? await hmacHex(ctx.pepper, ctx.license.id) : "redacted",
+    }));
+  }
 }
 
 function requiredText(value, code, message) {

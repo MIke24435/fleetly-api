@@ -53,7 +53,7 @@ The FleetlyBots V1.0 web dashboard is served at `/app/` on `mcp.fleetlybots.com`
 
 The owner can fetch or replace a check link with the license key. `GET /api/v1/connections/ping-url?vendor=Muse` returns the current URL when the silo still holds an encrypted copy. `POST /api/v1/connections/ping-url` with `{ "vendor": "Muse", "rotate": true }` issues a new URL and invalidates the old one. Connection keys and public callers cannot use these routes. The dashboard Fleet page offers Copy check link and Replace for the signed-in owner. Replace asks for confirmation because the old link stops working.
 
-`GET /api/v1/task-counts` returns per-AI queued and working counts with no 20-row cap. `GET /api/v1/tasks` pages the owner task list with `limit` and `cursor` and includes the same counts. MCP `tasks` `list` accepts the same `limit` and `cursor` and reports `Queued+working`. Pollers should use the count route rather than counting a single list page.
+Open-task KV counts are a cache. A failed KV write does not fail the task write that already committed. `GET /api/v1/task-counts` returns per-AI queued and working counts with no 20-row cap. `GET /api/v1/tasks` pages the owner task list with `limit` and `cursor` and includes the same counts. MCP `tasks` `list` accepts the same `limit` and `cursor` and reports `Queued+working`. Pollers should use the count route rather than counting a single list page.
 
 `POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key,
 the `X-Fleetly-Key` header, or an OAuth access token. An OAuth-only app
