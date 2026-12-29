@@ -3823,8 +3823,29 @@ function signupPlanLabel(record) {
   return tier ? String(tier).charAt(0).toUpperCase() + String(tier).slice(1) : "Fleetly";
 }
 
-async function sendTrialEmail(env, email, key, record, created) {
-  if (!env || !env.RESEND_API_KEY || !email) return { sent: false, reason: "no_api_key_or_email" };
+function trialKeyIdempotencyKey(licenseId, version) {
+  const id = String(licenseId || "").trim();
+  const issued = Number(version);
+  if (!id || !Number.isFinite(issued) || issued < 1) return "";
+  return "trial-key-" + id + "-v" + String(Math.floor(issued));
+}
+
+async function trialKeySendIdentity(shared, key) {
+  if (!shared || typeof shared.getAuth !== "function" || !key) return null;
+  const row = await shared.getAuth(await sha256Hex(key));
+  if (!row || !row.license_id) return null;
+  let version = 1;
+  if (typeof shared.countLicenseKeys === "function") {
+    const counted = await shared.countLicenseKeys(row.license_id);
+    if (counted > 0) version = counted;
+  }
+  const idempotencyKey = trialKeyIdempotencyKey(row.license_id, version);
+  if (!idempotencyKey) return null;
+  return { license_id: row.license_id, version, idempotency_key: idempotencyKey };
+}
+
+async function sendTrialEmail(env, email, key, record, created, idempotencyKey) {
+  if (!env || !env.RESEND_API_KEY || !email) return { sent: false, reason: "no_api_key_or_email", rejected: true };
   const base = ((env.FLEETLY_PUBLIC_BASE) || "https://mcp.fleetlybots.com").replace(/\/$/, "");
   const safeKey = escapeHtml(key);
   const liveTrial = created || signupLiveTrial(record);
@@ -3840,12 +3861,14 @@ async function sendTrialEmail(env, email, key, record, created) {
     + escapeHtml(base + "/mcp") + ".</p>"
     + "<p><a href=\"https://fleetlybots.com/#pricing\">Premium and Ultra plans</a></p>";
   try {
+    const headers = {
+      "Authorization": "Bearer " + env.RESEND_API_KEY,
+      "Content-Type": "application/json",
+    };
+    if (idempotencyKey) headers["Idempotency-Key"] = String(idempotencyKey);
     const res = await http(env)("https://api.resend.com/emails", {
       method: "POST",
-      headers: {
-        "Authorization": "Bearer " + env.RESEND_API_KEY,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: JSON.stringify({
         from: "FleetlyBots <hello@fleetlybots.com>",
         to: [email],
@@ -3853,10 +3876,16 @@ async function sendTrialEmail(env, email, key, record, created) {
         html,
       }),
     });
-    if (!res.ok) return { sent: false, reason: "resend_" + res.status };
-    return { sent: true };
+    if (!res || typeof res.status !== "number") {
+      return { sent: false, reason: "ambiguous_response", ambiguous: true };
+    }
+    if (res.ok) return { sent: true };
+    if (res.status >= 400 && res.status < 500) {
+      return { sent: false, reason: "resend_" + res.status, rejected: true };
+    }
+    return { sent: false, reason: "resend_" + res.status, ambiguous: true };
   } catch (e) {
-    return { sent: false, reason: "fetch_error" };
+    return { sent: false, reason: "fetch_error", ambiguous: true };
   }
 }
 
@@ -4216,11 +4245,18 @@ async function sendOneHeldTrialKey(env, item, now) {
     return { sent: false, skipped: true, reason: "already_sent" };
   }
   const email = String(afterClaim.email || "").trim().toLowerCase();
+  let identity = null;
+  try { identity = await trialKeySendIdentity(shared, item.key); } catch (e) { identity = null; }
+  if (!identity) {
+    await releaseHeldTrialSendClaim(shared, item.key);
+    await markHeldTrialSendPending(env, item.key, email, "license_identity_missing");
+    return { sent: false, skipped: false, reason: "license_identity_missing" };
+  }
   const preview = Object.assign({}, afterClaim);
   startTrialClock(preview, now);
-  const mail = await sendTrialEmail(env, email, item.key, preview, true);
+  const mail = await sendTrialEmail(env, email, item.key, preview, true, identity.idempotency_key);
   if (!mail.sent) {
-    await releaseHeldTrialSendClaim(shared, item.key);
+    if (!mail.ambiguous) await releaseHeldTrialSendClaim(shared, item.key);
     await markHeldTrialSendPending(env, item.key, email, mail.reason || "not_sent");
     return { sent: false, skipped: false, reason: mail.reason || "not_sent" };
   }
