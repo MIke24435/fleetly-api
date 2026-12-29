@@ -860,6 +860,17 @@ export function createShared(db, options) {
       return Number(taken && taken.changes || 0) > 0;
     },
 
+    async getTrialKeySendClaim(licenseKeyHash) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash) return null;
+      const rows = await db.all(
+        `SELECT license_key_hash, claimed_at, sent_at
+         FROM trial_key_send_claims WHERE license_key_hash = ?`,
+        [hash],
+      );
+      return rows[0] || null;
+    },
+
     async markTrialKeySendClaimed(licenseKeyHash, sentAt) {
       const hash = String(licenseKeyHash || "").trim();
       if (!hash) return;

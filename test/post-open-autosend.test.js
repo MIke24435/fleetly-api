@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import worker, { sendHeldTrialKeys } from "../worker.js";
 import { ADMIN_KEY, makeEnv } from "../v1/harness.js";
+import { sha256Hex } from "../v1/crypto.js";
 import { TRIAL_MS } from "../v1/plans.js";
 import {
   POST_OPEN_AUTOSEND_KV,
+  TRIAL_SEND_CLAIM_STALE_MS,
   TRIALS_OPEN_KV,
 } from "../v1/trial-hold.js";
 
@@ -268,5 +270,155 @@ describe("post-open trial auto-send", () => {
     const created = await signup(env, "admin-open@example.com");
     assert.deepEqual(created.body, SENT);
     assert.equal((await licenseFor(env, "admin-open@example.com")).stored.plan_status, "trialing");
+  });
+
+  it("opens trials only after a batch that actually sends at least one key", async () => {
+    const dry = await makeEnv();
+    mockMail(dry.env);
+    await signup(dry.env, "dry-open@example.com");
+    await dry.env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const dryRun = await sendHeldTrialKeys(dry.env, { now: new Date(AFTER_OPEN), dryRun: true });
+    assert.equal(dryRun.sent, 0);
+    assert.equal(await dry.env.LICENSES.get(TRIALS_OPEN_KV), null);
+
+    const empty = await makeEnv();
+    mockMail(empty.env);
+    await empty.env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const none = await sendHeldTrialKeys(empty.env, { now: new Date(AFTER_OPEN), dryRun: false });
+    assert.equal(none.held, 0);
+    assert.equal(none.sent, 0);
+    assert.equal(await empty.env.LICENSES.get(TRIALS_OPEN_KV), null);
+
+    const failed = await makeEnv();
+    mockMail(failed.env, 500);
+    await signup(failed.env, "all-fail@example.com");
+    await failed.env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const allFailed = await sendHeldTrialKeys(failed.env, { now: new Date(AFTER_OPEN), dryRun: false });
+    assert.equal(allFailed.sent, 0);
+    assert.equal(allFailed.failed, 1);
+    assert.equal(await failed.env.LICENSES.get(TRIALS_OPEN_KV), null);
+    assert.equal((await licenseFor(failed.env, "all-fail@example.com")).stored.plan_status, "held");
+
+    const ok = await makeEnv();
+    mockMail(ok.env);
+    await signup(ok.env, "one-sent@example.com");
+    await ok.env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const sent = await sendHeldTrialKeys(ok.env, { now: new Date(AFTER_OPEN), dryRun: false });
+    assert.equal(sent.sent, 1);
+    assert.equal(await ok.env.LICENSES.get(TRIALS_OPEN_KV), "on");
+  });
+
+  it("does not auto-send when D1 is unbound or the claim insert fails", async () => {
+    const unbound = await makeEnv();
+    const unboundMail = mockMail(unbound.env);
+    unbound.env.__trialNow = AFTER_OPEN;
+    unbound.env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await unbound.env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await unbound.env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    delete unbound.env.__testShared;
+    const held = await signup(unbound.env, "no-d1@example.com");
+    assert.equal(held.status, 200);
+    assert.deepEqual(held.body, HELD);
+    assert.equal(unboundMail.length, 0);
+    const unboundRow = await licenseFor(unbound.env, "no-d1@example.com");
+    assert.equal(unboundRow.stored.plan_status, "held");
+    const pending = await unbound.env.LICENSES.get("license-email-pending:" + unboundRow.key, "json");
+    assert.equal(pending.reason, "d1_unavailable");
+
+    const claimFail = await makeEnv();
+    const claimMail = mockMail(claimFail.env);
+    claimFail.env.__trialNow = AFTER_OPEN;
+    claimFail.env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await claimFail.env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await claimFail.env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    claimFail.shared.claimTrialKeySend = async () => { throw new Error("d1_claim_failed"); };
+    const failed = await signup(claimFail.env, "claim-fail@example.com");
+    assert.equal(failed.status, 200);
+    assert.deepEqual(failed.body, HELD);
+    assert.equal(claimMail.length, 0);
+    assert.equal((await licenseFor(claimFail.env, "claim-fail@example.com")).stored.plan_status, "held");
+  });
+
+  it("refuses an admin batch send when D1 is unbound", async () => {
+    const { env } = await makeEnv();
+    const sent = mockMail(env);
+    await signup(env, "batch-no-d1@example.com");
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    delete env.__testShared;
+    const batch = await sendHeldTrialKeys(env, { now: new Date(AFTER_OPEN), dryRun: false });
+    assert.equal(batch.blocked, true);
+    assert.equal(batch.reason, "d1_unavailable");
+    assert.equal(batch.sent, 0);
+    assert.equal(sent.length, 0);
+    assert.equal(await env.LICENSES.get(TRIALS_OPEN_KV), null);
+    assert.equal((await licenseFor(env, "batch-no-d1@example.com")).stored.plan_status, "held");
+  });
+
+  it("audits an explicit admin trials_open change", async () => {
+    const { env, shared } = await makeEnv();
+    env.__trialNow = AFTER_OPEN;
+    const logs = [];
+    const orig = console.log;
+    console.log = (line) => logs.push(String(line));
+    try {
+      const release = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/admin/trial-release", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+        body: JSON.stringify({ hands_free_polling: true, trials_open: true }),
+      }), env);
+      assert.equal(release.status, 200);
+    } finally {
+      console.log = orig;
+    }
+    assert.equal(logs.some(line => line.includes("\"event\":\"trials_open_admin_set\"")), true);
+    assert.equal(logs.some(line => line.includes("\"old\":\"off\"") && line.includes("\"new\":\"on\"")), true);
+    assert.equal(logs.some(line => line.includes(ADMIN_KEY)), false);
+    const audit = await shared.db.all(
+      `SELECT operator_name, action, target_ref, result, created_at
+       FROM admin_audit WHERE action = 'legacy.trial-release.trials-open'`,
+    );
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0].operator_name, "qa");
+    assert.equal(audit[0].target_ref, "off->on");
+    assert.equal(audit[0].result, "ok");
+    assert.equal(typeof audit[0].created_at, "string");
+    assert.equal(JSON.stringify(audit).includes(ADMIN_KEY), false);
+  });
+
+  it("does not send a second key after a successful send whose KV record failed", async () => {
+    const { env, shared } = await makeEnv();
+    const sent = mockMail(env);
+    env.__trialNow = AFTER_OPEN;
+    await signup(env, "record-fail@example.com");
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const row = await licenseFor(env, "record-fail@example.com");
+    const origPut = env.LICENSES.put.bind(env.LICENSES);
+    env.LICENSES.put = async (key, value) => {
+      if (String(key) === "license:" + row.key && String(value).includes("\"plan_status\":\"trialing\"")) {
+        throw new Error("kv_record_failed");
+      }
+      return origPut(key, value);
+    };
+    const first = await sendHeldTrialKeys(env, { now: new Date(AFTER_OPEN), dryRun: false });
+    env.LICENSES.put = origPut;
+    assert.equal(first.sent, 1);
+    assert.equal(sent.length, 1);
+    assert.equal((await licenseFor(env, "record-fail@example.com")).stored.plan_status, "held");
+    const hash = await sha256Hex(row.key);
+    const claim = (await shared.db.all(
+      `SELECT sent_at FROM trial_key_send_claims WHERE license_key_hash = ?`,
+      [hash],
+    ))[0];
+    assert.equal(typeof claim.sent_at, "string");
+    await shared.db.run(
+      `UPDATE trial_key_send_claims SET claimed_at = ? WHERE license_key_hash = ?`,
+      [new Date(Date.parse(AFTER_OPEN) - TRIAL_SEND_CLAIM_STALE_MS - 1000).toISOString(), hash],
+    );
+
+    const retry = await sendHeldTrialKeys(env, { now: new Date("2027-01-02T17:20:00.000Z"), dryRun: false });
+    assert.equal(retry.sent, 0);
+    assert.equal(sent.length, 1);
+    const repaired = await licenseFor(env, "record-fail@example.com");
+    assert.equal(repaired.stored.key_sent_at != null, true);
   });
 });
