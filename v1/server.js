@@ -257,6 +257,8 @@ export class LicenseSilo {
       });
       if (!license) return siloJson({ ok: false, error: "isolation" }, 403);
       if (body.op === "ping-count") {
+        // Public GET /api/v1/ping/<token> returns only {"open": N}. N is this
+        // AI's claimable work plus unread finished or blocked tasks it requested.
         return siloJson({ ok: true, open: countClaimableTasks(this.sql, body.connection_id) });
       }
       if (body.op === "connection-status") {

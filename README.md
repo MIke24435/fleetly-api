@@ -49,6 +49,8 @@ an `admin_audit` row on the v1 audit chain.
 The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.
 The FleetlyBots V1.0 web dashboard is served at `/app/` on `mcp.fleetlybots.com` and at `/` on `app.fleetlybots.com`. License owners sign in with an `FL-` key. The Worker issues a signed `HttpOnly` session cookie and reads live `LicenseSilo` data. `/app/tasks` opens the Tasks tab in a browser. JSON clients that call `/app/tasks` without a browser `Accept` header still get the existing 401 JSON.
 
+`GET /api/v1/ping/<ping token>` returns only `{"open": N}`. `N` counts that AI's open assigned tasks plus unread finished or blocked tasks it requested. Reading those results with "my tasks" marks them delivered and drops the count. Owner-level queues record the requesting AI only when the call includes `requested_by`. A connection-key queue records that connection's AI.
+
 `POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key,
 the `X-Fleetly-Key` header, or an OAuth access token. An OAuth-only app
 (Gemini, ChatGPT, Claude) sends the buyer to `/oauth/authorize`, where the
