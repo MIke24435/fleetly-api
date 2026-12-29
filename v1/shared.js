@@ -6,7 +6,7 @@ import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 10;
+export const SHARED_VERSION = 11;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -187,7 +187,10 @@ export async function migrateShared(db, auditKey) {
     `CREATE TABLE IF NOT EXISTS trial_key_send_claims (
       license_key_hash TEXT PRIMARY KEY,
       claimed_at TEXT NOT NULL,
-      sent_at TEXT
+      sent_at TEXT,
+      first_attempt_at TEXT,
+      trial_started_at TEXT,
+      trial_ends_at TEXT
     )`,
   ];
   for (const statement of statements) await db.run(statement);
@@ -219,6 +222,9 @@ export async function migrateShared(db, auditKey) {
     `ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`,
     `ALTER TABLE connections ADD COLUMN ping_token_hash TEXT`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN first_attempt_at TEXT`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN trial_started_at TEXT`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN trial_ends_at TEXT`,
   ]) {
     try {
       await db.run(extra);
@@ -236,7 +242,10 @@ export async function migrateShared(db, auditKey) {
   await db.run(`CREATE TABLE IF NOT EXISTS trial_key_send_claims (
     license_key_hash TEXT PRIMARY KEY,
     claimed_at TEXT NOT NULL,
-    sent_at TEXT
+    sent_at TEXT,
+    first_attempt_at TEXT,
+    trial_started_at TEXT,
+    trial_ends_at TEXT
   )`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_email ON licenses(email)`);
   await db.run(`DROP INDEX IF EXISTS idx_licenses_canonical_email`);
@@ -845,9 +854,10 @@ export function createShared(db, options) {
       if (!hash) return false;
       const at = claimedAt || new Date().toISOString();
       const inserted = await db.run(
-        `INSERT OR IGNORE INTO trial_key_send_claims (license_key_hash, claimed_at, sent_at)
-         VALUES (?, ?, NULL)`,
-        [hash, at],
+        `INSERT OR IGNORE INTO trial_key_send_claims
+           (license_key_hash, claimed_at, sent_at, first_attempt_at, trial_started_at, trial_ends_at)
+         VALUES (?, ?, NULL, ?, NULL, NULL)`,
+        [hash, at, at],
       );
       if (Number(inserted && inserted.changes || 0) > 0) return true;
       if (!staleBefore) return false;
@@ -858,6 +868,20 @@ export function createShared(db, options) {
         [at, hash, staleBefore],
       );
       return Number(taken && taken.changes || 0) > 0;
+    },
+
+    async freezeTrialKeySendPayload(licenseKeyHash, trialStartedAt, trialEndsAt) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash || !trialStartedAt || !trialEndsAt) return null;
+      await db.run(
+        `UPDATE trial_key_send_claims
+         SET first_attempt_at = COALESCE(first_attempt_at, claimed_at),
+             trial_started_at = COALESCE(trial_started_at, ?),
+             trial_ends_at = COALESCE(trial_ends_at, ?)
+         WHERE license_key_hash = ? AND sent_at IS NULL`,
+        [trialStartedAt, trialEndsAt, hash],
+      );
+      return this.getTrialKeySendClaim(hash);
     },
 
     async countLicenseKeys(licenseId) {
@@ -874,7 +898,7 @@ export function createShared(db, options) {
       const hash = String(licenseKeyHash || "").trim();
       if (!hash) return null;
       const rows = await db.all(
-        `SELECT license_key_hash, claimed_at, sent_at
+        `SELECT license_key_hash, claimed_at, sent_at, first_attempt_at, trial_started_at, trial_ends_at
          FROM trial_key_send_claims WHERE license_key_hash = ?`,
         [hash],
       );

@@ -96,6 +96,7 @@ import {
   startTrialClock,
   trialAgeDay,
   trialLicenseRecord,
+  trialWindow,
 } from "./v1/plans.js";
 import {
   HANDS_FREE_RELEASE_KV,
@@ -3880,6 +3881,9 @@ async function sendTrialEmail(env, email, key, record, created, idempotencyKey) 
       return { sent: false, reason: "ambiguous_response", ambiguous: true };
     }
     if (res.ok) return { sent: true };
+    if (res.status === 409) {
+      return { sent: false, reason: "resend_409", ambiguous: true };
+    }
     if (res.status >= 400 && res.status < 500) {
       return { sent: false, reason: "resend_" + res.status, rejected: true };
     }
@@ -4252,16 +4256,40 @@ async function sendOneHeldTrialKey(env, item, now) {
     await markHeldTrialSendPending(env, item.key, email, "license_identity_missing");
     return { sent: false, skipped: false, reason: "license_identity_missing" };
   }
+  const window = trialWindow(now);
+  let frozen = null;
+  try {
+    frozen = await shared.freezeTrialKeySendPayload(
+      await sha256Hex(item.key),
+      window.trial_started_at,
+      window.trial_ends_at,
+    );
+  } catch (e) {
+    frozen = null;
+  }
+  if (!frozen || !frozen.trial_started_at || !frozen.trial_ends_at) {
+    await markHeldTrialSendPending(env, item.key, email, "payload_freeze_failed");
+    return { sent: false, skipped: false, reason: "payload_freeze_failed" };
+  }
   const preview = Object.assign({}, afterClaim);
-  startTrialClock(preview, now);
+  preview.plan_status = "trialing";
+  preview.trial_started_at = frozen.trial_started_at;
+  preview.trial_ends_at = frozen.trial_ends_at;
+  preview.key_sent_at = frozen.trial_started_at;
   const mail = await sendTrialEmail(env, email, item.key, preview, true, identity.idempotency_key);
   if (!mail.sent) {
+    if (mail.reason === "resend_409") {
+      console.log(JSON.stringify({
+        event: "trial_send_idempotency_conflict",
+        license_ending: licenseEnding(item.key),
+      }));
+    }
     if (!mail.ambiguous) await releaseHeldTrialSendClaim(shared, item.key);
     await markHeldTrialSendPending(env, item.key, email, mail.reason || "not_sent");
     return { sent: false, skipped: false, reason: mail.reason || "not_sent" };
   }
-  await markHeldTrialSendClaim(shared, item.key, now);
-  startTrialClock(afterClaim, now);
+  await markHeldTrialSendClaim(shared, item.key, frozen.trial_started_at);
+  startTrialClock(afterClaim, new Date(frozen.trial_started_at));
   try {
     await env.LICENSES.put(licenseStorageKey(item.key, false), JSON.stringify(afterClaim));
     const canonical = afterClaim.canonical_email || canonicalizeEmail(email);

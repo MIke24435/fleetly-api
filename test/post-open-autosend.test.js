@@ -264,7 +264,7 @@ describe("post-open trial auto-send", () => {
     assert.equal(idempotencyOf(failed[0]), idempotencyOf(sent[0]));
     const started = await licenseFor(env, "mail-fail@example.com");
     assert.equal(started.stored.plan_status, "trialing");
-    assert.equal(started.stored.key_sent_at, "2027-01-02T17:20:00.000Z");
+    assert.equal(started.stored.key_sent_at, AFTER_OPEN);
     assert.equal(await env.LICENSES.get("license-email-pending:" + held.key), null);
   });
 
@@ -528,5 +528,105 @@ describe("post-open trial auto-send", () => {
     const licenseA = await licenseFor(env, "idem-a@example.com");
     const licenseB = await licenseFor(env, "idem-b@example.com");
     assert.equal(keys.some(key => key.includes(licenseA.key) || key.includes(licenseB.key)), false);
+  });
+
+  it("retries across UTC midnight with the same payload and Idempotency-Key", async () => {
+    const { env, shared } = await makeEnv();
+    const first = mockMail(env, "network");
+    const firstAt = "2027-01-02T23:50:00.000Z";
+    env.__trialNow = firstAt;
+    env.TRIAL_POST_OPEN_AUTOSEND = "on";
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    await env.LICENSES.put(TRIALS_OPEN_KV, "on");
+    const created = await signup(env, "midnight@example.com");
+    assert.deepEqual(created.body, HELD);
+    assert.equal(first.length, 1);
+    const row = await licenseFor(env, "midnight@example.com");
+    const hash = await sha256Hex(row.key);
+    const claim = (await shared.db.all(
+      `SELECT trial_started_at, trial_ends_at, sent_at FROM trial_key_send_claims WHERE license_key_hash = ?`,
+      [hash],
+    ))[0];
+    assert.equal(claim.trial_started_at, firstAt);
+    assert.equal(claim.sent_at, null);
+    assert.match(first[0].body, /2027-02-01/);
+    await shared.db.run(
+      `UPDATE trial_key_send_claims SET claimed_at = ? WHERE license_key_hash = ?`,
+      [new Date(Date.parse(firstAt) - TRIAL_SEND_CLAIM_STALE_MS - 1000).toISOString(), hash],
+    );
+
+    const retryMail = mockMail(env, 200);
+    env.__trialNow = "2027-01-03T00:10:00.000Z";
+    const retry = await sendHeldTrialKeys(env, { now: new Date("2027-01-03T00:10:00.000Z"), dryRun: false });
+    assert.equal(retry.sent, 1);
+    assert.equal(retryMail.length, 1);
+    assert.equal(idempotencyOf(retryMail[0]), idempotencyOf(first[0]));
+    assert.equal(retryMail[0].body, first[0].body);
+    const started = await licenseFor(env, "midnight@example.com");
+    assert.equal(started.stored.trial_started_at, firstAt);
+    assert.equal(started.stored.trial_ends_at, claim.trial_ends_at);
+  });
+
+  it("keeps the send claim after a Resend 409", async () => {
+    const { env, shared } = await makeEnv();
+    const logs = [];
+    const orig = console.log;
+    console.log = (line) => logs.push(String(line));
+    try {
+      mockMail(env, 409);
+      env.__trialNow = AFTER_OPEN;
+      env.TRIAL_POST_OPEN_AUTOSEND = "on";
+      await env.LICENSES.put("trial-release:hands-free-polling", "on");
+      await env.LICENSES.put(TRIALS_OPEN_KV, "on");
+      const created = await signup(env, "conflict@example.com");
+      assert.deepEqual(created.body, HELD);
+      const row = await licenseFor(env, "conflict@example.com");
+      assert.equal(row.stored.plan_status, "held");
+      assert.equal(row.stored.key_sent_at, null);
+      const hash = await sha256Hex(row.key);
+      const claim = (await shared.db.all(
+        `SELECT sent_at FROM trial_key_send_claims WHERE license_key_hash = ?`,
+        [hash],
+      ))[0];
+      assert.equal(!!claim, true);
+      assert.equal(claim.sent_at, null);
+      assert.equal(logs.some(line => line.includes("trial_send_idempotency_conflict")), true);
+      assert.equal(logs.some(line => line.includes(row.key)), false);
+    } finally {
+      console.log = orig;
+    }
+  });
+
+  it("keeps the send claim when a concurrent Resend request returns 409", async () => {
+    const { env, shared } = await makeEnv();
+    const calls = [];
+    env.RESEND_API_KEY = "re_test";
+    env.fetch = async (url, init) => {
+      calls.push({
+        body: init && init.body ? String(init.body) : "",
+        headers: init && init.headers ? init.headers : {},
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return new Response("{}", { status: 409 });
+    };
+    env.__trialNow = AFTER_OPEN;
+    await signup(env, "concurrent-409@example.com");
+    await env.LICENSES.put("trial-release:hands-free-polling", "on");
+    const pair = await Promise.all([
+      sendHeldTrialKeys(env, { now: new Date(AFTER_OPEN), dryRun: false }),
+      sendHeldTrialKeys(env, { now: new Date(AFTER_OPEN), dryRun: false }),
+    ]);
+    assert.equal(pair.every(result => result.sent === 0), true);
+    assert.equal(calls.length >= 1, true);
+    const row = await licenseFor(env, "concurrent-409@example.com");
+    assert.equal(row.stored.plan_status, "held");
+    assert.equal(row.stored.key_sent_at, null);
+    const hash = await sha256Hex(row.key);
+    const claim = (await shared.db.all(
+      `SELECT sent_at FROM trial_key_send_claims WHERE license_key_hash = ?`,
+      [hash],
+    ))[0];
+    assert.equal(!!claim, true);
+    assert.equal(claim.sent_at, null);
   });
 });
