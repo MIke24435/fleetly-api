@@ -11,6 +11,7 @@ import {
   prepareUltraMeter,
   recordHeadlessCost,
   releaseHeadlessCredits,
+  readUltraFlag,
   resolveHeadlessAccess,
   ultraMaxTokens,
 } from "./headless-ultra.js";
@@ -509,9 +510,20 @@ async function finishMeter(ctx, job, ranModel) {
   } catch (e) { /* a meter write failure must not hide the task result */ }
 }
 
-async function logHeadlessCost(ctx, task, job, model, parsed) {
+function aiForRanJob(env, job, fallbackAssigned) {
+  const model = String(job && job.model || "");
+  if (model) {
+    const glm = headlessModel(env, CLOUD_GLM_NAME);
+    const deepseek = headlessModel(env, DEFAULT_HEADLESS_NAME);
+    if (model === glm) return CLOUD_GLM_NAME;
+    if (model === deepseek) return DEFAULT_HEADLESS_NAME;
+  }
+  return canonicalHostedName(fallbackAssigned) || DEFAULT_HEADLESS_NAME;
+}
+
+async function logHeadlessCost(ctx, task, job, model, parsed, ranAi) {
   const env = ctx.env || {};
-  const ai = canonicalHostedName(task && task.assigned_ai) || DEFAULT_HEADLESS_NAME;
+  const ai = ranAi || aiForRanJob(env, job, task && task.assigned_ai);
   const estimated = estimateCostUsd(env, model, parsed && parsed.inputTokens, billedOutputTokens(parsed));
   await recordHeadlessCost(ctx, {
     licenseId: ctx.license && ctx.license.id,
@@ -530,7 +542,8 @@ export async function runHeadlessAlarm(ctx, hooks) {
   const env = ctx.env || {};
   if (!hasHeadlessTable(ctx)) return { ran: false };
   const access = await resolveHeadlessAccess(ctx);
-  if (!access.allowed && !access.failClosed) return { ran: false };
+  const flag = await readUltraFlag(env);
+  if (!access.allowed && !access.failClosed && !(flag.ok && flag.on)) return { ran: false };
 
   const nowIso = ctx.now();
   await recoverStaleJobs(ctx, nowIso, hooks);
@@ -557,10 +570,12 @@ export async function runHeadlessAlarm(ctx, hooks) {
       return { ran: true };
     }
 
-    if (!access.allowed && access.failClosed) {
+    const liveAccess = await resolveHeadlessAccess(ctx);
+    if (!liveAccess.allowed) {
       await failAndBlock(
-        ctx, job, task, "headless_temporarily_unavailable",
-        access.message || TEMP_UNAVAILABLE_MESSAGE,
+        ctx, job, task,
+        liveAccess.failClosed ? "headless_temporarily_unavailable" : "headless_ultra_refused",
+        liveAccess.message || "Headless Ultra access is not available for this license.",
         ctx.now(),
         hooks,
       );
@@ -603,6 +618,7 @@ export async function runHeadlessAlarm(ctx, hooks) {
 
     task = startTaskIfPending(ctx, task);
     const model = job.model || headlessModel(env, task.assigned_ai);
+    const ranAi = aiForRanJob(env, job, task.assigned_ai);
     const maxTokens = meter.access && meter.access.via === "ultra"
       ? ultraMaxTokens(env)
       : headlessMaxTokens(env);
@@ -632,7 +648,7 @@ export async function runHeadlessAlarm(ctx, hooks) {
     task = reloadTask(ctx, task.id);
     const latency = Math.max(0, Date.now() - started);
     const parsed = parseHeadlessResponse(raw);
-    await logHeadlessCost(ctx, task, job, model, parsed);
+    await logHeadlessCost(ctx, task, job, model, parsed, ranAi);
     if (taskChangedMidflight(env, task, job)) {
       failJob(ctx, job, "task_changed_midflight", ctx.now());
       await requeueIfReassignedHeadless(ctx, task);

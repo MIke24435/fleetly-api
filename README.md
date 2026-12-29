@@ -151,7 +151,7 @@ Headless CloudDeepSeek and CloudGLM stay owner-allowlisted while Ultra is
 off. Live config precedence is KV, then env, then default:
 `headless-ai:ultra-enabled`, `headless-ai:monthly-cap`, and
 `headless-ai:credit-weights`. Ultra is granted from the KV license billing
-record (`plan_status=active`, `paid_tier=ultra`), not from a D1-only
+record (`status=active`, `plan_status=active`, `paid_tier=ultra`), not from a D1-only
 `plan_tier` write and not from the client. The monthly counter is UTC and
 lives in D1. Each claim stores the cap it used. Cost rows store license id,
 AI, model, tokens, estimated USD, task id, and timestamp. They do not store

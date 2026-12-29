@@ -6,6 +6,7 @@ import {
   CAP_REACHED_MESSAGE,
   CLAIM_LEASE_MS,
   claimHeadlessCredits,
+  releaseHeadlessCredits,
   utcMonthKey,
 } from "../v1/headless-ultra.js";
 
@@ -475,5 +476,89 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     await fireAlarm(silos, created.license_id);
     assert.equal(ai.calls.length, 0);
     assert.equal(sqlOf(silos, created.license_id).all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
+  });
+
+  async function refuseQueuedAfterLicenseChange(change) {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    await makeUltra(env, KEY, created);
+    env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    const ai = mockAi(() => { throw new Error("AI.run must not be called"); });
+    env.AI = ai;
+    await mcp(env, KEY, "tasks", { action: "queue", request: "Queued while Ultra", assigned_ai: "CloudDeepSeek" });
+    const sql = sqlOf(silos, created.license_id);
+    assert.equal(sql.all("SELECT COUNT(*) AS n FROM headless_jobs WHERE status = 'queued'")[0].n, 1);
+    const record = await env.LICENSES.get("license:" + KEY, "json");
+    change(record);
+    await env.LICENSES.put("license:" + KEY, JSON.stringify(record));
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 0);
+    const usage = await env.__testShared.db.all(`SELECT credits_used FROM headless_monthly_usage`);
+    assert.equal(usage.length, 0);
+    assert.notEqual(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+  }
+
+  it("refuses an already queued task after the license is revoked", async () => {
+    await refuseQueuedAfterLicenseChange(record => { record.status = "revoked"; });
+  });
+
+  it("refuses an already queued task after the license is expired", async () => {
+    await refuseQueuedAfterLicenseChange(record => { record.status = "expired"; });
+  });
+
+  it("refuses an already queued task after the license is refunded", async () => {
+    await refuseQueuedAfterLicenseChange(record => { record.status = "refunded"; });
+  });
+
+  it("refuses an already queued task when the Ultra plan is past_due", async () => {
+    await refuseQueuedAfterLicenseChange(record => { record.plan_status = "past_due"; });
+  });
+
+  it("refunds a claim only once when two releases race", async () => {
+    const { env } = await makeEnv();
+    const created = await register(env, KEY);
+    const db = env.__testShared.db;
+    const month = utcMonthKey();
+    assert.equal((await claimHeadlessCredits(db, {
+      jobId: "job-double-release",
+      licenseId: created.license_id,
+      monthUtc: month,
+      credits: 1,
+      cap: 5,
+      nowIso: new Date().toISOString(),
+    })).ok, true);
+    const first = releaseHeadlessCredits(db, "job-double-release", new Date().toISOString());
+    const second = releaseHeadlessCredits(db, "job-double-release", new Date().toISOString());
+    const results = await Promise.all([first, second]);
+    assert.equal(results.filter(Boolean).length, 1);
+    const usage = await db.all(
+      `SELECT credits_used, tasks_run FROM headless_monthly_usage WHERE license_id = ? AND month_utc = ?`,
+      [created.license_id, month],
+    );
+    assert.equal(Number(usage[0].credits_used), 0);
+    assert.equal(Number(usage[0].tasks_run), 0);
+    const claim = await db.all(`SELECT status FROM headless_usage_claims WHERE job_id = 'job-double-release'`);
+    assert.equal(claim[0].status, "released");
+  });
+
+  it("logs the AI and model that actually ran after a mid-flight reassignment", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    await makeUltra(env, KEY, created);
+    env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    env.AI = mockAi(async () => {
+      const moved = await mcp(env, KEY, "tasks", { action: "update", task_no: 1, assigned_ai: "CloudGLM" });
+      assert.equal(moved.isError, false, moved.text);
+      return {
+        choices: [{ message: { content: "DeepSeek ran this" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 11, completion_tokens: 4 },
+      };
+    });
+    await mcp(env, KEY, "tasks", { action: "queue", request: "Run then reassign", assigned_ai: "CloudDeepSeek" });
+    await fireAlarm(silos, created.license_id);
+    const rows = await env.__testShared.db.all(`SELECT ai, model FROM headless_cost_log`);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].ai, "CloudDeepSeek");
+    assert.equal(rows[0].model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
   });
 });

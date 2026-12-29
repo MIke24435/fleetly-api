@@ -5,7 +5,6 @@
 // billing and admin already use. D1 plan_tier is a sync cache, not the grant.
 
 import { ulid } from "./ulid.js";
-import { billingSnapshot } from "./plans.js";
 
 const DEFAULT_HEADLESS_NAME = "CloudDeepSeek";
 const CLOUD_GLM_NAME = "CloudGLM";
@@ -301,15 +300,23 @@ async function licensePlanFromKv(ctx, licenseId) {
     let record = await env.LICENSES.get("license:" + key, "json");
     if (typeof record === "string") record = JSON.parse(record);
     if (!record || typeof record !== "object") return { ok: false, plan: null };
-    const snap = billingSnapshot(record, new Date());
-    return { ok: true, plan: String(snap.plan_tier || "").trim().toLowerCase() };
+    // Ultra headless access is stricter than billingSnapshot: past_due does
+    // not keep access. status, plan_status, and paid_tier must all be current.
+    const status = String(record.status || "").trim().toLowerCase();
+    const planStatus = String(record.plan_status || "").trim().toLowerCase();
+    const paid = String(record.paid_tier || "").trim().toLowerCase();
+    if (status === "active" && planStatus === "active" && paid === "ultra") {
+      return { ok: true, plan: "ultra" };
+    }
+    return { ok: true, plan: "not_ultra" };
   } catch (e) {
     return { ok: false, plan: null };
   }
 }
 
 // Owner allowlist stays available with the flag off or on.
-// Ultra access requires the flag and a KV billing record whose effective tier is ultra.
+// Ultra access requires the flag and a KV record with status active,
+// plan_status active, and paid_tier ultra. past_due does not keep access.
 export async function resolveHeadlessAccess(ctx) {
   const env = (ctx && ctx.env) || {};
   const licenseId = ctx && ctx.license && ctx.license.id;
@@ -422,19 +429,38 @@ export async function releaseHeadlessCredits(db, jobId, nowIso) {
   const rows = await db.all(`SELECT * FROM headless_usage_claims WHERE job_id = ?`, [jobId]);
   const claim = rows[0];
   if (!claim || claim.status !== "claimed") return false;
-  await db.run(
-    `UPDATE headless_monthly_usage
-     SET credits_used = CASE WHEN credits_used >= ? THEN credits_used - ? ELSE 0 END,
-         tasks_run = CASE WHEN tasks_run >= 1 THEN tasks_run - 1 ELSE 0 END,
-         updated_at = ?
-     WHERE license_id = ? AND month_utc = ?`,
-    [claim.credits, claim.credits, nowIso || new Date().toISOString(), claim.license_id, claim.month_utc],
-  );
-  await db.run(
-    `UPDATE headless_usage_claims SET status = 'released' WHERE job_id = ? AND status = 'claimed'`,
-    [jobId],
-  );
-  return true;
+  const stamp = nowIso || new Date().toISOString();
+  if (typeof db.batch !== "function") {
+    const marked = await db.run(
+      `UPDATE headless_usage_claims SET status = 'released' WHERE job_id = ? AND status = 'claimed'`,
+      [jobId],
+    );
+    if (!marked || !marked.changes) return false;
+    await db.run(
+      `UPDATE headless_monthly_usage
+       SET credits_used = CASE WHEN credits_used >= ? THEN credits_used - ? ELSE 0 END,
+           tasks_run = CASE WHEN tasks_run >= 1 THEN tasks_run - 1 ELSE 0 END,
+           updated_at = ?
+       WHERE license_id = ? AND month_utc = ?`,
+      [claim.credits, claim.credits, stamp, claim.license_id, claim.month_utc],
+    );
+    return true;
+  }
+  const results = await db.batch([
+    {
+      sql: `UPDATE headless_usage_claims SET status = 'released' WHERE job_id = ? AND status = 'claimed'`,
+      params: [jobId],
+    },
+    {
+      sql: `UPDATE headless_monthly_usage
+            SET credits_used = CASE WHEN credits_used >= ? THEN credits_used - ? ELSE 0 END,
+                tasks_run = CASE WHEN tasks_run >= 1 THEN tasks_run - 1 ELSE 0 END,
+                updated_at = ?
+            WHERE license_id = ? AND month_utc = ? AND changes() > 0`,
+      params: [claim.credits, claim.credits, stamp, claim.license_id, claim.month_utc],
+    },
+  ]);
+  return !!(results && results[0] && results[0].changes);
 }
 
 export async function consumeHeadlessCredits(db, jobId) {

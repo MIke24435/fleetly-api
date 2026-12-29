@@ -38,7 +38,7 @@ A Worker deploy is not required to change those KV values. During a deploy, an o
 
 ## Plan source of truth
 
-Ultra is granted from the KV license billing record, using the same `billingSnapshot` / `effectiveTier` path as Stripe and admin billing. D1 `licenses.plan_tier` is synced from that KV record on the next authenticated use. Writing only D1 is overwritten and does not grant Ultra.
+Ultra headless access is granted only when the KV license record has `status=active`, `plan_status=active`, and `paid_tier=ultra`. `past_due` does not keep access. The check runs again at task execution time, so a task queued while Ultra is refused if the license is later revoked, expired, refunded, or past due. D1 `licenses.plan_tier` is a sync cache and does not grant Ultra by itself.
 
 Admin grant:
 
