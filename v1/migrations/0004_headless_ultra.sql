@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS headless_usage_claims (
   license_id TEXT NOT NULL,
   month_utc TEXT NOT NULL,
   credits INTEGER NOT NULL,
+  cap INTEGER,
   status TEXT NOT NULL,
   claimed_at TEXT NOT NULL
 );

@@ -4,67 +4,74 @@ Checked 29 December 2026. Review only. This is not a production price change.
 
 ## Models the workers actually call
 
-| Hosted name | Default model id | Override | Worker max tokens |
-| --- | --- | --- | --- |
-| CloudDeepSeek | `@cf/deepseek-ai/deepseek-v4.1-flash-1214` | `HEADLESS_AI_MODEL` | `HEADLESS_AI_MAX_TOKENS`, default and ceiling **48,000** (floor 1,024) |
-| CloudGLM | `@cf/zai-org/glm-5.3` | `HEADLESS_AI_GLM_MODEL` | same shared max |
+| Hosted name | Default model id | Override | Owner max tokens | Ultra max tokens |
+| --- | --- | --- | --- | --- |
+| CloudDeepSeek | `@cf/deepseek-ai/deepseek-v4.1-flash-1214` | `HEADLESS_AI_MODEL` | `HEADLESS_AI_MAX_TOKENS`, default and ceiling **48,000** | `HEADLESS_AI_ULTRA_MAX_TOKENS`, default **8,000** |
+| CloudGLM | `@cf/zai-org/glm-5.3` | `HEADLESS_AI_GLM_MODEL` | same owner max | same Ultra max |
 
-Prompt input is also capped at `HEADLESS_AI_PROMPT_CHAR_CAP`, default **60,000** characters. The worker sends `max_tokens` on `env.AI.run`. It does not set a separate reasoning budget.
+Prompt input is also capped at `HEADLESS_AI_PROMPT_CHAR_CAP`, default **60,000** characters. Ultra-path runs use the 8,000 output guard. Owner-allowlist runs keep the global max.
+
+GLM bills reasoning tokens. A live Ultra run that answered only `OK` used **261 output tokens**. The cost logger adds `reasoning_tokens` when the provider reports them separately and they are larger than `completion_tokens`.
 
 Sources for model ids and limits: `v1/headless.js`.
 
 ## Published API prices
 
-These workers call Cloudflare Workers AI, not the vendors' own public APIs. Prices below are the Workers AI list prices.
+These workers call Cloudflare Workers AI. Prices below are the Workers AI list prices.
 
-| Model | Input / 1M tokens | Cached input / 1M | Output / 1M tokens |
-| --- | --- | --- | --- |
-| `@cf/deepseek-ai/deepseek-v4.1-flash-1214` | $0.30 | $0.006 | $1.20 |
-| `@cf/zai-org/glm-5.3` | $1.40 | $0.26 | $4.40 |
-| `@cf/zai-org/glm-5.3-flash` (optional GLM override) | $0.15 | $0.03 | $0.50 |
+| Model | Input / 1M tokens | Output / 1M tokens |
+| --- | --- | --- |
+| DeepSeek V4.1 Flash | $0.30 | $1.20 |
+| GLM-5.3 | $1.40 | $4.40 |
 
-Sources, checked 29 December 2026:
+Source: https://developers.cloudflare.com/workers-ai/platform/pricing/ (checked 29 December 2026).
 
-- https://developers.cloudflare.com/workers-ai/platform/pricing/
-- https://developers.cloudflare.com/workers-ai/models/deepseek-v4.1-flash-1214/
-- https://developers.cloudflare.com/workers-ai/models/glm-5.3/
+## Live config precedence
 
-The cost logger uses the uncached input and output prices unless the matching `HEADLESS_AI_PRICE_*` env vars are set. Cached-input discounts are ignored, which overstates cost when a cache hit occurs.
+Flag, cap, and weights are read on every run:
+
+1. KV `headless-ai:ultra-enabled`, `headless-ai:monthly-cap`, `headless-ai:credit-weights`
+2. Env `HEADLESS_AI_ULTRA_ENABLED`, `HEADLESS_AI_MONTHLY_TASK_CAP`, `HEADLESS_AI_WEIGHT_*` / `HEADLESS_AI_CREDIT_WEIGHTS`
+3. Defaults: flag off, cap 100, DeepSeek 1, GLM 2
+
+A Worker deploy is not required to change those KV values. During a deploy, an old isolate can still serve the previous env for a short time. That is the likely cause of the live cap overrun 38 seconds after a cap deploy and the extra call 16 seconds after a flag-off deploy. The D1 claim itself uses `credits_used + ? <= cap` for the cap value that isolate read.
+
+## Plan source of truth
+
+Ultra is granted from the KV license billing record, using the same `billingSnapshot` / `effectiveTier` path as Stripe and admin billing. D1 `licenses.plan_tier` is synced from that KV record on the next authenticated use. Writing only D1 is overwritten and does not grant Ultra.
+
+Admin grant:
+
+1. Update KV `license:<KEY>` with `plan_status=active`, `paid_tier=ultra`, `plan=ultra`, and `plan_tier=ultra`.
+2. The next owner request syncs D1.
+3. Turn on KV `headless-ai:ultra-enabled` after the monthly cap is confirmed.
+
+A client cannot grant Ultra. Tool arguments and request bodies do not select the plan.
 
 ## Assumptions
 
-- Typical task: **2,000 input tokens** and **800 output tokens**. This is a planning estimate, not a measured production average.
-- Worst-case task: **60,000 input tokens** (one token per character at the prompt cap, plus a short system prompt rounded into that ceiling) and **48,000 output tokens** (`max_tokens`).
-- Worst-case monthly cost assumes every counted credit is a worst-case GLM-5.3 task, because GLM is the more expensive default model.
-- No Stage 2b 1x/2x credit-weight plan was found in this repo, GitHub issues, or the searched docs. Default weights are **1 credit per DeepSeek task and 1 credit per GLM task**. `HEADLESS_AI_WEIGHT_DEEPSEEK`, `HEADLESS_AI_WEIGHT_GLM`, or `HEADLESS_AI_CREDIT_WEIGHTS` can change that.
+- Typical task: **2,000 input tokens** and **800 output tokens**.
+- Worst-case Ultra task: **60,000 input tokens** and **8,000 output tokens**.
+- Worst-case monthly cost uses the more expensive allowed mix under that cap and those weights.
 - Calendar month is **UTC**.
-- `HEADLESS_AI_MONTHLY_TASK_CAP` default **100** is a placeholder pending Mike's decision. It is the existing Stage 2a default.
-- Ultra list price used only for comparison: **$18/month**.
-- Reasoning tokens may be billed as output. If the provider reports them inside `completion_tokens`, they are included. If they are reported only as `reasoning_tokens`, the current logger does not add them, and real cost can be higher than the estimate.
-- Workers AI free 10,000 Neurons/day is ignored. These models require Workers Paid or prepaid AI Gateway credits.
+- Cap default **100** remains a placeholder pending Mike's decision.
+- Default weights are now **DeepSeek 1, GLM 2**.
 
 ## Cost per task
 
-| Model | Typical task | Worst-case task |
+| Model | Typical task | Worst-case Ultra task |
 | --- | --- | --- |
-| DeepSeek V4.1 Flash 1214 | 2000/1e6*0.30 + 800/1e6*1.20 = **$0.00156** | 60000/1e6*0.30 + 48000/1e6*1.20 = **$0.0756** |
-| GLM-5.3 | 2000/1e6*1.40 + 800/1e6*4.40 = **$0.00632** | 60000/1e6*1.40 + 48000/1e6*4.40 = **$0.2952** |
-| GLM-5.3 Flash (override only) | 2000/1e6*0.15 + 800/1e6*0.50 = **$0.00070** | 60000/1e6*0.15 + 48000/1e6*0.50 = **$0.0330** |
+| DeepSeek V4.1 Flash | 2000/1e6*0.30 + 800/1e6*1.20 = **$0.00156** | 60000/1e6*0.30 + 8000/1e6*1.20 = **$0.0276** |
+| GLM-5.3 | 2000/1e6*1.40 + 800/1e6*4.40 = **$0.00632** | 60000/1e6*1.40 + 8000/1e6*4.40 = **$0.1192** |
 
-## Worst-case monthly cost per Ultra license
+## Worst-case monthly cost per Ultra user
 
-All figures assume every task is a worst-case GLM-5.3 run.
-
-| Monthly cap | Worst-case GLM cost | Worst-case DeepSeek cost | Typical 50/50 mix |
-| --- | --- | --- | --- |
-| 100 | 100 * $0.2952 = **$29.52** | 100 * $0.0756 = **$7.56** | about **$0.39** |
-| 300 | 300 * $0.2952 = **$88.56** | 300 * $0.0756 = **$22.68** | about **$1.18** |
-| 1000 | 1000 * $0.2952 = **$295.20** | 1000 * $0.0756 = **$75.60** | about **$3.94** |
+| Configuration | Worst-case monthly cost | Typical-cost row |
+| --- | --- | --- |
+| Cap 100, weights 1/1 | 100 GLM tasks * $0.1192 = **$11.92** | 50 DeepSeek + 50 GLM typical = **$0.39** |
+| Cap 100, weights 1/2 | 50 GLM tasks * $0.1192 = **$5.96** | 50 DeepSeek + 25 GLM typical = **$0.24** |
+| Cap 50, weights 1/2 | 25 GLM tasks * $0.1192 = **$2.98** | 25 DeepSeek + 12 GLM typical = **$0.11** |
 
 ## Recommendation
 
-Keep the placeholder cap at **100 credits per UTC month** until Mike sets the real number. Do not raise it to 300 or 1000 before that decision: 100 worst-case GLM tasks already exceed the $18 Ultra price, and 1000 worst-case GLM tasks is about $295 per license.
-
-If Mike wants GLM to consume the cap faster than DeepSeek, set `HEADLESS_AI_WEIGHT_GLM=2` after he confirms that weight. That setting is available now and is not the default, because no Stage 2b plan in the repo specified 1x/2x weights.
-
-Leave `HEADLESS_AI_ULTRA_ENABLED` off until the cap is confirmed and this branch is reviewed. The owner allowlist `HEADLESS_AI_ALLOWED_LICENSES` continues to work with the flag off.
+Use default weights **DeepSeek 1, GLM 2**. Keep the placeholder cap at **100** until Mike sets the real number. Cap 50 at weights 1/2 keeps worst-case GLM cost under the $18 Ultra price. Leave `headless-ai:ultra-enabled` off until that cap is confirmed.

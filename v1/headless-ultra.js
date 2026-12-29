@@ -1,9 +1,11 @@
 // Ultra-plan headless DeepSeek/GLM access, monthly credit cap, and cost log.
 // Flag defaults OFF. Owner HEADLESS_AI_ALLOWED_LICENSES stays an explicit override.
-// Calendar month is UTC. No Stage 2b 1x/2x plan was found in the repo or docs;
-// default weights are 1 per hosted AI and can be changed in config.
+// Calendar month is UTC. Live KV overrides env, then the default.
+// Ultra plan is read from the KV license billing record, the same source
+// billing and admin already use. D1 plan_tier is a sync cache, not the grant.
 
 import { ulid } from "./ulid.js";
+import { billingSnapshot } from "./plans.js";
 
 const DEFAULT_HEADLESS_NAME = "CloudDeepSeek";
 const CLOUD_GLM_NAME = "CloudGLM";
@@ -44,7 +46,11 @@ function ownerAllowlisted(env, licenseId) {
 }
 
 export const HEADLESS_AI_ULTRA_KV = "headless-ai:ultra-enabled";
+export const HEADLESS_AI_CAP_KV = "headless-ai:monthly-cap";
+export const HEADLESS_AI_WEIGHTS_KV = "headless-ai:credit-weights";
 export const DEFAULT_HEADLESS_CREDIT_CAP = 100;
+export const DEFAULT_ULTRA_MAX_TOKENS = 8000;
+export const CLAIM_LEASE_MS = 15 * 60 * 1000;
 export const CAP_REACHED_MESSAGE = "Monthly DeepSeek/GLM limit reached for this license";
 export const TEMP_UNAVAILABLE_MESSAGE = "temporarily unavailable";
 
@@ -53,7 +59,7 @@ export const CAP_DEFAULT_NOTE = "Mike decision pending; placeholder default 100 
 
 const DEFAULT_WEIGHTS = {
   [DEFAULT_HEADLESS_NAME]: 1,
-  [CLOUD_GLM_NAME]: 1,
+  [CLOUD_GLM_NAME]: 2,
 };
 
 // Published Cloudflare Workers AI token prices, checked 2026-12-29.
@@ -79,6 +85,7 @@ export const HEADLESS_ULTRA_SCHEMA = [
     license_id TEXT NOT NULL,
     month_utc TEXT NOT NULL,
     credits INTEGER NOT NULL,
+    cap INTEGER,
     status TEXT NOT NULL,
     claimed_at TEXT NOT NULL
   )`,
@@ -116,33 +123,48 @@ export function utcMonthKey(nowIso) {
   return safe.getUTCFullYear() + "-" + month;
 }
 
+async function readKvText(env, key) {
+  if (!env || !env.LICENSES || typeof env.LICENSES.get !== "function") {
+    return { ok: true, value: null };
+  }
+  try {
+    const value = await env.LICENSES.get(key);
+    if (value == null || String(value).trim() === "") return { ok: true, value: null };
+    return { ok: true, value: String(value) };
+  } catch (e) {
+    return { ok: false, value: null };
+  }
+}
+
 export async function readUltraFlag(env) {
+  const kv = await readKvText(env, HEADLESS_AI_ULTRA_KV);
+  if (!kv.ok) return { ok: false, on: false };
+  if (kv.value != null) return { ok: true, on: flagOn(kv.value) };
   const raw = env && env.HEADLESS_AI_ULTRA_ENABLED;
   if (raw != null && String(raw).trim() !== "") {
     return { ok: true, on: flagOn(raw) };
   }
-  if (!env || !env.LICENSES || typeof env.LICENSES.get !== "function") {
-    return { ok: true, on: false };
-  }
-  try {
-    return { ok: true, on: flagOn(await env.LICENSES.get(HEADLESS_AI_ULTRA_KV)) };
-  } catch (e) {
-    return { ok: false, on: false };
-  }
+  return { ok: true, on: false };
 }
 
-export function monthlyCreditCap(env, options) {
-  const strict = !!(options && options.strict);
-  const raw = env && env.HEADLESS_AI_MONTHLY_TASK_CAP;
+function parseCap(raw, strict) {
   if (raw == null || String(raw).trim() === "") {
-    return { ok: true, cap: DEFAULT_HEADLESS_CREDIT_CAP };
+    return { ok: true, cap: DEFAULT_HEADLESS_CREDIT_CAP, source: "default" };
   }
   const n = Number(raw);
   if (!Number.isFinite(n) || Math.floor(n) <= 0) {
-    if (strict) return { ok: false, cap: null };
-    return { ok: true, cap: DEFAULT_HEADLESS_CREDIT_CAP };
+    if (strict) return { ok: false, cap: null, source: null };
+    return { ok: true, cap: DEFAULT_HEADLESS_CREDIT_CAP, source: "default" };
   }
-  return { ok: true, cap: Math.floor(n) };
+  return { ok: true, cap: Math.floor(n), source: "config" };
+}
+
+export async function monthlyCreditCap(env, options) {
+  const strict = !!(options && options.strict);
+  const kv = await readKvText(env, HEADLESS_AI_CAP_KV);
+  if (!kv.ok) return { ok: false, cap: null, source: null };
+  if (kv.value != null) return parseCap(kv.value, strict);
+  return parseCap(env && env.HEADLESS_AI_MONTHLY_TASK_CAP, strict);
 }
 
 function parseWeight(value) {
@@ -151,9 +173,34 @@ function parseWeight(value) {
   return Math.floor(n);
 }
 
-export function creditWeights(env, options) {
+function applyWeightMap(weights, parsed, strict) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return strict ? { ok: false, weights: null } : { ok: true, weights };
+  }
+  for (const [key, value] of Object.entries(parsed)) {
+    const name = canonicalHostedName(key);
+    const weight = parseWeight(value);
+    if (!name || weight == null) {
+      if (strict) return { ok: false, weights: null };
+      continue;
+    }
+    weights[name] = weight;
+  }
+  return { ok: true, weights };
+}
+
+export async function creditWeights(env, options) {
   const strict = !!(options && options.strict);
   const weights = Object.assign({}, DEFAULT_WEIGHTS);
+  const kv = await readKvText(env, HEADLESS_AI_WEIGHTS_KV);
+  if (!kv.ok) return { ok: false, weights: null };
+  if (kv.value != null) {
+    try {
+      return applyWeightMap(weights, JSON.parse(kv.value), strict);
+    } catch (e) {
+      return strict ? { ok: false, weights: null } : { ok: true, weights };
+    }
+  }
   const deepseek = envText(env, "HEADLESS_AI_WEIGHT_DEEPSEEK").trim();
   const glm = envText(env, "HEADLESS_AI_WEIGHT_GLM").trim();
   if (deepseek) {
@@ -169,19 +216,7 @@ export function creditWeights(env, options) {
   const raw = envText(env, "HEADLESS_AI_CREDIT_WEIGHTS").trim();
   if (raw) {
     try {
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return strict ? { ok: false, weights: null } : { ok: true, weights };
-      }
-      for (const [key, value] of Object.entries(parsed)) {
-        const name = canonicalHostedName(key);
-        const weight = parseWeight(value);
-        if (!name || weight == null) {
-          if (strict) return { ok: false, weights: null };
-          continue;
-        }
-        weights[name] = weight;
-      }
+      return applyWeightMap(weights, JSON.parse(raw), strict);
     } catch (e) {
       return strict ? { ok: false, weights: null } : { ok: true, weights };
     }
@@ -189,12 +224,21 @@ export function creditWeights(env, options) {
   return { ok: true, weights };
 }
 
-export function creditsForAi(env, assigned, options) {
-  const parsed = creditWeights(env, options);
+export async function creditsForAi(env, assigned, options) {
+  const parsed = await creditWeights(env, options);
   if (!parsed.ok) return { ok: false, credits: null };
   const name = canonicalHostedName(assigned) || DEFAULT_HEADLESS_NAME;
   const credits = parsed.weights[name] != null ? parsed.weights[name] : 1;
   return { ok: true, credits };
+}
+
+export function ultraMaxTokens(env) {
+  const raw = env && env.HEADLESS_AI_ULTRA_MAX_TOKENS;
+  const fallback = DEFAULT_ULTRA_MAX_TOKENS;
+  if (raw == null || String(raw).trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(48000, Math.max(1024, Math.floor(n)));
 }
 
 function priceFromEnv(env, model) {
@@ -239,23 +283,33 @@ function sharedDb(ctx) {
 export async function ensureHeadlessUltraTables(db) {
   if (!db) throw new Error("d1_missing");
   for (const statement of HEADLESS_ULTRA_SCHEMA) await db.run(statement);
+  try {
+    await db.run(`ALTER TABLE headless_usage_claims ADD COLUMN cap INTEGER`);
+  } catch (e) {
+    if (!/duplicate column/i.test(String(e && (e.message || e)))) throw e;
+  }
 }
 
-async function licensePlanFromD1(ctx, licenseId) {
-  if (!ctx || !ctx.shared || typeof ctx.shared.getLicense !== "function") {
+async function licensePlanFromKv(ctx, licenseId) {
+  const env = ctx && ctx.env;
+  if (!env || !env.LICENSES || typeof env.LICENSES.get !== "function") {
     return { ok: false, plan: null };
   }
   try {
-    const row = await ctx.shared.getLicense(licenseId);
-    if (!row) return { ok: false, plan: null };
-    return { ok: true, plan: String(row.plan_tier || "").trim().toLowerCase() };
+    const key = await env.LICENSES.get("license-id:" + licenseId);
+    if (!key) return { ok: false, plan: null };
+    let record = await env.LICENSES.get("license:" + key, "json");
+    if (typeof record === "string") record = JSON.parse(record);
+    if (!record || typeof record !== "object") return { ok: false, plan: null };
+    const snap = billingSnapshot(record, new Date());
+    return { ok: true, plan: String(snap.plan_tier || "").trim().toLowerCase() };
   } catch (e) {
     return { ok: false, plan: null };
   }
 }
 
 // Owner allowlist stays available with the flag off or on.
-// Ultra access requires the flag, a readable D1 license row, and plan_tier ultra.
+// Ultra access requires the flag and a KV billing record whose effective tier is ultra.
 export async function resolveHeadlessAccess(ctx) {
   const env = (ctx && ctx.env) || {};
   const licenseId = ctx && ctx.license && ctx.license.id;
@@ -271,7 +325,7 @@ export async function resolveHeadlessAccess(ctx) {
     return { allowed: false, reason: "flag_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true };
   }
   if (!flag.on) return { allowed: false, reason: "flag_off", message: null };
-  const plan = await licensePlanFromD1(ctx, licenseId);
+  const plan = await licensePlanFromKv(ctx, licenseId);
   if (!plan.ok) {
     return { allowed: false, reason: "plan_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true };
   }
@@ -279,6 +333,21 @@ export async function resolveHeadlessAccess(ctx) {
     return { allowed: false, reason: "not_ultra", message: null };
   }
   return { allowed: true, via: "ultra", ultraPath: true };
+}
+
+export async function releaseStaleHeadlessClaims(db, nowIso) {
+  await ensureHeadlessUltraTables(db);
+  const now = Date.parse(nowIso || "") || Date.now();
+  const cutoff = new Date(now - CLAIM_LEASE_MS).toISOString();
+  const stale = await db.all(
+    `SELECT job_id FROM headless_usage_claims WHERE status = 'claimed' AND claimed_at <= ?`,
+    [cutoff],
+  );
+  let released = 0;
+  for (const row of stale) {
+    if (await releaseHeadlessCredits(db, row.job_id, nowIso || new Date(now).toISOString())) released += 1;
+  }
+  return released;
 }
 
 export async function claimHeadlessCredits(db, claim) {
@@ -293,6 +362,8 @@ export async function claimHeadlessCredits(db, claim) {
     return { ok: false, reason: "bad_claim" };
   }
 
+  await releaseStaleHeadlessClaims(db, nowIso);
+
   const existing = await db.all(`SELECT status, credits FROM headless_usage_claims WHERE job_id = ?`, [jobId]);
   if (existing[0] && (existing[0].status === "claimed" || existing[0].status === "consumed")) {
     return { ok: true, reused: true };
@@ -300,16 +371,16 @@ export async function claimHeadlessCredits(db, claim) {
 
   if (existing[0] && existing[0].status === "released") {
     await db.run(
-      `UPDATE headless_usage_claims SET status = 'claimed', credits = ?, month_utc = ?, claimed_at = ?
+      `UPDATE headless_usage_claims SET status = 'claimed', credits = ?, cap = ?, month_utc = ?, claimed_at = ?
        WHERE job_id = ? AND status = 'released'`,
-      [credits, monthUtc, nowIso, jobId],
+      [credits, cap, monthUtc, nowIso, jobId],
     );
   } else {
     try {
       await db.run(
-        `INSERT INTO headless_usage_claims (job_id, license_id, month_utc, credits, status, claimed_at)
-         VALUES (?, ?, ?, ?, 'claimed', ?)`,
-        [jobId, licenseId, monthUtc, credits, nowIso],
+        `INSERT INTO headless_usage_claims (job_id, license_id, month_utc, credits, cap, status, claimed_at)
+         VALUES (?, ?, ?, ?, ?, 'claimed', ?)`,
+        [jobId, licenseId, monthUtc, credits, cap, nowIso],
       );
     } catch (e) {
       const again = await db.all(`SELECT status FROM headless_usage_claims WHERE job_id = ?`, [jobId]);
@@ -331,7 +402,12 @@ export async function claimHeadlessCredits(db, claim) {
      WHERE license_id = ? AND month_utc = ? AND credits_used + ? <= ?`,
     [credits, nowIso, licenseId, monthUtc, credits, cap],
   );
-  if (!updated || !updated.changes) {
+  const after = await db.all(
+    `SELECT credits_used FROM headless_monthly_usage WHERE license_id = ? AND month_utc = ?`,
+    [licenseId, monthUtc],
+  );
+  const usedAfter = Number(after[0] && after[0].credits_used || 0);
+  if (!updated || !updated.changes || usedAfter > cap) {
     await db.run(
       `UPDATE headless_usage_claims SET status = 'released' WHERE job_id = ? AND status = 'claimed'`,
       [jobId],
@@ -380,11 +456,11 @@ export async function prepareUltraMeter(ctx, job, assigned) {
   if (!flag.ok) {
     return { ok: false, access: { allowed: false, reason: "flag_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
   }
-  const cap = monthlyCreditCap(env, { strict: true });
+  const cap = await monthlyCreditCap(env, { strict: true });
   if (!cap.ok) {
     return { ok: false, access: { allowed: false, reason: "cap_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
   }
-  const weight = creditsForAi(env, assigned, { strict: true });
+  const weight = await creditsForAi(env, assigned, { strict: true });
   if (!weight.ok) {
     return { ok: false, access: { allowed: false, reason: "weights_unreadable", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
   }
@@ -409,6 +485,7 @@ export async function prepareUltraMeter(ctx, job, assigned) {
     }
     return { ok: true, access, meter: true, reused: !!claimed.reused, credits: weight.credits };
   } catch (e) {
+    try { await releaseHeadlessCredits(db, job.id, ctx.now()); } catch (releaseErr) { /* lease cleanup retries */ }
     return { ok: false, access: { allowed: false, reason: "counter_failed", message: TEMP_UNAVAILABLE_MESSAGE, failClosed: true } };
   }
 }

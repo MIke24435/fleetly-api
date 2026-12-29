@@ -4,6 +4,7 @@ import worker from "../worker.js";
 import { flushSilo, makeEnv, sqlOf, ADMIN_KEY } from "../v1/harness.js";
 import {
   CAP_REACHED_MESSAGE,
+  CLAIM_LEASE_MS,
   claimHeadlessCredits,
   utcMonthKey,
 } from "../v1/headless-ultra.js";
@@ -349,5 +350,130 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     assert.equal(ai.calls.length, 0);
     const usage = await env.__testShared.db.all(`SELECT credits_used FROM headless_monthly_usage`);
     assert.equal(usage.length, 0);
+  });
+
+  it("keeps the atomic cap from being exceeded for one cap value under concurrency", async () => {
+    const { env } = await makeEnv();
+    const created = await register(env, KEY);
+    const db = env.__testShared.db;
+    const month = utcMonthKey();
+    const claims = [];
+    for (let i = 0; i < 8; i++) {
+      claims.push(claimHeadlessCredits(db, {
+        jobId: "job-cap-" + i,
+        licenseId: created.license_id,
+        monthUtc: month,
+        credits: 1,
+        cap: 2,
+        nowIso: new Date().toISOString(),
+      }));
+    }
+    const results = await Promise.all(claims);
+    assert.equal(results.filter(row => row.ok).length, 2);
+    const usage = await db.all(
+      `SELECT credits_used FROM headless_monthly_usage WHERE license_id = ? AND month_utc = ?`,
+      [created.license_id, month],
+    );
+    assert.equal(Number(usage[0].credits_used), 2);
+    const stored = await db.all(`SELECT cap FROM headless_usage_claims WHERE status = 'claimed'`);
+    assert.equal(stored.length, 2);
+    assert.equal(stored.every(row => Number(row.cap) === 2), true);
+  });
+
+  it("reads cap, flag, and weights from KV before env", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    await makeUltra(env, KEY, created);
+    env.HEADLESS_AI_ULTRA_ENABLED = "off";
+    env.HEADLESS_AI_MONTHLY_TASK_CAP = "100";
+    await env.LICENSES.put("headless-ai:ultra-enabled", "on");
+    await env.LICENSES.put("headless-ai:monthly-cap", "1");
+    await env.LICENSES.put("headless-ai:credit-weights", JSON.stringify({ CloudDeepSeek: 1, CloudGLM: 2 }));
+    const ai = mockAi();
+    env.AI = ai;
+    await mcp(env, KEY, "tasks", { action: "queue", request: "KV cap first", assigned_ai: "CloudDeepSeek" });
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 1);
+    await mcp(env, KEY, "tasks", { action: "queue", request: "KV cap blocks", assigned_ai: "CloudDeepSeek" });
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 1);
+    await env.LICENSES.put("headless-ai:ultra-enabled", "off");
+    await mcp(env, KEY, "tasks", { action: "queue", request: "KV flag off", assigned_ai: "CloudDeepSeek" });
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 1);
+  });
+
+  it("applies the Ultra max token guard and leaves the owner override on the global max", async () => {
+    const ultra = await makeEnv();
+    const createdUltra = await register(ultra.env, KEY);
+    await makeUltra(ultra.env, KEY, createdUltra);
+    ultra.env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    ultra.env.HEADLESS_AI_MAX_TOKENS = "48000";
+    const ultraAi = mockAi();
+    ultra.env.AI = ultraAi;
+    await mcp(ultra.env, KEY, "tasks", { action: "queue", request: "Ultra tokens", assigned_ai: "CloudDeepSeek" });
+    await fireAlarm(ultra.silos, createdUltra.license_id);
+    assert.equal(ultraAi.calls[0].input.max_tokens, 8000);
+
+    const owner = await makeEnv();
+    const createdOwner = await register(owner.env, KEY);
+    owner.env.HEADLESS_AI_ALLOWED_LICENSES = createdOwner.license_id;
+    owner.env.HEADLESS_AI_MAX_TOKENS = "12000";
+    const ownerAi = mockAi();
+    owner.env.AI = ownerAi;
+    await mcp(owner.env, KEY, "tasks", { action: "queue", request: "Owner tokens", assigned_ai: "CloudDeepSeek" });
+    await fireAlarm(owner.silos, createdOwner.license_id);
+    assert.equal(ownerAi.calls[0].input.max_tokens, 12000);
+  });
+
+  it("releases a stale claimed row after the lease and does not count it twice", async () => {
+    const { env } = await makeEnv();
+    const created = await register(env, KEY);
+    const db = env.__testShared.db;
+    const month = utcMonthKey();
+    const old = new Date(Date.now() - CLAIM_LEASE_MS - 1000).toISOString();
+    await claimHeadlessCredits(db, {
+      jobId: "job-stale",
+      licenseId: created.license_id,
+      monthUtc: month,
+      credits: 1,
+      cap: 1,
+      nowIso: old,
+    });
+    await db.run(`UPDATE headless_usage_claims SET claimed_at = ? WHERE job_id = 'job-stale'`, [old]);
+    const next = await claimHeadlessCredits(db, {
+      jobId: "job-fresh",
+      licenseId: created.license_id,
+      monthUtc: month,
+      credits: 1,
+      cap: 1,
+      nowIso: new Date().toISOString(),
+    });
+    assert.equal(next.ok, true);
+    const stale = await db.all(`SELECT status FROM headless_usage_claims WHERE job_id = 'job-stale'`);
+    assert.equal(stale[0].status, "released");
+    const usage = await db.all(
+      `SELECT credits_used FROM headless_monthly_usage WHERE license_id = ? AND month_utc = ?`,
+      [created.license_id, month],
+    );
+    assert.equal(Number(usage[0].credits_used), 1);
+  });
+
+  it("does not treat a D1-only plan_tier write as Ultra", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    await env.__testShared.setPlanTier(created.license_id, "ultra");
+    const ai = mockAi(() => { throw new Error("AI.run must not be called"); });
+    env.AI = ai;
+    await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "D1 only",
+      assigned_ai: "CloudDeepSeek",
+      plan_tier: "ultra",
+    });
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 0);
+    assert.equal(sqlOf(silos, created.license_id).all("SELECT COUNT(*) AS n FROM headless_jobs")[0].n, 0);
   });
 });

@@ -12,6 +12,7 @@ import {
   recordHeadlessCost,
   releaseHeadlessCredits,
   resolveHeadlessAccess,
+  ultraMaxTokens,
 } from "./headless-ultra.js";
 
 export const DEFAULT_HEADLESS_NAME = "CloudDeepSeek";
@@ -220,10 +221,10 @@ function isTruncatedFinish(reason) {
 }
 
 export function parseHeadlessResponse(raw) {
-  const empty = { text: "", finishReason: null, inputTokens: null, outputTokens: null };
+  const empty = { text: "", finishReason: null, inputTokens: null, outputTokens: null, reasoningTokens: null };
   if (raw == null) return empty;
   if (typeof raw === "string") {
-    return { text: stripThinkWrappers(raw), finishReason: null, inputTokens: null, outputTokens: null };
+    return { text: stripThinkWrappers(raw), finishReason: null, inputTokens: null, outputTokens: null, reasoningTokens: null };
   }
   if (typeof raw !== "object") return empty;
 
@@ -248,12 +249,26 @@ export function parseHeadlessResponse(raw) {
   const usage = raw.usage || (raw.result && raw.result.usage) || {};
   const inputTokens = numberOrNull(usage.prompt_tokens != null ? usage.prompt_tokens : usage.input_tokens);
   const outputTokens = numberOrNull(usage.completion_tokens != null ? usage.completion_tokens : usage.output_tokens);
+  const reasoningTokens = numberOrNull(usage.reasoning_tokens);
   return {
     text: stripThinkWrappers(content),
     finishReason: finishReason ? String(finishReason) : null,
     inputTokens,
     outputTokens,
+    reasoningTokens,
   };
+}
+
+export function billedOutputTokens(parsed) {
+  if (!parsed) return null;
+  const completion = parsed.outputTokens;
+  const reasoning = parsed.reasoningTokens;
+  // GLM bills reasoning tokens. A one-word answer can still report hundreds
+  // of output tokens when reasoning is counted separately from completion.
+  if (reasoning != null && (completion == null || reasoning > completion)) {
+    return (completion || 0) + reasoning;
+  }
+  return completion;
 }
 
 function numberOrNull(value) {
@@ -497,13 +512,13 @@ async function finishMeter(ctx, job, ranModel) {
 async function logHeadlessCost(ctx, task, job, model, parsed) {
   const env = ctx.env || {};
   const ai = canonicalHostedName(task && task.assigned_ai) || DEFAULT_HEADLESS_NAME;
-  const estimated = estimateCostUsd(env, model, parsed && parsed.inputTokens, parsed && parsed.outputTokens);
+  const estimated = estimateCostUsd(env, model, parsed && parsed.inputTokens, billedOutputTokens(parsed));
   await recordHeadlessCost(ctx, {
     licenseId: ctx.license && ctx.license.id,
     ai,
     model,
     inputTokens: parsed && parsed.inputTokens,
-    outputTokens: parsed && parsed.outputTokens,
+    outputTokens: billedOutputTokens(parsed),
     estimatedCostUsd: estimated,
     taskId: task && task.id,
     jobId: job && job.id,
@@ -588,7 +603,9 @@ export async function runHeadlessAlarm(ctx, hooks) {
 
     task = startTaskIfPending(ctx, task);
     const model = job.model || headlessModel(env, task.assigned_ai);
-    const maxTokens = headlessMaxTokens(env);
+    const maxTokens = meter.access && meter.access.via === "ultra"
+      ? ultraMaxTokens(env)
+      : headlessMaxTokens(env);
     const started = Date.now();
     let raw;
     try {
