@@ -954,6 +954,97 @@ describe("ultra headless DeepSeek and GLM", { concurrency: false }, () => {
     assert.equal((await env.__testShared.db.all(`SELECT * FROM cron_index WHERE license_id = ?`, [created.license_id])).length, 0);
   });
 
+  it("runs a one-time DeepSeek task created with a past schedule exactly once", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    await makeUltra(env, KEY, created);
+    env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    const ai = mockAi();
+    env.AI = ai;
+    const queued = await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "DeepSeek already due when created",
+      assigned_ai: "CloudDeepSeek",
+      next_run_at: "2000-01-01T00:00:00.000Z",
+    });
+    assert.equal(queued.isError, false, queued.text);
+    const sql = sqlOf(silos, created.license_id);
+    const row = sql.all("SELECT status, next_run_at FROM tasks WHERE task_no = 1")[0];
+    assert.equal(row.status, "inbox");
+    assert.equal(row.next_run_at, null);
+    assert.equal((await env.__testShared.db.all(`SELECT * FROM cron_index WHERE license_id = ?`, [created.license_id])).length, 0);
+    await fireAlarm(silos, created.license_id);
+    const { runDueCrons } = await import("../v1/server.js");
+    await runDueCrons(env);
+    await fireAlarm(silos, created.license_id);
+    await runDueCrons(env);
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 1);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+    assert.equal(sql.all("SELECT next_run_at FROM tasks WHERE task_no = 1")[0].next_run_at, null);
+    const claims = await env.__testShared.db.all(`SELECT status FROM headless_usage_claims`);
+    assert.equal(claims.length, 1);
+    assert.equal(claims[0].status, "consumed");
+    const usage = await env.__testShared.db.all(
+      `SELECT credits_used FROM headless_monthly_usage WHERE license_id = ?`,
+      [created.license_id],
+    );
+    assert.equal(Number(usage[0].credits_used), 1);
+    assert.equal((await env.__testShared.db.all(`SELECT * FROM cron_index WHERE license_id = ?`, [created.license_id])).length, 0);
+  });
+
+  it("runs an overdue DeepSeek task once when approve and another_round arrive together", async () => {
+    const { env, silos } = await makeEnv();
+    const created = await register(env, KEY);
+    await makeUltra(env, KEY, created);
+    env.HEADLESS_AI_ULTRA_ENABLED = "on";
+    const ai = mockAi();
+    env.AI = ai;
+    const future = "2999-01-01T00:00:00.000Z";
+    await mcp(env, KEY, "tasks", {
+      action: "queue",
+      request: "DeepSeek approve and rerun",
+      assigned_ai: "CloudDeepSeek",
+      needs_approval: true,
+      next_run_at: future,
+    });
+    const sql = sqlOf(silos, created.license_id);
+    const past = "2000-01-01T00:00:00.000Z";
+    sql.run(`UPDATE tasks SET next_run_at = ? WHERE task_no = 1`, [past]);
+    await seedDueIndex(env, sql, created.license_id, past);
+    const { runDueCrons } = await import("../v1/server.js");
+    await runDueCrons(env);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "needs_approval");
+    const noted = await mcp(env, KEY, "tasks", {
+      action: "note",
+      task_no: 1,
+      body: "Approved and start another round",
+      approve: true,
+      another_round: true,
+    });
+    assert.equal(noted.isError, false, noted.text);
+    const after = sql.all("SELECT status, round, next_run_at, needs_approval FROM tasks WHERE task_no = 1")[0];
+    assert.equal(after.status, "inbox");
+    assert.equal(Number(after.round), 2);
+    assert.equal(after.next_run_at, null);
+    assert.equal(Number(after.needs_approval), 0);
+    await fireAlarm(silos, created.license_id);
+    await runDueCrons(env);
+    await fireAlarm(silos, created.license_id);
+    assert.equal(ai.calls.length, 1);
+    assert.equal(sql.all("SELECT status FROM tasks WHERE task_no = 1")[0].status, "done");
+    assert.equal(sql.all("SELECT next_run_at FROM tasks WHERE task_no = 1")[0].next_run_at, null);
+    const claims = await env.__testShared.db.all(`SELECT status FROM headless_usage_claims`);
+    assert.equal(claims.length, 1);
+    assert.equal(claims[0].status, "consumed");
+    const usage = await env.__testShared.db.all(
+      `SELECT credits_used FROM headless_monthly_usage WHERE license_id = ?`,
+      [created.license_id],
+    );
+    assert.equal(Number(usage[0].credits_used), 1);
+    assert.equal((await env.__testShared.db.all(`SELECT * FROM cron_index WHERE license_id = ?`, [created.license_id])).length, 0);
+  });
+
   it("keeps only a future run when an overdue recurring task is approved", async () => {
     const { env, silos } = await makeEnv();
     const created = await register(env, KEY);
