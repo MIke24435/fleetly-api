@@ -2,7 +2,7 @@
 // Version 1 is the previous schema; version 2 adds nullable complexity columns.
 // The read path only selects columns that exist, so both schemas work.
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 export const TABLES = new Set([
   "tasks",
@@ -291,6 +291,19 @@ const V12 = [
   `CREATE INDEX IF NOT EXISTS idx_headless_jobs_task_status ON headless_jobs(task_id, status)`,
 ];
 
+// Requester callback delivery (Stage 3). A task an AI queued for another AI
+// stays unacknowledged for its requester until the requester reads it with
+// "my tasks:". Rows already finished before this migration are marked
+// delivered so old results do not wake anyone.
+const V13 = [
+  `ALTER TABLE tasks ADD COLUMN result_delivered_at TEXT`,
+  `UPDATE tasks SET result_delivered_at = COALESCE(completed_at, created_at)
+   WHERE created_by_connection IS NOT NULL
+     AND status IN ('done', 'blocked', 'archived', 'expired')`,
+  `CREATE INDEX IF NOT EXISTS idx_tasks_requester_delivered
+     ON tasks(created_by_connection, result_delivered_at)`,
+];
+
 export const MIGRATIONS = [
   { version: 1, statements: V1 },
   { version: 2, statements: V2 },
@@ -304,6 +317,7 @@ export const MIGRATIONS = [
   { version: 10, statements: V10 },
   { version: 11, statements: V11 },
   { version: 12, statements: V12 },
+  { version: 13, statements: V13 },
 ];
 
 export function ensureMeta(sql) {

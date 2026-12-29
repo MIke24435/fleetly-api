@@ -609,6 +609,8 @@ function taskVisibleToActor(ctx, task) {
   if (task.claimed_by_connection && task.claimed_by_connection === ctx.actor.connection_id) return true;
   if (task.assigned_connection && task.assigned_connection === ctx.actor.connection_id) return true;
   if (!task.assigned_connection && namesMatch(task.assigned_ai, ctx.actor.vendor)) return true;
+  // The AI that queued a task for another AI can read that task and its result.
+  if (task.created_by_connection && task.created_by_connection === ctx.actor.connection_id) return true;
   return false;
 }
 
@@ -753,7 +755,12 @@ async function queueTask(ctx, args) {
   }
 
   const assignment = await ownerAssignment(ctx, args.assigned_ai || args.assigned_to || args.ai || args.vendor || null);
-  const prepared = await prepareTask(ctx, Object.assign({}, base, assignment));
+  // Owner-level queue on behalf of an AI: only when the call names the
+  // requesting AI in requested_by. Owner queues without it stay unattributed.
+  const requester = await ownerNamedRequester(ctx, args.requested_by);
+  const prepared = await prepareTask(ctx, Object.assign({}, base, assignment, requester
+    ? { created_by_connection: requester.id, routing_reason: clip('ai:' + (requester.vendor || 'connection'), 200) }
+    : {}));
   const task = commitTask(ctx, prepared);
   await addEntry(ctx, task, "request", request);
   await maybeEnqueueHeadless(ctx, task);
@@ -805,8 +812,43 @@ async function listConnectionTasks(ctx) {
     );
     if (Number(hidden[0] && hidden[0].n || 0) > 0) lines.push(FREE_HISTORY_NOTE);
   }
+  // Requester callback: finished tasks this AI queued for other AIs.
+  const finished = await unackedRequestedResults(ctx);
+  const finishedData = [];
+  if (finished.length) {
+    lines.push(finished.length + (finished.length === 1 ? " finished task" : " finished tasks") + " you assigned to other AIs:");
+    for (const row of finished) {
+      const resultText = await taskResult(ctx, row);
+      const who = row.assigned_ai || "another AI";
+      lines.push("#" + row.task_no + " · " + row.status + " · " + who);
+      if (row.status === "blocked") {
+        const notes = await taskNotes(ctx, row);
+        if (notes.length) lines.push("Notes: " + notes.join("\n"));
+      }
+      lines.push("Result: " + (resultText || "(no result text)"));
+      finishedData.push({
+        task_no: row.task_no,
+        status: row.status,
+        assigned_ai: row.assigned_ai,
+        requested_by: ctx.actor.vendor || "",
+        result_md: resultText || null,
+      });
+    }
+    const deliveredAt = ctx.now();
+    for (const row of finished) {
+      ctx.sql.run(
+        "UPDATE tasks SET result_delivered_at = ? WHERE id = ? AND result_delivered_at IS NULL",
+        [deliveredAt, row.id],
+      );
+    }
+  }
+  const openSummary = rows.length
+    ? rows.length + (rows.length === 1 ? " task" : " tasks") + " for " + who
+    : "0 tasks for " + who;
   return spoken("My Tasks", lines, {
-    summary,
+    summary: finished.length
+      ? openSummary + ", " + finished.length + " finished task" + (finished.length === 1 ? "" : "s") + " you assigned"
+      : summary,
     read: true,
     footer: "Next: say claim #N or get #N",
     data: {
@@ -816,6 +858,8 @@ async function listConnectionTasks(ctx) {
         if (from) task.from_ai = from;
         return task;
       }),
+      finished_requested: finishedData,
+      unacked_done_count: countUnackedRequestedResults(ctx.sql, ctx.actor.connection_id),
     },
     write: {
       stage: "list",
@@ -847,6 +891,17 @@ function rejectConnectionQueueFields(args) {
 // A display name stays in assigned_ai. Claim still matches that name the
 // way PR #14 does. A value that is an active connection id on this license
 // is stored as that connection: the vendor name plus the id.
+// Resolves requested_by on an owner-level queue to one active connection.
+async function ownerNamedRequester(ctx, raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!text) return null;
+  const resolved = await resolveAssignee(ctx, text);
+  if (!resolved.assignee) {
+    throw new SiloError('requester_rejected', 'requested_by must name one active AI on this license. ' + (resolved.error || ''));
+  }
+  return resolved.assignee;
+}
+
 async function ownerAssignment(ctx, raw) {
   const text = String(raw || "").trim();
   if (!text) return { assigned_ai: null, assigned_connection: null };
@@ -1370,6 +1425,8 @@ export async function completeTask(ctx, args) {
   const recurring = task.recurrence_rule === "daily" || task.recurrence_rule === "weekly";
   const patch = Object.assign({
     status: "done",
+    // A fresh completion is unread for the AI that requested it.
+    result_delivered_at: null,
     result_md: stored.result_md,
     result_r2_key: stored.result_r2_key,
     result_len: stored.result_len,
@@ -3617,7 +3674,42 @@ export function countClaimableTasks(sql, connectionId) {
        )`,
     [id, conn.vendor || "", canonicalHostedName(conn.vendor) || conn.vendor || ""],
   );
+  const assigned = Number(rows[0] && rows[0].n || 0);
+  return assigned + countUnackedRequestedResults(sql, id);
+}
+
+// Finished (done or blocked) tasks this AI queued for another AI, whose
+// result the requesting AI has not yet read with "my tasks:".
+export function countUnackedRequestedResults(sql, connectionId) {
+  const id = String(connectionId || "");
+  if (!id || !tableColumns(sql, "tasks").has("result_delivered_at")) return 0;
+  const rows = sql.all(
+    "SELECT COUNT(*) AS n FROM tasks" +
+    " WHERE created_by_connection = ?" +
+    "   AND status IN ('done', 'blocked')" +
+    "   AND result_delivered_at IS NULL" +
+    "   AND (assigned_connection IS NULL OR assigned_connection != ?)",
+    [id, id],
+  );
   return Number(rows[0] && rows[0].n || 0);
+}
+
+async function unackedRequestedResults(ctx) {
+  const id = ctx.actor.connection_id;
+  if (!id || !tableColumns(ctx.sql, "tasks").has("result_delivered_at")) return [];
+  const cutoff = historyCutoffIso(ctx);
+  return ctx.sql.all(
+    "SELECT t.*, c.vendor AS created_by_vendor FROM tasks t" +
+    " LEFT JOIN connections c ON c.id = t.created_by_connection" +
+    " WHERE t.created_by_connection = ?" +
+    "   AND t.status IN ('done', 'blocked')" +
+    "   AND t.result_delivered_at IS NULL" +
+    "   AND (t.assigned_connection IS NULL OR t.assigned_connection != ?)" +
+    "   AND (? IS NULL OR t.created_at >= ?)" +
+    " ORDER BY t.completed_at, t.task_no" +
+    " LIMIT 20",
+    [id, id, cutoff, cutoff],
+  );
 }
 
 function publicTask(row) {
