@@ -2,6 +2,7 @@
 // Secrets stay encrypted and never appear in replies, logs, or query.sql.
 
 import { hmacHex } from "./crypto.js";
+import { guardedWebhookPost, outboundAwareFetch } from "../env-guard.js";
 
 export const NOTIFY_METHODS = new Set(["webhook", "email", "fallback", "none"]);
 export const FALLBACK_METHODS = new Set(["email", "webhook", "ai", "none"]);
@@ -255,7 +256,7 @@ export async function signWebhook(secret, timestamp, rawBody) {
   return hmacHex(secret, String(timestamp) + "." + String(rawBody));
 }
 
-export async function postWebhook(fetchImpl, url, rawBody, secret, timestamp) {
+export async function postWebhook(fetchImpl, url, rawBody, secret, timestamp, env) {
   const safeUrl = assertSafeWebhookUrl(url);
   const ts = String(timestamp || Math.floor(Date.now() / 1000));
   const headers = {
@@ -270,7 +271,7 @@ export async function postWebhook(fetchImpl, url, rawBody, secret, timestamp) {
   const timeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
     ? AbortSignal.timeout(WEBHOOK_TIMEOUT_MS)
     : undefined;
-  const res = await http(safeUrl, {
+  const res = await guardedWebhookPost(env, http, safeUrl, {
     method: "POST",
     headers,
     body: rawBody,
@@ -291,7 +292,7 @@ export async function sendNotifyEmail(env, to, subject, text) {
     throw new NotifyError("bad_email", "That email content is not allowed.");
   }
   if (!env || !env.RESEND_API_KEY) return { ok: false, status: 0, error: "no_api_key" };
-  const http = typeof env.fetch === "function" ? env.fetch : fetch;
+  const http = outboundAwareFetch(env, typeof env.fetch === "function" ? env.fetch : fetch);
   const timeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
     ? AbortSignal.timeout(EMAIL_TIMEOUT_MS)
     : undefined;

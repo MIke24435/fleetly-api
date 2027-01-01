@@ -117,7 +117,8 @@ import {
   trialsOpenRecorded,
 } from "./v1/trial-hold.js";
 import { handleOauthRequest, challengeMcpResponse } from "./v1/oauth.js";
-import { handleDashboardRequest } from "./v1/dashboard.js";
+import { handleDashboardRequest, previewDashboardAsset } from "./v1/dashboard.js";
+import { STABLE_VERSION } from "./v1/version.js";
 import { sha256Hex, stagingSecretRejected } from "./v1/crypto.js";
 import {
   DISPOSABLE_SIGNUP_MESSAGE,
@@ -129,6 +130,7 @@ import {
   signupIpHash,
   signupUaHash,
 } from "./v1/signup-abuse.js";
+import { guardedOutboundFetch, isProductionEnv, outboundAwareFetch, previewWorkerAllowed } from "./env-guard.js";
 
 const SKILLS = {
  "agent": "Dispatch a task. When Mike says 'Agent <name>: <prompt>' (e.g. 'Agent muse: draft the memo', 'Agent Grok Bot: summarize this'): create a row in the AI Task Queue with Task=<about five words from the prompt>, Status=Routed, Assigned AI=<named AI>, Assigned by=<your own name, or Mike if Mike said it>, Priority=Medium (High/Low if he says so), Prompt=<the prompt verbatim>; confirm in one line: 'Sent to <AI>.' Any fleet member can be named, including Grok Bot \u2014 upward delegation works exactly like downward delegation. When he says 'Agent: <prompt>' (no name): recommend the best agent yourself \u2014 strength match from the AI Fleet roster first, then quota headroom vs reset from the Usage Log, then least recently used; never invent quota figures (if stale or missing, decide on strength alone and say so) \u2014 then present your recommendation PLUS the other suitable AIs as tappable choices (only AIs suitable for this task: strength match and quota headroom, no unsuitable options); dispatch to Mike's pick and confirm 'Sent to <AI> \u2014 your pick.' or 'Sent to <AI> \u2014 my recommendation.' Efficiency: prefer free-tier AIs for suitable tasks; reserve Grok for what only it does well (real-time X/news, heavy research, Finance connector). If the request looks wasteful for the remaining quota (oversized job, re-run of settled work), say so briefly and suggest the cheaper path before dispatching.",
@@ -155,7 +157,8 @@ const SKILLS = {
 const LICENSE_MSG = "This Fleetly install needs a valid license key. Paste your key in the Settings database \u2192 License key field in Notion. No key yet? Get Fleetly at https://fleetlybots.com";
 
 function http(env) {
-  return (env && typeof env.fetch === "function") ? env.fetch : fetch;
+  const doFetch = (env && typeof env.fetch === "function") ? env.fetch : fetch;
+  return outboundAwareFetch(env, doFetch);
 }
 
 function nsPrefix(testMode) {
@@ -520,7 +523,7 @@ async function handleWaitlist(request, env) {
 
   // Dedupe: skip if this email already exists.
   try {
-    const q = await fetch("https://api.notion.com/v1/databases/" + BETA_TESTERS_PAGE + "/query", {
+    const q = await guardedOutboundFetch(env, fetch, "https://api.notion.com/v1/databases/" + BETA_TESTERS_PAGE + "/query", {
       method: "POST",
       headers: {
         "Authorization": "Bearer " + env.NOTION_TOKEN,
@@ -547,7 +550,7 @@ async function handleWaitlist(request, env) {
   if (b.notes) props["Notes"] = { rich_text: [{ text: { content: String(b.notes).slice(0, 1000) } }] };
   if (b.x_handle) props["X handle"] = { rich_text: [{ text: { content: String(b.x_handle).slice(0, 100) } }] };
 
-  const r = await fetch("https://api.notion.com/v1/pages", {
+  const r = await guardedOutboundFetch(env, fetch, "https://api.notion.com/v1/pages", {
     method: "POST",
     headers: {
       "Authorization": "Bearer " + env.NOTION_TOKEN,
@@ -566,7 +569,7 @@ async function handleWaitlist(request, env) {
   // Notify the administrator by email.
   if (env.RESEND_API_KEY) {
     try {
-      await fetch("https://api.resend.com/emails", {
+      await guardedOutboundFetch(env, fetch, "https://api.resend.com/emails", {
         method: "POST",
         headers: {
           "Authorization": "Bearer " + env.RESEND_API_KEY,
@@ -3727,6 +3730,68 @@ function json(data, status, extraHeaders) {
   });
 }
 
+function previewStaticResponse(request, path) {
+  const method = String(request.method || "").toUpperCase();
+  if (method === "OPTIONS") {
+    if (isV1Path(path)) {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Headers": "authorization, content-type, x-fleetly-key, x-admin-key",
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        },
+      });
+    }
+    return emptyCors(204);
+  }
+  if (method !== "GET" && method !== "HEAD") return null;
+  if (path === "/api/health" || path === "/") {
+    return json({ ok: true, service: "fleetly-api" });
+  }
+  if (path === "/api/v1/health") {
+    return new Response(JSON.stringify({ ok: true, version: STABLE_VERSION }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "authorization, content-type, x-fleetly-key, x-admin-key",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      },
+    });
+  }
+  if (path === "/mcp" || path === "/api/v1/mcp") {
+    return new Response(JSON.stringify({ ok: true, service: "fleetly-mcp", version: STABLE_VERSION }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "authorization, content-type, x-fleetly-key, x-admin-key",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      },
+    });
+  }
+  if (path === new URL(SETUP_MAP_URL).pathname) {
+    return new Response(SETUP_MAP_BYTES, {
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=86400",
+      },
+    });
+  }
+  if (path === TRIAL_KEY_EMAIL_LOGO_PATH) {
+    return new Response(TRIAL_KEY_EMAIL_LOGO_BYTES, {
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=31536000, immutable",
+      },
+    });
+  }
+  return previewDashboardAsset(request);
+}
+
 function emptyCors(status) {
   return new Response(null, {
     status: status || 204,
@@ -3971,6 +4036,7 @@ async function putTrialSignupRecord(env, canonical, payload, record) {
 }
 
 async function handleNoCardSignup(request, env) {
+  if (!isProductionEnv(env)) return signupJson({ ok: false, error: "preview_disabled" }, 503);
   if (!env || !env.LICENSES) return signupJson({ ok: false, error: "not_configured" }, 503);
   let body = {};
   try { body = await readSignupBody(request); } catch (e) {
@@ -4433,6 +4499,7 @@ async function sendHeldTrialKeys(env, options) {
 }
 
 async function handleSendTrialKeys(request, env) {
+  if (!isProductionEnv(env)) return json({ ok: false, error: "preview_disabled" }, 503);
   const gate = await requireNamedAdmin(request, env);
   if (gate.denied) return gate.denied;
   const done = (response) => finishAdmin(request, env, gate.operator, "legacy.send-trial-keys", response);
@@ -4448,6 +4515,7 @@ async function handleSendTrialKeys(request, env) {
 }
 
 async function handleTrialRelease(request, env) {
+  if (!isProductionEnv(env)) return json({ ok: false, error: "preview_disabled" }, 503);
   const gate = await requireNamedAdmin(request, env);
   if (gate.denied) return gate.denied;
   const done = (response) => finishAdmin(request, env, gate.operator, "legacy.trial-release", response);
@@ -4692,12 +4760,19 @@ async function runTrialMaintenance(env, now = new Date()) {
 export default {
   async fetch(request, env, ctx) {
     env = withLicenseSilo(env, ctx);
+    if (!isProductionEnv(env) && !previewWorkerAllowed(request)) {
+      return json({ ok: false, error: "preview_disabled" }, 503);
+    }
     warnIfAuditDigestUnset(env);
     if (stagingSecretRejected(env)) {
       return json({ ok: false, error: "qa_secret_rejected" }, 503);
     }
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
+    if (!isProductionEnv(env)) {
+      const early = previewStaticResponse(request, path);
+      if (early) return early;
+    }
     const oauthResponse = await handleOauthRequest(request, env, {
       loadLicense: (key) => loadLicense(env, key),
       ensureShared,
@@ -4747,16 +4822,19 @@ export default {
     }
 
     if (path === "/api/signup") {
+      if (!isProductionEnv(env)) return signupJson({ ok: false, error: "preview_disabled" }, 503);
       if (request.method !== "POST") return signupJson({ ok: false, error: "method" }, 405);
       return handleNoCardSignup(request, env);
     }
 
     if (path === "/api/admin/send-trial-keys") {
+      if (!isProductionEnv(env)) return json({ ok: false, error: "preview_disabled" }, 503);
       if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
       return handleSendTrialKeys(request, env);
     }
 
     if (path === "/api/admin/trial-release") {
+      if (!isProductionEnv(env)) return json({ ok: false, error: "preview_disabled" }, 503);
       return handleTrialRelease(request, env);
     }
 
@@ -4906,6 +4984,7 @@ export default {
 
   async scheduled(event, env, ctx) {
     env = withLicenseSilo(env, ctx);
+    if (!isProductionEnv(env)) return;
     warnIfAuditDigestUnset(env);
     if (stagingSecretRejected(env)) {
       console.log(JSON.stringify({ event: "qa_secret_rejected" }));

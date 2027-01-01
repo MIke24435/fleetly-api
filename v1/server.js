@@ -3,6 +3,7 @@
 // Tool arguments never select the license.
 
 import { secretsMatch, licenseEnding, adminAuthorized } from "../licensing.js";
+import { isProductionEnv, outboundAwareFetch, previewSiloAllowed } from "../env-guard.js";
 import { clearPurgeRetry, coordinatorUsedByActiveLicense, forgetUpdateLicense, getUpdateLicense, purgeUpdateSendsForLicense } from "../update-sends.js";
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
@@ -261,6 +262,10 @@ export class LicenseSilo {
     this.ctx = ctx;
     this.env = env;
     this.sql = sqlFromDurableObject(ctx);
+    if (!isProductionEnv(env)) {
+      this.ready = Promise.resolve();
+      return;
+    }
     const boot = () => {
       let licenseId = "";
       try {
@@ -277,6 +282,10 @@ export class LicenseSilo {
   async fetch(request) {
     let body = {};
     try { body = await request.json(); } catch (e) { body = {}; }
+    if (!isProductionEnv(this.env) && !previewSiloAllowed(body)) {
+      return siloJson({ ok: false, error: "preview_disabled" }, 503);
+    }
+    if (!isProductionEnv(this.env)) return this.previewRead(body);
     try {
       await this.ready;
       if (body.license_id) {
@@ -472,6 +481,44 @@ export class LicenseSilo {
     }
   }
 
+  previewRead(body) {
+    const license = storedLicense(this.sql, {
+      plan_tier: body.plan_tier,
+      channel: body.channel,
+      internal: body.internal,
+      wrapped_data_key: body.wrapped_data_key,
+    });
+    if (!license) return siloJson({ ok: false, error: "isolation" }, 403);
+    if (body.op === "ping-count") {
+      return siloJson({
+        ok: true,
+        open: countClaimableTasks(this.sql, body.connection_id, historyCutoffForLicense(license)),
+      });
+    }
+    let actor = { kind: "owner", connection_id: null, vendor: null };
+    if (body.connection_id) {
+      const rows = this.sql.all(`SELECT id, vendor, status FROM connections WHERE id = ?`, [body.connection_id]);
+      if (!rows[0] || rows[0].status !== "active") {
+        return siloJson({ ok: false, error: "unauthorized" }, 403);
+      }
+      actor = { kind: "connection", connection_id: rows[0].id, vendor: rows[0].vendor };
+    }
+    try {
+      const data = taskQueueCounts({
+        sql: this.sql,
+        license,
+        actor,
+        now: () => new Date().toISOString(),
+      }, body);
+      return siloJson({ ok: true, data });
+    } catch (err) {
+      if (err instanceof SiloError) {
+        return siloJson({ ok: false, error: err.code, text: err.message }, err.code === "owner_only" || err.code === "unauthorized" ? 403 : 400);
+      }
+      throw err;
+    }
+  }
+
   async context(license, body) {
     let actor = { kind: "owner", connection_id: null, vendor: null };
     if (body.connection_id) {
@@ -507,7 +554,7 @@ export class LicenseSilo {
       hashKey,
       ownerEmail: body.owner_email || storedOwnerEmail(this.sql) || "",
       resendApiKey: this.env && this.env.RESEND_API_KEY || "",
-      fetch: this.env && typeof this.env.fetch === "function" ? this.env.fetch : fetch,
+      fetch: outboundAwareFetch(this.env, this.env && typeof this.env.fetch === "function" ? this.env.fetch : fetch),
       waitUntil: typeof this.ctx.waitUntil === "function" ? this.ctx.waitUntil.bind(this.ctx) : null,
       env: this.env,
       scheduleAlarm: delayMs => this.scheduleAlarm(delayMs),
@@ -527,6 +574,7 @@ export class LicenseSilo {
   }
 
   async alarm() {
+    if (!isProductionEnv(this.env)) return;
     await this.ready;
     const license = storedLicense(this.sql, {});
     if (!license || license.shredded) return;
@@ -1961,7 +2009,7 @@ export async function anchorAuditChain(env) {
 async function sendAuditDigest(env, payload) {
   const to = env && env.AUDIT_DIGEST_TO;
   if (!env || !env.RESEND_API_KEY || !to) return { sent: false };
-  const http = typeof env.fetch === "function" ? env.fetch : fetch;
+  const http = outboundAwareFetch(env, typeof env.fetch === "function" ? env.fetch : fetch);
   const text = [
     "Fleetly audit chain",
     "ok: " + (payload.ok ? "yes" : "no"),

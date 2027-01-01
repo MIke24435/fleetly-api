@@ -64,6 +64,9 @@ function testEnv(kv, extra) {
     STRIPE_WEBHOOK_SECRET_TEST: TEST_SECRET,
     STRIPE_SECRET_KEY: "sk_live_fake",
     STRIPE_SECRET_KEY_TEST: "sk_test_fake",
+    FLEETLY_ENV: "production",
+    AUDIT_CHAIN_KEY: "harness-audit-chain-key",
+    AUDIT_DIGEST_TO: "audit-digest@example.test",
     fetch: async () => new Response("{}", { status: 200 }),
   }, extra || {});
 }
