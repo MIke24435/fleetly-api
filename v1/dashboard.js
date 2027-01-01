@@ -333,6 +333,7 @@ function dashboardPage(spec) {
   <section class="panel" data-panel="fleet">
     <h2>Fleet &amp; Quotas</h2>
     <p><button class="btn green" type="button" id="update-quotas">Update Quotas</button></p>
+    <p id="fleet-msg" hidden></p>
     <div id="fleet-body"></div>
     <details class="works">
       <summary>Works with</summary>
@@ -408,6 +409,18 @@ function dashboardPage(spec) {
       <p>
         <button class="btn green" type="button" id="quota-save">Save</button>
         <button class="btn secondary" type="button" id="quota-cancel">Cancel</button>
+      </p>
+    </div>
+  </div>
+
+  <div class="modal" id="replace-modal">
+    <div class="modal-card">
+      <h2>Replace check link</h2>
+      <p>The old FleetlyBots check link stops working. Every AI using it must get the new one.</p>
+      <p id="replace-error" class="error" hidden></p>
+      <p>
+        <button class="btn green" type="button" id="replace-confirm">Replace</button>
+        <button class="btn secondary" type="button" id="replace-cancel">Cancel</button>
       </p>
     </div>
   </div>
@@ -613,6 +626,9 @@ export async function handleDashboardRequest(request, env, deps) {
       const status = result.body && result.body.ok ? 200 : 400;
       return jsonResponse(status, result.body);
     }
+    if (path === "/app/api/ping-url" && (request.method === "GET" || request.method === "POST")) {
+      return dashboardPingUrl(request, env, session);
+    }
     return jsonResponse(404, { ok: false, error: "not_found" });
   }
 
@@ -629,6 +645,58 @@ export async function handleDashboardRequest(request, env, deps) {
 
   const tab = (path === "/app/tasks" || path === "/tasks") ? "tasks" : "overview";
   return htmlResponse(200, dashboardPage({ csrf: session.csrf, tab }));
+}
+
+async function dashboardPingUrl(request, env, session) {
+  const url = new URL(request.url);
+  let body = {};
+  if (request.method === "POST") {
+    try { body = await request.json(); } catch (e) { body = {}; }
+  }
+  const args = {
+    vendor: (body && (body.vendor || body.ai || body.name)) || url.searchParams.get("vendor") || url.searchParams.get("ai") || "",
+    connection_id: (body && body.connection_id) || url.searchParams.get("connection_id") || "",
+    rotate: request.method === "POST" && body && body.rotate === true,
+    fetch: request.method === "GET",
+    status_only: request.method === "GET",
+  };
+  if (request.method === "POST" && body && body.mint === true) {
+    args.rotate = false;
+  }
+  const result = await siloCall(env, session, {
+    op: "tool",
+    tool: "fleet",
+    action: "ping_url",
+    args,
+  });
+  const payload = result.body || {};
+  const data = payload.data || {};
+  if (!payload.ok) {
+    const code = payload.error || "failed";
+    const status = code === "owner_only" || code === "unauthorized" || code === "forbidden" ? 403 : (code === "not_found" ? 404 : 400);
+    return jsonResponse(status, { ok: false, error: code, message: payload.text || "FleetlyBots could not update that check link." });
+  }
+  const response = {
+    ok: true,
+    connection_id: data.connection_id || null,
+    vendor: data.vendor || null,
+    exists: !!data.exists || !!data.created || !!data.rotated || !!data.ping_url,
+    recoverable: !!data.recoverable || !!data.ping_url,
+  };
+  if (data.ping_url) response.ping_url = data.ping_url;
+  if (data.created) response.created = true;
+  if (data.rotated) response.rotated = true;
+  if (data.missing) {
+    response.exists = false;
+    response.missing = true;
+    response.recoverable = false;
+  }
+  if (data.exists && !data.ping_url) {
+    response.recoverable = false;
+    response.rotate_required = true;
+    response.message = "This older FleetlyBots check link cannot be shown again. Replace it to issue a new one.";
+  }
+  return jsonResponse(200, response);
 }
 
 function pathBase(request) {

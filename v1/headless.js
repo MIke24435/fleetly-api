@@ -389,6 +389,8 @@ async function blockTask(ctx, task, explanation, hooks) {
     status: "blocked",
     updated_at: now,
     claimed_by_connection: null,
+    // A fresh block is unread for the AI that requested the task.
+    result_delivered_at: null,
   });
   if (hooks && typeof hooks.writeNote === "function") {
     try {

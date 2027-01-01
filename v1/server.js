@@ -33,6 +33,9 @@ import {
   migrateContentHashes,
   metricVendor,
   countClaimableTasks,
+  historyCutoffForLicense,
+  taskQueueCounts,
+  listTasksPage,
   importLicenseTasks,
   exportBuyerTasks,
   exportAdminBackup,
@@ -122,7 +125,35 @@ async function kvRecordForLicense(env, licenseId, loadLicense) {
   let found;
   try { found = await loadLicense(key); } catch (e) { return null; }
   if (!found || found.unknown || !found.record || found.record.status !== "active") return null;
+  if (String(found.record.plan_status || "").toLowerCase() === "held") return null;
   return found.record;
+}
+
+async function kvHeldForLicense(env, licenseId, loadLicense) {
+  if (!env || !env.LICENSES || !licenseId || typeof loadLicense !== "function") return false;
+  let key;
+  try { key = await env.LICENSES.get("license-id:" + licenseId); } catch (e) { return false; }
+  if (!key) return false;
+  let found;
+  try { found = await loadLicense(key); } catch (e) { return false; }
+  return !!(found && found.record && String(found.record.plan_status || "").toLowerCase() === "held");
+}
+
+// D1 can lag KV after a trial send. KV is the source of truth: a still-held
+// key stays blocked, and a key whose clock has started is repaired into D1.
+async function repairHeldFromKv(shared, row, token, loadLicense, env) {
+  let record = null;
+  if (row.kind === "license_key" && typeof loadLicense === "function") {
+    let found;
+    try { found = await loadLicense(token); } catch (e) { found = { unknown: true }; }
+    if (found && found.unknown) throw unavailable("kv_unavailable");
+    if (found && found.record && found.record.status === "active") record = found.record;
+  } else {
+    record = await kvRecordForLicense(env, row.license_id, loadLicense);
+  }
+  if (!record || String(record.plan_status || "").toLowerCase() === "held") return false;
+  await applyBillingSnapshot(shared, row, record);
+  return String(row.plan_status || "").toLowerCase() !== "held";
 }
 
 function unavailable(message) {
@@ -153,12 +184,17 @@ export async function resolveCredential(shared, token, loadLicense, env) {
     row = provisioned && provisioned.row;
     if (!row || row.kind !== "license_key" || row.connection_id) return null;
     if (row.key_status !== "active" || row.license_status !== "active") return null;
+    if (String(row.plan_status || "").toLowerCase() === "held") return null;
     row.channel = row.key_channel || row.channel || "stable";
     row.dek_version = row.dek_version || 1;
     if (provisioned.created) row.fresh_registration = true;
     return row;
   }
   if (row.key_status !== "active" || row.license_status !== "active") return null;
+  if (String(row.plan_status || "").toLowerCase() === "held") {
+    const repaired = await repairHeldFromKv(shared, row, token, loadLicense, env);
+    if (!repaired) return null;
+  }
   const nowIso = new Date().toISOString();
   if (row.expires_at && row.expires_at <= nowIso) {
     if (row.kind === "license_key") await shared.endLicense(row.license_id, "expired", nowIso);
@@ -174,6 +210,10 @@ export async function resolveCredential(shared, token, loadLicense, env) {
     }
     if (!found || found.unknown) {
       // KV miss from an error or timeout. D1 already says the key is active.
+    } else if (found.record && String(found.record.plan_status || "").toLowerCase() === "held") {
+      // KV is the source of truth for a held trial. A D1 row that already
+      // says trialing must not admit the first request while KV is still held.
+      return null;
     } else if (found.record && found.record.status !== "active") {
       // Any KV status other than active ends this credential. An account-level
       // ending on the current key ends the license. A rotated-out key
@@ -201,6 +241,8 @@ export async function resolveCredential(shared, token, loadLicense, env) {
       if (found.record.email) row.email = found.record.email;
     }
   } else if (row.kind === "oauth" || row.kind === "connection") {
+    const kvHeld = await kvHeldForLicense(env, row.license_id, loadLicense);
+    if (kvHeld) return null;
     const kvRecord = await kvRecordForLicense(env, row.license_id, loadLicense);
     await applyBillingSnapshot(shared, row, kvRecord || billingRecordFromAuth(row));
     if (kvRecord && kvRecord.email) row.email = kvRecord.email;
@@ -254,7 +296,36 @@ export class LicenseSilo {
       });
       if (!license) return siloJson({ ok: false, error: "isolation" }, 403);
       if (body.op === "ping-count") {
-        return siloJson({ ok: true, open: countClaimableTasks(this.sql, body.connection_id) });
+        // Public GET /api/v1/ping/<token> returns only {"open": N}. N is this
+        // AI's claimable work plus unread finished or blocked tasks it requested.
+        return siloJson({
+          ok: true,
+          open: countClaimableTasks(this.sql, body.connection_id, historyCutoffForLicense(license)),
+        });
+      }
+      if (body.op === "task-counts") {
+        const ctx = await this.context(license, body);
+        try {
+          const data = taskQueueCounts(ctx, body);
+          return siloJson({ ok: true, data });
+        } catch (err) {
+          if (err instanceof SiloError) {
+            return siloJson({ ok: false, error: err.code, text: err.message }, err.code === "owner_only" || err.code === "unauthorized" ? 403 : 400);
+          }
+          throw err;
+        }
+      }
+      if (body.op === "task-page") {
+        const ctx = await this.context(license, body);
+        try {
+          const data = await listTasksPage(ctx, body);
+          return siloJson({ ok: true, data });
+        } catch (err) {
+          if (err instanceof SiloError) {
+            return siloJson({ ok: false, error: err.code, text: err.message }, err.code === "owner_only" || err.code === "unauthorized" ? 403 : 400);
+          }
+          throw err;
+        }
       }
       if (body.op === "connection-status") {
         this.sql.run(
@@ -633,6 +704,15 @@ export async function handleV1Request(request, env, deps) {
       version: versionFor(auth.channel),
     });
   }
+  if (path === "/api/v1/task-counts" && request.method === "GET") {
+    return ownerTaskCountsRoute(request, env, auth);
+  }
+  if (path === "/api/v1/tasks" && request.method === "GET") {
+    return ownerTaskPageRoute(request, env, auth);
+  }
+  if (path === "/api/v1/connections/ping-url" && (request.method === "GET" || request.method === "POST")) {
+    return ownerPingUrlRoute(request, env, shared, auth);
+  }
   if (request.method === "POST" && path === "/api/v1/oauth/token") {
     return issueOauth(request, env, shared, auth);
   }
@@ -693,6 +773,117 @@ async function ownerSignupEmail(env, shared, auth, loadLicense) {
     if (row && row.email) return String(row.email);
   } catch (e) { /* KV remains the signup source for paid licenses */ }
   return "";
+}
+
+function ownerCredential(auth) {
+  return !!(auth && !auth.connection_id);
+}
+
+async function ownerTaskCountsRoute(request, env, auth) {
+  if (!ownerCredential(auth)) {
+    return v1Json({ ok: false, error: "owner_only", message: "Only the license owner can read fleet task counts." }, 403);
+  }
+  const url = new URL(request.url);
+  const result = await callSilo(env, auth, {
+    op: "task-counts",
+    vendor: url.searchParams.get("vendor") || url.searchParams.get("ai") || "",
+    connection_id: url.searchParams.get("connection_id") || "",
+  });
+  const payload = result.body || {};
+  if (!payload.ok) {
+    const code = payload.error || "failed";
+    const status = code === "owner_only" || code === "unauthorized" ? 403 : (result.status >= 400 ? result.status : 400);
+    return v1Json({ ok: false, error: code, message: payload.text || "" }, status);
+  }
+  return v1Json({ ok: true, counts: payload.data || {} });
+}
+
+async function ownerTaskPageRoute(request, env, auth) {
+  if (!ownerCredential(auth)) {
+    return v1Json({ ok: false, error: "owner_only", message: "Only the license owner can page the fleet task list." }, 403);
+  }
+  const url = new URL(request.url);
+  const result = await callSilo(env, auth, {
+    op: "task-page",
+    vendor: url.searchParams.get("vendor") || url.searchParams.get("ai") || "",
+    cursor: url.searchParams.get("cursor") || "",
+    limit: url.searchParams.get("limit") || "",
+  });
+  const payload = result.body || {};
+  if (!payload.ok) {
+    const code = payload.error || "failed";
+    const status = code === "owner_only" || code === "unauthorized" || code === "bad_cursor" ? (code === "bad_cursor" ? 400 : 403) : (result.status >= 400 ? result.status : 400);
+    return v1Json({ ok: false, error: code, message: payload.text || "" }, status);
+  }
+  return v1Json(Object.assign({ ok: true }, payload.data || {}));
+}
+
+async function ownerPingUrlRoute(request, env, shared, auth) {
+  if (!ownerCredential(auth)) {
+    return v1Json({ ok: false, error: "owner_only", message: "Only the license owner can read or rotate a ping URL." }, 403);
+  }
+  const url = new URL(request.url);
+  let body = {};
+  if (request.method === "POST") {
+    try { body = await request.json(); } catch (e) {
+      return v1Json({ ok: false, error: "bad_json" }, 400);
+    }
+  }
+  const args = {
+    vendor: (body && (body.vendor || body.ai || body.name)) || url.searchParams.get("vendor") || url.searchParams.get("ai") || "",
+    connection_id: (body && body.connection_id) || url.searchParams.get("connection_id") || "",
+    rotate: request.method === "POST" && body && body.rotate === true,
+    revoke: request.method === "POST" && body && body.revoke === true,
+    fetch: request.method === "GET",
+    status_only: request.method === "GET",
+  };
+  const result = await callSilo(env, auth, {
+    op: "tool",
+    tool: "fleet",
+    action: "ping_url",
+    args,
+  });
+  const payload = result.body || {};
+  const data = payload.data || {};
+  if (request.method === "POST") {
+    const outcome = data.revoked ? "revoked" : data.rotated ? "rotated" : data.created ? "minted" : data.exists ? "exists" : (payload.ok ? "ok" : (payload.error || "failed"));
+    await writeAudit(
+      request, env, shared, { name: "owner" }, "ping-url",
+      auth.license_id || "",
+      outcome + (data.connection_id ? ":" + data.connection_id : ""),
+    );
+  }
+  if (!payload.ok) {
+    const code = payload.error || "failed";
+    const status = code === "owner_only" || code === "unauthorized" || code === "forbidden" ? 403 : (code === "not_found" ? 404 : 400);
+    return v1Json({ ok: false, error: code, text: payload.text || "" }, status);
+  }
+  const response = {
+    ok: true,
+    connection_id: data.connection_id || null,
+    vendor: data.vendor || null,
+    exists: !!data.exists || !!data.created || !!data.rotated || !!data.ping_url,
+    recoverable: !!data.recoverable || !!data.ping_url,
+  };
+  if (data.ping_url) response.ping_url = data.ping_url;
+  if (data.created) response.created = true;
+  if (data.rotated) response.rotated = true;
+  if (data.revoked) {
+    response.revoked = true;
+    response.exists = false;
+    response.recoverable = false;
+  }
+  if (data.missing) {
+    response.exists = false;
+    response.missing = true;
+    response.recoverable = false;
+  }
+  if (data.exists && !data.ping_url) {
+    response.recoverable = false;
+    response.rotate_required = true;
+    response.message = "This older check link cannot be shown again. Pass rotate: true to issue a new URL. Rotation invalidates the previous URL.";
+  }
+  return v1Json(response);
 }
 
 async function handleNotifications(request, env, shared, auth, loadLicense) {
@@ -790,6 +981,7 @@ async function handleMcp(request, env, execCtx, shared, auth, loadLicense) {
     });
     return rpc(message.id, {
       content: [{ type: "text", text }],
+      data: payload.data || {},
       isError: !payload.ok,
     }, null, result.status >= 500 ? result.status : 200);
   }
@@ -975,6 +1167,7 @@ async function registerLiveLicense(shared, env, token, loadLicense) {
   // Stripe test-mode keys live at test:license:. Revoked and inactive
   // records are not registered.
   if (!found || found.test || !found.record || found.record.status !== "active") return null;
+  if (String(found.record.plan_status || "").toLowerCase() === "held") return null;
   return provisionLicenseKey(shared, env, token, found, {});
 }
 

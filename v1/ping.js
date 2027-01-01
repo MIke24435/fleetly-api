@@ -1,6 +1,6 @@
-// Open-task ping tokens. The raw token is returned once to the owner and is
-// never stored, logged, or written into an audit row. Lookup uses the same
-// SHA-256 hex pattern as api_keys.
+// Open-task ping tokens. D1 stores only the SHA-256 hash used for public
+// lookup. The license silo may keep an encrypted copy so the owner can fetch
+// the current URL. The raw token is never logged or written into an audit row.
 
 import { bytesToB64, randomBytes, sha256Hex } from "./crypto.js";
 
