@@ -298,6 +298,8 @@ describe("production env guard", () => {
     const preview = { FLEETLY_ENV: "preview", fetch: fetchImpl };
     const hook = await postWebhook(fetchImpl, "https://hooks.example/fleetly", "{}", "", 1, preview);
     assert.equal(hook.ok, false);
+    const missingEnv = await postWebhook(fetchImpl, "https://hooks.example/fleetly", "{}", "", 1);
+    assert.equal(missingEnv.ok, false);
     const notion = await guardedOutboundFetch(preview, fetchImpl, "https://api.notion.com/v1/pages", {
       method: "POST",
       body: "{}",
@@ -338,6 +340,94 @@ describe("production env guard", () => {
     }), env);
     assert.equal(mcp.status, 503);
     assert.deepEqual(await mcp.json(), { ok: false, error: "preview_disabled" });
+  });
+
+  it("leaves KV and D1 unchanged for every preview allowlisted read", async () => {
+    const made = await makeEnv();
+    const { env, sharedSql } = made;
+    const key = "FL-KVONLY-AAAA";
+    await env.LICENSES.put("license:" + key, JSON.stringify({
+      email: "kv-only@example.com",
+      name: "KV Only",
+      status: "active",
+      plan: "membership",
+      purchased: "2026-10-08",
+      created: "2026-10-08T00:00:00.000Z",
+    }));
+    await env.LICENSES.put("skill:help", "help text");
+    await env.LICENSES.put("kb:index", JSON.stringify([]));
+    previewEnv(env);
+
+    const snapshot = async () => {
+      const tables = sharedSql.all("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
+      const d1 = {};
+      for (const row of tables) d1[row.name] = sharedSql.all("SELECT * FROM \"" + row.name + "\"");
+      const openKv = env.__testKv && env.__testKv.store
+        ? [...env.__testKv.store.entries()].sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+        : [];
+      return JSON.stringify({ licenses: kvSnapshot(env), openKv, d1 });
+    };
+
+    const requests = [
+      ["GET", "https://mcp.fleetlybots.com/"],
+      ["HEAD", "https://mcp.fleetlybots.com/"],
+      ["GET", "https://mcp.fleetlybots.com/api/health"],
+      ["HEAD", "https://mcp.fleetlybots.com/api/health"],
+      ["GET", "https://mcp.fleetlybots.com/api/v1/health"],
+      ["HEAD", "https://mcp.fleetlybots.com/api/v1/health"],
+      ["GET", "https://mcp.fleetlybots.com/mcp"],
+      ["HEAD", "https://mcp.fleetlybots.com/mcp"],
+      ["GET", "https://mcp.fleetlybots.com/api/v1/mcp"],
+      ["HEAD", "https://mcp.fleetlybots.com/api/v1/mcp"],
+      ["GET", "https://api.fleetlybots.com/setup-map.png"],
+      ["GET", "https://mcp.fleetlybots.com/assets/email/fleetlybots-lockup.png"],
+      ["GET", "https://mcp.fleetlybots.com/app/assets/dashboard.css"],
+      ["GET", "https://mcp.fleetlybots.com/app/assets/dashboard.js"],
+      ["GET", "https://mcp.fleetlybots.com/app/assets/theme.js"],
+      ["GET", "https://mcp.fleetlybots.com/app/assets/lockup.svg"],
+      ["GET", "https://mcp.fleetlybots.com/app/assets/lockup-dark.svg"],
+      ["OPTIONS", "https://mcp.fleetlybots.com/mcp"],
+      ["OPTIONS", "https://mcp.fleetlybots.com/api/health"],
+      ["GET", "https://mcp.fleetlybots.com/.well-known/oauth-authorization-server"],
+      ["GET", "https://api.fleetlybots.com/api/kb/search?key=" + key + "&q=fleetly"],
+      ["GET", "https://api.fleetlybots.com/api/skills/help?key=" + key],
+    ];
+
+    for (const [method, url] of requests) {
+      const before = await snapshot();
+      const headers = url.includes("/api/v1/mcp") || url.endsWith("/mcp")
+        ? { authorization: "Bearer " + key }
+        : {};
+      const res = await worker.fetch(new Request(url, { method, headers }), env);
+      assert.equal(res.status < 500, true, method + " " + url + " -> " + res.status);
+      assert.equal(await snapshot(), before, method + " " + url);
+    }
+
+    const authed = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/mcp", {
+      method: "GET",
+      headers: { authorization: "Bearer " + key },
+    }), env);
+    assert.equal(authed.status, 200);
+    assert.deepEqual(await authed.json(), { ok: true, service: "fleetly-mcp", version: "Fleetly 1.0" });
+  });
+
+  it("does not migrate Durable Object storage in the preview constructor", async () => {
+    const { LicenseSilo } = await import("../v1/server.js");
+    const statements = [];
+    const ctx = {
+      storage: {
+        sql: {
+          exec(query) {
+            statements.push(String(query));
+            return { toArray() { return []; }, rowsWritten: 0 };
+          },
+        },
+      },
+      blockConcurrencyWhile(fn) { return Promise.resolve(fn()); },
+    };
+    const silo = new LicenseSilo(ctx, { FLEETLY_ENV: "preview" });
+    await silo.ready;
+    assert.equal(statements.length, 0);
   });
 
   it("disables version preview URLs in wrangler.toml and keeps preview vars", async () => {

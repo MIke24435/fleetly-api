@@ -489,6 +489,39 @@ async function readLoginKey(request) {
   return String(new URLSearchParams(text).get("license_key") || "").trim();
 }
 
+export function previewDashboardAsset(request) {
+  const method = String(request && request.method || "").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") return null;
+  const url = new URL(request.url);
+  const path = dashboardPath(url.pathname);
+  if (path === "/app/assets/dashboard.css") {
+    return new Response(DASHBOARD_CSS, {
+      headers: securityHeaders({ "Content-Type": "text/css; charset=utf-8", "Cache-Control": "no-store" }),
+    });
+  }
+  if (path === "/app/assets/dashboard.js") {
+    return new Response(DASHBOARD_JS, {
+      headers: securityHeaders({ "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" }),
+    });
+  }
+  if (path === "/app/assets/theme.js") {
+    return new Response(DASHBOARD_THEME_JS, {
+      headers: securityHeaders({ "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" }),
+    });
+  }
+  if (path === "/app/assets/lockup-dark.svg") {
+    return new Response(FLEETLYBOTS_LOCKUP_DARK_SVG, {
+      headers: securityHeaders({ "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store" }),
+    });
+  }
+  if (path === "/app/assets/lockup.svg") {
+    return new Response(FLEETLYBOTS_LOCKUP_SVG, {
+      headers: securityHeaders({ "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store" }),
+    });
+  }
+  return null;
+}
+
 export async function handleDashboardRequest(request, env, deps) {
   if (!isDashboardRequest(request)) return null;
   const url = new URL(request.url);

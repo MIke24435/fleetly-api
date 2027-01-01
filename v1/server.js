@@ -262,6 +262,10 @@ export class LicenseSilo {
     this.ctx = ctx;
     this.env = env;
     this.sql = sqlFromDurableObject(ctx);
+    if (!isProductionEnv(env)) {
+      this.ready = Promise.resolve();
+      return;
+    }
     const boot = () => {
       let licenseId = "";
       try {
@@ -281,6 +285,7 @@ export class LicenseSilo {
     if (!isProductionEnv(this.env) && !previewSiloAllowed(body)) {
       return siloJson({ ok: false, error: "preview_disabled" }, 503);
     }
+    if (!isProductionEnv(this.env)) return this.previewRead(body);
     try {
       await this.ready;
       if (body.license_id) {
@@ -473,6 +478,44 @@ export class LicenseSilo {
         : "redacted";
       console.log(JSON.stringify({ event: "silo_error", source_id: sourceId }));
       return siloJson({ ok: false, error: "internal" }, 500);
+    }
+  }
+
+  previewRead(body) {
+    const license = storedLicense(this.sql, {
+      plan_tier: body.plan_tier,
+      channel: body.channel,
+      internal: body.internal,
+      wrapped_data_key: body.wrapped_data_key,
+    });
+    if (!license) return siloJson({ ok: false, error: "isolation" }, 403);
+    if (body.op === "ping-count") {
+      return siloJson({
+        ok: true,
+        open: countClaimableTasks(this.sql, body.connection_id, historyCutoffForLicense(license)),
+      });
+    }
+    let actor = { kind: "owner", connection_id: null, vendor: null };
+    if (body.connection_id) {
+      const rows = this.sql.all(`SELECT id, vendor, status FROM connections WHERE id = ?`, [body.connection_id]);
+      if (!rows[0] || rows[0].status !== "active") {
+        return siloJson({ ok: false, error: "unauthorized" }, 403);
+      }
+      actor = { kind: "connection", connection_id: rows[0].id, vendor: rows[0].vendor };
+    }
+    try {
+      const data = taskQueueCounts({
+        sql: this.sql,
+        license,
+        actor,
+        now: () => new Date().toISOString(),
+      }, body);
+      return siloJson({ ok: true, data });
+    } catch (err) {
+      if (err instanceof SiloError) {
+        return siloJson({ ok: false, error: err.code, text: err.message }, err.code === "owner_only" || err.code === "unauthorized" ? 403 : 400);
+      }
+      throw err;
     }
   }
 

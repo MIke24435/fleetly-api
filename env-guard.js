@@ -130,23 +130,13 @@ export function previewWorkerAllowed(request) {
   return /^\/api\/skills\/[a-z0-9-]+$/.test(path);
 }
 
-const PREVIEW_SILO_READ_OPS = new Set([
-  "ping-count",
-  "task-counts",
-  "task-page",
-  "page",
-  "dashboard",
-  "export-tasks",
-  "export-license",
-]);
-
 export function previewSiloAllowed(body) {
-  const op = body && body.op ? String(body.op) : "";
-  return PREVIEW_SILO_READ_OPS.has(op);
+  if (!body || typeof body.op !== "string") return false;
+  return body.op === "ping-count" || body.op === "task-counts";
 }
 
 export async function guardedWebhookPost(env, fetchImpl, url, init) {
-  if (!env || isProductionEnv(env)) return fetchImpl(url, init);
+  if (isProductionEnv(env)) return fetchImpl(url, init);
   console.log("preview: webhook suppressed");
   return new Response("{}", { status: 503 });
 }

@@ -117,7 +117,8 @@ import {
   trialsOpenRecorded,
 } from "./v1/trial-hold.js";
 import { handleOauthRequest, challengeMcpResponse } from "./v1/oauth.js";
-import { handleDashboardRequest } from "./v1/dashboard.js";
+import { handleDashboardRequest, previewDashboardAsset } from "./v1/dashboard.js";
+import { STABLE_VERSION } from "./v1/version.js";
 import { sha256Hex, stagingSecretRejected } from "./v1/crypto.js";
 import {
   DISPOSABLE_SIGNUP_MESSAGE,
@@ -3726,6 +3727,68 @@ function json(data, status, extraHeaders) {
   });
 }
 
+function previewStaticResponse(request, path) {
+  const method = String(request.method || "").toUpperCase();
+  if (method === "OPTIONS") {
+    if (isV1Path(path)) {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Headers": "authorization, content-type, x-fleetly-key, x-admin-key",
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        },
+      });
+    }
+    return emptyCors(204);
+  }
+  if (method !== "GET" && method !== "HEAD") return null;
+  if (path === "/api/health" || path === "/") {
+    return json({ ok: true, service: "fleetly-api" });
+  }
+  if (path === "/api/v1/health") {
+    return new Response(JSON.stringify({ ok: true, version: STABLE_VERSION }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "authorization, content-type, x-fleetly-key, x-admin-key",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      },
+    });
+  }
+  if (path === "/mcp" || path === "/api/v1/mcp") {
+    return new Response(JSON.stringify({ ok: true, service: "fleetly-mcp", version: STABLE_VERSION }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "authorization, content-type, x-fleetly-key, x-admin-key",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      },
+    });
+  }
+  if (path === new URL(SETUP_MAP_URL).pathname) {
+    return new Response(SETUP_MAP_BYTES, {
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=86400",
+      },
+    });
+  }
+  if (path === TRIAL_KEY_EMAIL_LOGO_PATH) {
+    return new Response(TRIAL_KEY_EMAIL_LOGO_BYTES, {
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=31536000, immutable",
+      },
+    });
+  }
+  return previewDashboardAsset(request);
+}
+
 function emptyCors(status) {
   return new Response(null, {
     status: status || 204,
@@ -4685,6 +4748,10 @@ export default {
     }
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
+    if (!isProductionEnv(env)) {
+      const early = previewStaticResponse(request, path);
+      if (early) return early;
+    }
     const oauthResponse = await handleOauthRequest(request, env, {
       loadLicense: (key) => loadLicense(env, key),
       ensureShared,
