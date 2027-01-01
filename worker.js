@@ -2795,6 +2795,8 @@ async function handleRotate(request, env) {
     test: testMode,
     rotated_from_ending: licenseEnding(oldKey),
   };
+  const rotatedSrc = normalizeSignupSrc(found.record.signup_src);
+  if (rotatedSrc) fresh.signup_src = rotatedSrc;
   found.record.status = "deactivated";
   found.record.deactivated_at = today;
   found.record.deactivate_reason = "rotated";
@@ -3954,6 +3956,20 @@ async function applySignupAbuseFlags(shared, licenseId, ipHash, nowMs) {
   return flag;
 }
 
+function keptSignupSrc(pending, record) {
+  return normalizeSignupSrc(pending && pending.signup_src)
+    || normalizeSignupSrc(record && record.signup_src);
+}
+
+async function putTrialSignupRecord(env, canonical, payload, record) {
+  let pending = null;
+  try { pending = await env.LICENSES.get("trial-signup:" + canonical, "json"); } catch (e) { pending = null; }
+  const signupSrc = keptSignupSrc(pending, record);
+  const next = Object.assign({}, payload);
+  if (signupSrc) next.signup_src = signupSrc;
+  await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify(next));
+}
+
 async function handleNoCardSignup(request, env) {
   if (!env || !env.LICENSES) return signupJson({ ok: false, error: "not_configured" }, 503);
   let body = {};
@@ -4130,14 +4146,14 @@ async function finishAlreadySentTrial(env, shared, key, record, sentAt) {
       const email = String(record.email || "").trim().toLowerCase();
       const canonical = record.canonical_email || canonicalizeEmail(email);
       if (canonical) {
-        await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify({
+        await putTrialSignupRecord(env, canonical, {
           email,
           name: record.name || "",
           canonical_email: canonical,
           signed_up_at: record.signed_up_at || record.created,
           key_held: false,
           key_sent_at: record.key_sent_at,
-        }));
+        }, record);
       }
       try { await env.LICENSES.delete("license-email-pending:" + key); } catch (e) { /* already gone */ }
       await syncTrialToD1(env, key, record);
@@ -4289,14 +4305,14 @@ async function sendOneHeldTrialKey(env, item, now) {
     await env.LICENSES.put(licenseStorageKey(item.key, false), JSON.stringify(afterClaim));
     const canonical = afterClaim.canonical_email || canonicalizeEmail(email);
     if (canonical) {
-      await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify({
+      await putTrialSignupRecord(env, canonical, {
         email,
         name: afterClaim.name || "",
         canonical_email: canonical,
         signed_up_at: afterClaim.signed_up_at || afterClaim.created,
         key_held: false,
         key_sent_at: afterClaim.key_sent_at,
-      }));
+      }, afterClaim);
     }
     try { await env.LICENSES.delete("license-email-pending:" + item.key); } catch (e) { /* already gone */ }
   } catch (e) {
