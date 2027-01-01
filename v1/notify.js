@@ -2,6 +2,7 @@
 // Secrets stay encrypted and never appear in replies, logs, or query.sql.
 
 import { hmacHex } from "./crypto.js";
+import { resendAwareFetch } from "../env-guard.js";
 
 export const NOTIFY_METHODS = new Set(["webhook", "email", "fallback", "none"]);
 export const FALLBACK_METHODS = new Set(["email", "webhook", "ai", "none"]);
@@ -291,7 +292,7 @@ export async function sendNotifyEmail(env, to, subject, text) {
     throw new NotifyError("bad_email", "That email content is not allowed.");
   }
   if (!env || !env.RESEND_API_KEY) return { ok: false, status: 0, error: "no_api_key" };
-  const http = typeof env.fetch === "function" ? env.fetch : fetch;
+  const http = resendAwareFetch(env, typeof env.fetch === "function" ? env.fetch : fetch);
   const timeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
     ? AbortSignal.timeout(EMAIL_TIMEOUT_MS)
     : undefined;

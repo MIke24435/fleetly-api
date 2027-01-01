@@ -2563,6 +2563,8 @@ async function deliverCompletionAlert(ctx, original, updated, acting, preview) {
     const env = {
       RESEND_API_KEY: ctx.resendApiKey,
       fetch: ctx.fetch,
+      FLEETLY_ENV: ctx.env && ctx.env.FLEETLY_ENV,
+      FLEETLY_EMAIL_SINK: ctx.env && ctx.env.FLEETLY_EMAIL_SINK,
     };
     const result = await sendNotifyEmail(env, target.email, mail.subject, mail.text);
     recordNotifyLog(ctx, task.task_no, "email", result.ok ? "sent" : "failed", result.ok ? null : (result.error || "email"));

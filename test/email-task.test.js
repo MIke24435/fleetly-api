@@ -28,6 +28,9 @@ function emailTestEnv(resendCalls, extra) {
     ADMIN_SECRET: ADMIN,
     RESEND_API_KEY: "re_test_key",
     NOTION_TOKEN: "secret_test",
+    FLEETLY_ENV: "production",
+    AUDIT_CHAIN_KEY: "harness-audit-chain-key",
+    AUDIT_DIGEST_TO: "audit-digest@example.test",
     fetch: async (url, init) => {
       const u = String(url);
       if (u.includes("api.resend.com")) {

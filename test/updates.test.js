@@ -112,6 +112,9 @@ function testEnv(kv, extra = {}) {
     ADMIN_SECRET: "s3cret",
     RESEND_API_KEY: "re_test",
     NOTION_TOKEN: "ntn_test",
+    FLEETLY_ENV: "production",
+    AUDIT_CHAIN_KEY: "harness-audit-chain-key",
+    AUDIT_DIGEST_TO: "audit-digest@example.test",
     DB: memoryD1(),
   }, extra);
 }

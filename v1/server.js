@@ -3,6 +3,7 @@
 // Tool arguments never select the license.
 
 import { secretsMatch, licenseEnding, adminAuthorized } from "../licensing.js";
+import { resendAwareFetch } from "../env-guard.js";
 import { clearPurgeRetry, coordinatorUsedByActiveLicense, forgetUpdateLicense, getUpdateLicense, purgeUpdateSendsForLicense } from "../update-sends.js";
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
@@ -1961,7 +1962,7 @@ export async function anchorAuditChain(env) {
 async function sendAuditDigest(env, payload) {
   const to = env && env.AUDIT_DIGEST_TO;
   if (!env || !env.RESEND_API_KEY || !to) return { sent: false };
-  const http = typeof env.fetch === "function" ? env.fetch : fetch;
+  const http = resendAwareFetch(env, typeof env.fetch === "function" ? env.fetch : fetch);
   const text = [
     "Fleetly audit chain",
     "ok: " + (payload.ok ? "yes" : "no"),

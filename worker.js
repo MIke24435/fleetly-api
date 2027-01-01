@@ -128,6 +128,7 @@ import {
   signupIpHash,
   signupUaHash,
 } from "./v1/signup-abuse.js";
+import { guardedResendFetch, isProductionEnv, resendAwareFetch } from "./env-guard.js";
 
 const SKILLS = {
  "agent": "Dispatch a task. When Mike says 'Agent <name>: <prompt>' (e.g. 'Agent muse: draft the memo', 'Agent Grok Bot: summarize this'): create a row in the AI Task Queue with Task=<about five words from the prompt>, Status=Routed, Assigned AI=<named AI>, Assigned by=<your own name, or Mike if Mike said it>, Priority=Medium (High/Low if he says so), Prompt=<the prompt verbatim>; confirm in one line: 'Sent to <AI>.' Any fleet member can be named, including Grok Bot \u2014 upward delegation works exactly like downward delegation. When he says 'Agent: <prompt>' (no name): recommend the best agent yourself \u2014 strength match from the AI Fleet roster first, then quota headroom vs reset from the Usage Log, then least recently used; never invent quota figures (if stale or missing, decide on strength alone and say so) \u2014 then present your recommendation PLUS the other suitable AIs as tappable choices (only AIs suitable for this task: strength match and quota headroom, no unsuitable options); dispatch to Mike's pick and confirm 'Sent to <AI> \u2014 your pick.' or 'Sent to <AI> \u2014 my recommendation.' Efficiency: prefer free-tier AIs for suitable tasks; reserve Grok for what only it does well (real-time X/news, heavy research, Finance connector). If the request looks wasteful for the remaining quota (oversized job, re-run of settled work), say so briefly and suggest the cheaper path before dispatching.",
@@ -154,7 +155,8 @@ const SKILLS = {
 const LICENSE_MSG = "This Fleetly install needs a valid license key. Paste your key in the Settings database \u2192 License key field in Notion. No key yet? Get Fleetly at https://fleetlybots.com";
 
 function http(env) {
-  return (env && typeof env.fetch === "function") ? env.fetch : fetch;
+  const doFetch = (env && typeof env.fetch === "function") ? env.fetch : fetch;
+  return resendAwareFetch(env, doFetch);
 }
 
 function nsPrefix(testMode) {
@@ -565,7 +567,7 @@ async function handleWaitlist(request, env) {
   // Notify the administrator by email.
   if (env.RESEND_API_KEY) {
     try {
-      await fetch("https://api.resend.com/emails", {
+      await guardedResendFetch(env, fetch, "https://api.resend.com/emails", {
         method: "POST",
         headers: {
           "Authorization": "Bearer " + env.RESEND_API_KEY,
@@ -3954,6 +3956,7 @@ async function applySignupAbuseFlags(shared, licenseId, ipHash, nowMs) {
 }
 
 async function handleNoCardSignup(request, env) {
+  if (!isProductionEnv(env)) return signupJson({ ok: false, error: "preview_disabled" }, 503);
   if (!env || !env.LICENSES) return signupJson({ ok: false, error: "not_configured" }, 503);
   let body = {};
   try { body = await readSignupBody(request); } catch (e) {
@@ -4412,6 +4415,7 @@ async function sendHeldTrialKeys(env, options) {
 }
 
 async function handleSendTrialKeys(request, env) {
+  if (!isProductionEnv(env)) return json({ ok: false, error: "preview_disabled" }, 503);
   const gate = await requireNamedAdmin(request, env);
   if (gate.denied) return gate.denied;
   const done = (response) => finishAdmin(request, env, gate.operator, "legacy.send-trial-keys", response);
@@ -4427,6 +4431,7 @@ async function handleSendTrialKeys(request, env) {
 }
 
 async function handleTrialRelease(request, env) {
+  if (!isProductionEnv(env)) return json({ ok: false, error: "preview_disabled" }, 503);
   const gate = await requireNamedAdmin(request, env);
   if (gate.denied) return gate.denied;
   const done = (response) => finishAdmin(request, env, gate.operator, "legacy.trial-release", response);
@@ -4726,16 +4731,19 @@ export default {
     }
 
     if (path === "/api/signup") {
+      if (!isProductionEnv(env)) return signupJson({ ok: false, error: "preview_disabled" }, 503);
       if (request.method !== "POST") return signupJson({ ok: false, error: "method" }, 405);
       return handleNoCardSignup(request, env);
     }
 
     if (path === "/api/admin/send-trial-keys") {
+      if (!isProductionEnv(env)) return json({ ok: false, error: "preview_disabled" }, 503);
       if (request.method !== "POST") return json({ ok: false, error: "method" }, 405);
       return handleSendTrialKeys(request, env);
     }
 
     if (path === "/api/admin/trial-release") {
+      if (!isProductionEnv(env)) return json({ ok: false, error: "preview_disabled" }, 503);
       return handleTrialRelease(request, env);
     }
 
@@ -4885,6 +4893,7 @@ export default {
 
   async scheduled(event, env, ctx) {
     env = withLicenseSilo(env, ctx);
+    if (!isProductionEnv(env)) return;
     warnIfAuditDigestUnset(env);
     if (stagingSecretRejected(env)) {
       console.log(JSON.stringify({ event: "qa_secret_rejected" }));

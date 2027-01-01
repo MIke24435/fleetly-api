@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import worker from "../worker.js";
-import { decodeMasterKey, sha256Hex } from "../v1/crypto.js";
+import { bytesToB64, decodeMasterKey, sha256Hex } from "../v1/crypto.js";
 import { ADMIN_KEY, BOOTSTRAP, MASTER, PEPPER, makeEnv } from "../v1/harness.js";
 import { runSweeps } from "../v1/server.js";
+
+const QA_MASTER = bytesToB64(new Uint8Array(32).fill(7));
+const QA_PEPPER = "test-pepper";
 
 const KEY = "FL-SEC01-AAAA";
 
@@ -670,7 +673,7 @@ describe("v1 security review", { concurrency: false }, () => {
 
   it("rejects the QA master key on staging", async () => {
     const { env } = await makeEnv();
-    const staging = Object.assign({}, env, { FLEETLY_ENV: "staging", DATA_KEY_MASTER: MASTER, METRICS_PEPPER: PEPPER });
+    const staging = Object.assign({}, env, { FLEETLY_ENV: "staging", DATA_KEY_MASTER: QA_MASTER, METRICS_PEPPER: QA_PEPPER });
     const res = await worker.fetch(new Request("https://staging.mcp.fleetlybots.com/api/v1/health"), staging);
     assert.equal(res.status, 503);
     assert.equal((await res.json()).error, "qa_secret_rejected");
@@ -694,14 +697,14 @@ describe("v1 security review", { concurrency: false }, () => {
     const quiet = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), withDigest);
     assert.equal(quiet.status, 200);
     assert.equal(logs.some(line => line.includes("audit_digest_unset")), false);
-    const production = Object.assign({}, env, { FLEETLY_ENV: "production", DATA_KEY_MASTER: MASTER, METRICS_PEPPER: PEPPER });
+    const production = Object.assign({}, env, { FLEETLY_ENV: "production", DATA_KEY_MASTER: QA_MASTER, METRICS_PEPPER: QA_PEPPER });
     const blocked = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), production);
     assert.equal(blocked.status, 503);
     assert.equal((await blocked.json()).error, "qa_secret_rejected");
     const pepperOnly = Object.assign({}, env, {
       FLEETLY_ENV: "production",
       DATA_KEY_MASTER: "09".repeat(32),
-      METRICS_PEPPER: PEPPER,
+      METRICS_PEPPER: QA_PEPPER,
     });
     const pepperBlocked = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), pepperOnly);
     assert.equal(pepperBlocked.status, 503);
@@ -710,6 +713,7 @@ describe("v1 security review", { concurrency: false }, () => {
       DATA_KEY_MASTER: "09".repeat(32),
       METRICS_PEPPER: "production-pepper-not-the-fixture",
       AUDIT_CHAIN_KEY: "production-audit-chain-key",
+      AUDIT_DIGEST_TO: "",
     });
     const open = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), live);
     assert.equal(open.status, 200);

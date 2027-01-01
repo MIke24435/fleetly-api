@@ -6,14 +6,16 @@ import { sqlFromNodeDatabase, asyncSql } from "./sql.js";
 import { createShared } from "./shared.js";
 import { memoryBlobs } from "./blobs.js";
 import { memoryKv } from "./counts.js";
-import { bytesToB64, sha256Hex, QA_AUDIT_CHAIN_KEY } from "./crypto.js";
+import { bytesToB64, sha256Hex } from "./crypto.js";
 import { LicenseSilo } from "./server.js";
 
-export const MASTER = bytesToB64(new Uint8Array(32).fill(7));
-export const PEPPER = "test-pepper";
+// Production tests boot with FLEETLY_ENV=production, which refuses the QA
+// fixtures (32 bytes of 0x07, METRICS_PEPPER "test-pepper", QA audit key).
+export const MASTER = bytesToB64(new Uint8Array(32).fill(9));
+export const PEPPER = "harness-metrics-pepper";
 export const ADMIN = "test-admin-secret";
 export const ADMIN_KEY = "named-admin-key-for-tests";
-export const AUDIT_CHAIN_KEY = QA_AUDIT_CHAIN_KEY;
+export const AUDIT_CHAIN_KEY = "harness-audit-chain-key";
 export const BOOTSTRAP = "bootstrap-admin-key-for-tests";
 
 function memoryLimit(max) {
@@ -113,7 +115,9 @@ export async function makeEnv() {
     DATA_KEY_MASTER: MASTER,
     METRICS_PEPPER: PEPPER,
     AUDIT_CHAIN_KEY,
+    FLEETLY_ENV: "production",
     FLEETLY_PUBLIC_BASE: "https://mcp.fleetlybots.com",
+    AUDIT_DIGEST_TO: "audit-digest@example.test",
     __testShared: shared,
     __testKv: kv,
     __testBlobs: blobs,
