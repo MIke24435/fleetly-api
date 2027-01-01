@@ -5,8 +5,9 @@ import { METRIC_FIELDS } from "./metrics.js";
 import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
+import { HEADLESS_ULTRA_SCHEMA } from "./headless-ultra.js";
 
-export const SHARED_VERSION = 12;
+export const SHARED_VERSION = 14;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -258,6 +259,12 @@ export async function migrateShared(db, auditKey) {
   await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_licenses_canonical_email ON licenses(canonical_email) WHERE canonical_email IS NOT NULL AND canonical_email != ''`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_signup_ip_hash ON licenses(signup_ip_hash)`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_abuse_flag ON licenses(abuse_flag)`);
+  for (const statement of HEADLESS_ULTRA_SCHEMA) await db.run(statement);
+  try {
+    await db.run(`ALTER TABLE headless_usage_claims ADD COLUMN cap INTEGER`);
+  } catch (e) {
+    if (!/duplicate column/i.test(String(e && (e.message || e)))) throw e;
+  }
   for (const row of featureInserts("template", TEMPLATE_FEATURES)) {
     await db.run(row.sql, row.params);
   }
