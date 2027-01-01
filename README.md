@@ -6,6 +6,22 @@ Cloudflare Worker behind `api.fleetlybots.com`.
   key against the `fleetly-licenses` KV namespace and returns the skill
   instructions. Invalid/missing key → 403 with a "get a license" message.
 - `GET /api/health` — health check.
+- `POST /api/signup` — stores a no-card Premium trial request (`email`, optional `name`). JSON or form body. The license key is held and is not emailed at signup unless post-open auto-send is on and trials are already open. The 30-day clock does not start until the key is sent.
+
+Held keys stay unsent until 1 January 2027 America/New_York **and** the hands-free polling release is on. That release defaults to off (`TRIAL_HANDS_FREE_POLLING` unset, KV `trial-release:hands-free-polling` unset). `POST /api/admin/send-trial-keys` is the operator send path. It defaults to `dry_run: true` and refuses to mail while either gate is closed. KV `trial-release:trials-open=on` is recorded only when a non-dry-run batch actually sends at least one key. A dry run, an empty held list, or a batch where every send fails leaves trials closed. Time alone never opens trials. Each trial starts when that person's key is actually sent.
+
+Post-open auto-send defaults off. Leave it off to keep the current hold-and-batch behavior. Turn it on only after you intend new signups to receive a key without another manual batch:
+
+1. Set env `TRIAL_POST_OPEN_AUTOSEND=on`, or put KV `trial-release:post-open-autosend` to `on`.
+2. Keep the Jan 1 2027 America/New_York floor and the hands-free polling release.
+3. Open trials with a `POST /api/admin/send-trial-keys` `{ "dry_run": false }` that sends at least one key, or set `trials_open: true` on `POST /api/admin/trial-release` (that route still requires `hands_free_polling`). An explicit `trials_open` change is written to the admin audit chain as `legacy.trial-release.trials-open` with the old and new values.
+4. `GET /api/admin/trial-release` reports `post_open_autosend`, `trials_open`, and `autosend_allowed`.
+
+With auto-send on, a new signup after those gates pass emails the key once, starts the 30-day clock, and returns that the key was emailed. Sends claim a D1 row first. If D1 is unbound or the claim insert fails, the trial stays held for a later admin batch. The admin batch also requires D1. A send claim lease is 15 minutes. Before any send or retry, the worker re-checks `key_sent_at` and the D1 send marker and skips a second email if the key already went out.
+
+Trial-key mail to Resend includes an `Idempotency-Key` of `trial-key-<license_id>-v<issued_version>-s<series>`. The version is the count of license keys issued for that license, so a replaced key is not suppressed. The header never contains the license key. The first attempt of a series freezes the trial start and end timestamps on the D1 row. Retries reuse that frozen payload and the same Idempotency-Key only while the series is within 23 hours of its first attempt, a safety margin inside Resend's 24-hour idempotency window. After 23 hours the worker starts a new series: it recomputes the trial window from the new attempt, increments the series number, and stores the new frozen data. `key_sent_at` and the trial start are set from the attempt that received a successful Resend response. Releasing the send lock after a clear 4xx, including 429, keeps the frozen series data so a later retry inside the 23-hour window stays byte-identical. A 409, network error, timeout, 5xx, or other ambiguous response keeps the lock until the 15-minute lease expires. A 429 is retryable: the lock is released and the series is kept. If an ambiguous attempt more than 23 hours earlier secretly delivered, a later series can send a second email. The trial-key HTML and text no longer include per-attempt dates, so a later series still has a new Idempotency-Key. Resend idempotency keys expire after 24 hours. If the email fails, the trial stays held for a later admin batch. Repeat or concurrent signups for the same inbox still mint one license and send at most one key.
+
+The trial-key email is sent from `FleetlyBots <hello@fleetlybots.com>`. Subject defaults to `Your FleetlyBots 30-day free Premium trial key` and can be overridden with `TRIAL_KEY_EMAIL_SUBJECT`. Reply-To is unset, so replies go to the sender. The HTML logo is `TRIAL_KEY_EMAIL_LOGO_URL`, defaulting to `https://mcp.fleetlybots.com/assets/email/fleetlybots-lockup.png`. `GET /assets/email/fleetlybots-lockup.png` serves the bundled PNG.
 
 Skill content is embedded in `worker.js` (seeded from the Fleet Skills
 registry). License keys live in KV as `license:<KEY>` →
@@ -45,6 +61,12 @@ an `admin_audit` row on the v1 audit chain.
 
 The same Worker also serves the hosted MCP API for `mcp.fleetlybots.com`.
 The FleetlyBots V1.0 web dashboard is served at `/app/` on `mcp.fleetlybots.com` and at `/` on `app.fleetlybots.com`. License owners sign in with an `FL-` key. The Worker issues a signed `HttpOnly` session cookie and reads live `LicenseSilo` data. `/app/tasks` opens the Tasks tab in a browser. JSON clients that call `/app/tasks` without a browser `Accept` header still get the existing 401 JSON.
+
+`GET /api/v1/ping/<ping token>` returns only `{"open": N}`. `N` counts that AI's open assigned tasks plus unread finished or blocked tasks it requested. Reading those results with "my tasks" marks them delivered and drops the count. Owner-level queues record the requesting AI only when the call includes `requested_by`. A connection-key queue records that connection's AI. Owner `my tasks` without naming an AI also hands back unread requested results.
+
+The owner can fetch or replace a check link with the license key. `GET /api/v1/connections/ping-url?vendor=Muse` returns the current URL when the silo still holds an encrypted copy. `POST /api/v1/connections/ping-url` with `{ "vendor": "Muse", "rotate": true }` issues a new URL and invalidates the old one. Connection keys and public callers cannot use these routes. The dashboard Fleet page offers Copy check link and Replace for the signed-in owner. Replace asks for confirmation because the old link stops working.
+
+Open-task KV counts are a cache. A failed KV write does not fail the task write that already committed. `GET /api/v1/task-counts` returns per-AI queued and working counts with no 20-row cap. `GET /api/v1/tasks` pages the owner task list with `limit` and `cursor` and includes the same counts. MCP `tasks` `list` accepts the same `limit` and `cursor` and reports `Queued+working`. Pollers should use the count route rather than counting a single list page.
 
 `POST /mcp` is JSON-RPC. The license is the `Authorization: Bearer` key,
 the `X-Fleetly-Key` header, or an OAuth access token. An OAuth-only app
@@ -118,7 +140,7 @@ Sealed free-text metadata, same AES-GCM scheme as task content:
 `tasks.external_ref`, `tasks.required_tags`, `connections.account_label`,
 `connections.webhook_url`, `connections.webhook_secret`,
 `connections.notify_email`, `connections.schedule_json`,
-`connections.capability_tags`, `saved_reports.name`, `saved_queries.name`,
+`connections.capability_tags`, `connections.ping_token_enc`, `saved_reports.name`, `saved_queries.name`,
 `attachments.filename`, the `report_style` setting, and the
 `notify_fallback` setting. Status, timestamps, hashes, vendor, plan, and
 other enums stay plaintext. Report and query names are looked up by

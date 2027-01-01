@@ -84,6 +84,10 @@ input[type="text"], input[type="password"], select, textarea {
   background: var(--badge-bg); color: var(--badge-fg); font-family: Arial, Helvetica, sans-serif; font-size: 0.72rem;
 }
 .quota-edit { cursor: pointer; text-decoration: underline dotted; }
+.check-link { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; margin-top: 0.35rem; }
+.check-link .muted { font-size: 0.85rem; }
+.check-link .btn { min-height: 2.1rem; padding: 0.25rem 0.75rem; font-size: 0.85rem; }
+#fleet-msg { margin: 0.4rem 0; }
 .filters, .queue-form, .settings-grid { display: grid; gap: 0.6rem; }
 details.works { margin-top: 0.8rem; }
 .snippet {
@@ -250,6 +254,9 @@ export const DASHBOARD_JS = `
       unauthorized: "Please sign in again.",
       hosted_quota: "Hosted AIs are Unlimited and have No reset.",
       not_found: "That AI is not on this license.",
+      owner_only: "Only the signed-in FleetlyBots owner can copy or replace a check link.",
+      rotate_required: "This older FleetlyBots check link cannot be shown again. Replace it to issue a new one.",
+      clipboard: "FleetlyBots could not copy the check link. Try again.",
       bad_setting: "Prompt hygiene must be On, Warn Only, or Off.",
       request_required: "Enter a task prompt.",
       rate_limited: "Too many attempts. Wait a minute and try again.",
@@ -326,6 +333,9 @@ export const DASHBOARD_JS = `
         var badge = row.ultra_locked ? '<span class="badge" title="Included with FleetlyBots Ultra">Ultra</span>' : "";
         html += '<div class="ai-row' + locked + '"><span>' + escapeHtml(row.vendor) + badge +
           (row.ultra_locked ? '<div class="muted">Included with FleetlyBots Ultra</div>' : "") +
+          (row.id ? ('<div class="check-link"><span class="muted">Check link hidden</span>' +
+          '<button class="btn secondary" type="button" data-copy-check="' + escapeHtml(row.id) + '">Copy check link</button>' +
+          '<button class="btn secondary" type="button" data-replace-check="' + escapeHtml(row.id) + '">Replace</button></div>') : "") +
           "</span><span>" + quotaCell(row) + "</span><span>" + resetCell(row) + "</span><span>" +
           escapeHtml(row.polling === "auto" ? "Auto-poller" : row.polling === "cloud" ? "Cloud" : "Manual") +
           "</span></div>";
@@ -455,6 +465,73 @@ export const DASHBOARD_JS = `
       $("quota-error").textContent = humanError(body, "Could not save quotas.");
     }
   }
+  var replaceId = "";
+  function fleetMessage(text, ok) {
+    var el = $("fleet-msg");
+    if (!el) return;
+    el.hidden = !text;
+    el.className = ok ? "ok" : "error";
+    el.textContent = text || "";
+  }
+  async function copyCheckLink(connectionId) {
+    fleetMessage("", true);
+    var body = await api("/app/api/ping-url?connection_id=" + encodeURIComponent(connectionId));
+    if (body && body.ok && body.ping_url) {
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error("clipboard");
+        await navigator.clipboard.writeText(body.ping_url);
+        fleetMessage("FleetlyBots check link copied.", true);
+      } catch (e) {
+        fleetMessage(humanError({ error: "clipboard" }, "FleetlyBots could not copy the check link."), false);
+      }
+      return;
+    }
+    if (body && body.ok && body.missing) {
+      var minted = await api("/app/api/ping-url", { method: "POST", body: JSON.stringify({ connection_id: connectionId, mint: true }) });
+      if (minted && minted.ok && minted.ping_url) {
+        try {
+          if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error("clipboard");
+          await navigator.clipboard.writeText(minted.ping_url);
+          fleetMessage("FleetlyBots check link copied.", true);
+        } catch (e) {
+          fleetMessage(humanError({ error: "clipboard" }, "FleetlyBots could not copy the check link."), false);
+        }
+        return;
+      }
+      fleetMessage(humanError(minted, "FleetlyBots could not create that check link."), false);
+      return;
+    }
+    fleetMessage(humanError(body, "FleetlyBots could not copy that check link."), false);
+  }
+  function openReplace(connectionId) {
+    replaceId = connectionId || "";
+    var err = $("replace-error");
+    if (err) { err.hidden = true; err.textContent = ""; }
+    var modal = $("replace-modal");
+    if (modal) modal.classList.add("open");
+  }
+  function closeReplace() {
+    replaceId = "";
+    var modal = $("replace-modal");
+    if (modal) modal.classList.remove("open");
+  }
+  async function confirmReplace() {
+    if (!replaceId) return;
+    var body = await api("/app/api/ping-url", { method: "POST", body: JSON.stringify({ connection_id: replaceId, rotate: true }) });
+    if (body && body.ok && body.ping_url) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(body.ping_url);
+      } catch (e) { /* the new link is issued even if the clipboard write fails */ }
+      closeReplace();
+      fleetMessage("FleetlyBots issued a new check link. The old link no longer works.", true);
+      return;
+    }
+    var err = $("replace-error");
+    if (err) {
+      err.hidden = false;
+      err.textContent = humanError(body, "FleetlyBots could not replace that check link.");
+    }
+  }
   document.addEventListener("click", function (event) {
     var t = event.target;
     if (!t) return;
@@ -463,6 +540,10 @@ export const DASHBOARD_JS = `
     if (t.id === "update-quotas" || t.getAttribute("data-edit")) openEditor();
     if (t.id === "quota-cancel") closeEditor();
     if (t.id === "quota-save") saveQuotas();
+    if (t.getAttribute("data-copy-check")) copyCheckLink(t.getAttribute("data-copy-check"));
+    if (t.getAttribute("data-replace-check")) openReplace(t.getAttribute("data-replace-check"));
+    if (t.id === "replace-cancel") closeReplace();
+    if (t.id === "replace-confirm") confirmReplace();
     if (t.getAttribute("data-result")) {
       var box = $("result-" + t.getAttribute("data-result"));
       if (box) box.classList.toggle("open");

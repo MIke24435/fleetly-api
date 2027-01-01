@@ -31,6 +31,9 @@ enabled = true
 [vars]
 FLEETLY_ENV = "production"
 FLEETLY_PUBLIC_BASE = "https://mcp.fleetlybots.com"
+# Optional trial-key email overrides. Leave unset to use the approved defaults.
+# TRIAL_KEY_EMAIL_SUBJECT = "Your FleetlyBots 30-day free Premium trial key"
+# TRIAL_KEY_EMAIL_LOGO_URL = "https://mcp.fleetlybots.com/assets/email/fleetlybots-lockup.png"
 
 # Production resources to create before uncommenting. Names only; no secrets.
 # wrangler kv namespace create FLEETLY_OPEN_TASKS

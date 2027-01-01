@@ -6,7 +6,7 @@ import { sha256Hex, hmacHex } from "./crypto.js";
 import { revokeLicenseOauth } from "./oauth.js";
 import { PLAN_CAPS } from "./plans.js";
 
-export const SHARED_VERSION = 9;
+export const SHARED_VERSION = 13;
 
 const CATEGORY_LIST = ["research", "draft", "edit", "code", "review", "ops", "support", "other"];
 
@@ -184,6 +184,30 @@ export async function migrateShared(db, auditKey) {
       license_id TEXT,
       claimed_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS trial_key_send_claims (
+      license_key_hash TEXT PRIMARY KEY,
+      claimed_at TEXT NOT NULL,
+      sent_at TEXT,
+      first_attempt_at TEXT,
+      trial_started_at TEXT,
+      trial_ends_at TEXT,
+      series INTEGER NOT NULL DEFAULT 1,
+      lock_held INTEGER NOT NULL DEFAULT 1
+    )`,
+    // Preview QA outbox. Harmless and unused unless PREVIEW_TEST_HOOKS is on
+    // in a non-production FLEETLY_ENV. Production never writes or reads it.
+    `CREATE TABLE IF NOT EXISTS preview_email_outbox (
+      id TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL,
+      to_email TEXT NOT NULL,
+      from_email TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      html TEXT NOT NULL,
+      text TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      license_id TEXT NOT NULL,
+      license_key TEXT NOT NULL
+    )`,
   ];
   for (const statement of statements) await db.run(statement);
   for (const extra of [
@@ -214,6 +238,11 @@ export async function migrateShared(db, auditKey) {
     `ALTER TABLE admin_audit ADD COLUMN prev_hash TEXT`,
     `ALTER TABLE admin_audit ADD COLUMN row_hash TEXT`,
     `ALTER TABLE connections ADD COLUMN ping_token_hash TEXT`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN first_attempt_at TEXT`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN trial_started_at TEXT`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN trial_ends_at TEXT`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN series INTEGER NOT NULL DEFAULT 1`,
+    `ALTER TABLE trial_key_send_claims ADD COLUMN lock_held INTEGER NOT NULL DEFAULT 1`,
   ]) {
     try {
       await db.run(extra);
@@ -228,6 +257,29 @@ export async function migrateShared(db, auditKey) {
     license_id TEXT,
     claimed_at TEXT NOT NULL
   )`);
+  await db.run(`CREATE TABLE IF NOT EXISTS trial_key_send_claims (
+    license_key_hash TEXT PRIMARY KEY,
+    claimed_at TEXT NOT NULL,
+    sent_at TEXT,
+    first_attempt_at TEXT,
+    trial_started_at TEXT,
+    trial_ends_at TEXT,
+    series INTEGER NOT NULL DEFAULT 1,
+    lock_held INTEGER NOT NULL DEFAULT 1
+  )`);
+  await db.run(`CREATE TABLE IF NOT EXISTS preview_email_outbox (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    to_email TEXT NOT NULL,
+    from_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    html TEXT NOT NULL,
+    text TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    license_id TEXT NOT NULL,
+    license_key TEXT NOT NULL
+  )`);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_preview_email_outbox_to ON preview_email_outbox(to_email)`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_licenses_email ON licenses(email)`);
   await db.run(`DROP INDEX IF EXISTS idx_licenses_canonical_email`);
   await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_licenses_canonical_email ON licenses(canonical_email) WHERE canonical_email IS NOT NULL AND canonical_email != ''`);
@@ -827,6 +879,147 @@ export function createShared(db, options) {
         `DELETE FROM signup_email_claims
          WHERE canonical_email = ? AND (license_id IS NULL OR license_id = '')`,
         [email],
+      );
+    },
+
+    async claimTrialKeySend(licenseKeyHash, claimedAt, staleBefore) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash) return false;
+      const at = claimedAt || new Date().toISOString();
+      const inserted = await db.run(
+        `INSERT OR IGNORE INTO trial_key_send_claims
+           (license_key_hash, claimed_at, sent_at, first_attempt_at, trial_started_at, trial_ends_at, series, lock_held)
+         VALUES (?, ?, NULL, ?, NULL, NULL, 1, 1)`,
+        [hash, at, at],
+      );
+      if (Number(inserted && inserted.changes || 0) > 0) return true;
+      const taken = await db.run(
+        `UPDATE trial_key_send_claims
+         SET claimed_at = ?, lock_held = 1
+         WHERE license_key_hash = ? AND sent_at IS NULL
+           AND (lock_held = 0 OR claimed_at < ?)`,
+        [at, hash, staleBefore || at],
+      );
+      return Number(taken && taken.changes || 0) > 0;
+    },
+
+    async freezeTrialKeySendPayload(licenseKeyHash, trialStartedAt, trialEndsAt, firstAttemptAt, windowMs) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash || !trialStartedAt || !trialEndsAt) return null;
+      const current = await this.getTrialKeySendClaim(hash);
+      if (!current || current.sent_at) return current;
+      const started = Date.parse(current.first_attempt_at || current.claimed_at || "");
+      const attempt = Date.parse(firstAttemptAt || trialStartedAt || "");
+      const window = Number(windowMs);
+      const expired = Number.isFinite(started) && Number.isFinite(attempt) && Number.isFinite(window)
+        && (attempt - started) >= window;
+      if (expired || !current.trial_started_at || !current.trial_ends_at) {
+        const nextSeries = expired ? Number(current.series || 1) + 1 : Number(current.series || 1);
+        await db.run(
+          `UPDATE trial_key_send_claims
+           SET first_attempt_at = ?,
+               trial_started_at = ?,
+               trial_ends_at = ?,
+               series = ?
+           WHERE license_key_hash = ? AND sent_at IS NULL`,
+          [firstAttemptAt || trialStartedAt, trialStartedAt, trialEndsAt, nextSeries, hash],
+        );
+      }
+      return this.getTrialKeySendClaim(hash);
+    },
+
+    async countLicenseKeys(licenseId) {
+      const id = String(licenseId || "").trim();
+      if (!id) return 0;
+      const rows = await db.all(
+        `SELECT COUNT(*) AS n FROM api_keys WHERE license_id = ? AND kind = 'license_key'`,
+        [id],
+      );
+      return Number(rows[0] && rows[0].n || 0);
+    },
+
+    async getTrialKeySendClaim(licenseKeyHash) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash) return null;
+      const rows = await db.all(
+        `SELECT license_key_hash, claimed_at, sent_at, first_attempt_at, trial_started_at, trial_ends_at, series, lock_held
+         FROM trial_key_send_claims WHERE license_key_hash = ?`,
+        [hash],
+      );
+      return rows[0] || null;
+    },
+
+    async markTrialKeySendClaimed(licenseKeyHash, sentAt) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash) return;
+      await db.run(
+        `UPDATE trial_key_send_claims SET sent_at = ? WHERE license_key_hash = ?`,
+        [sentAt || new Date().toISOString(), hash],
+      );
+    },
+
+    async ensurePreviewEmailOutbox() {
+      await db.run(`CREATE TABLE IF NOT EXISTS preview_email_outbox (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        to_email TEXT NOT NULL,
+        from_email TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        html TEXT NOT NULL,
+        text TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        license_id TEXT NOT NULL,
+        license_key TEXT NOT NULL
+      )`);
+      await db.run(`CREATE INDEX IF NOT EXISTS idx_preview_email_outbox_to ON preview_email_outbox(to_email)`);
+    },
+
+    async insertPreviewEmailOutbox(row) {
+      if (!row || !row.id) return false;
+      await this.ensurePreviewEmailOutbox();
+      await db.run(
+        `INSERT INTO preview_email_outbox (
+          id, created_at, to_email, from_email, subject, html, text,
+          idempotency_key, license_id, license_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          row.created_at,
+          row.to_email,
+          row.from_email,
+          row.subject,
+          row.html,
+          row.text == null ? "" : String(row.text),
+          row.idempotency_key || "",
+          row.license_id || "",
+          row.license_key || "",
+        ],
+      );
+      return true;
+    },
+
+    async listPreviewEmailOutbox() {
+      try {
+        await this.ensurePreviewEmailOutbox();
+        return await db.all(
+          `SELECT id, created_at, to_email, from_email, subject, html, text,
+                  idempotency_key, license_id, license_key
+           FROM preview_email_outbox
+           ORDER BY created_at ASC, id ASC`,
+        );
+      } catch (e) {
+        return [];
+      }
+    },
+
+    async releaseTrialKeySendClaim(licenseKeyHash) {
+      const hash = String(licenseKeyHash || "").trim();
+      if (!hash) return;
+      await db.run(
+        `UPDATE trial_key_send_claims
+         SET lock_held = 0
+         WHERE license_key_hash = ? AND sent_at IS NULL`,
+        [hash],
       );
     },
 

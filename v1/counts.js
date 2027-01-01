@@ -19,11 +19,22 @@ export function formatOpenSummary(counts) {
   return total + " tasks — " + rows.map(row => row.vendor + " " + row.count).join(", ");
 }
 
+function sameCounts(left, right) {
+  const a = left || {};
+  const b = right || {};
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    if ((Number(a[key]) || 0) !== (Number(b[key]) || 0)) return false;
+  }
+  return true;
+}
+
 export async function writeOpenCounts(kv, licenseId, counts) {
   if (!kv) return;
   const previous = await readOpenCounts(kv, licenseId);
   const summary = {};
   for (const [vendor, count] of Object.entries(counts || {})) summary[vendor] = Number(count) || 0;
+  if (sameCounts(previous, summary)) return;
   await kv.put("open:" + licenseId, JSON.stringify(summary));
   const vendors = new Set([...Object.keys(previous), ...Object.keys(summary)]);
   for (const vendor of vendors) {
