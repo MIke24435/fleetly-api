@@ -125,6 +125,7 @@ import {
   canonicalizeEmail,
   isDisposableSignupEmail,
   maskEmail,
+  normalizeSignupSrc,
   signupIpHash,
   signupUaHash,
 } from "./v1/signup-abuse.js";
@@ -2794,6 +2795,8 @@ async function handleRotate(request, env) {
     test: testMode,
     rotated_from_ending: licenseEnding(oldKey),
   };
+  const rotatedSrc = normalizeSignupSrc(found.record.signup_src);
+  if (rotatedSrc) fresh.signup_src = rotatedSrc;
   found.record.status = "deactivated";
   found.record.deactivated_at = today;
   found.record.deactivate_reason = "rotated";
@@ -3953,6 +3956,20 @@ async function applySignupAbuseFlags(shared, licenseId, ipHash, nowMs) {
   return flag;
 }
 
+function keptSignupSrc(pending, record) {
+  return normalizeSignupSrc(pending && pending.signup_src)
+    || normalizeSignupSrc(record && record.signup_src);
+}
+
+async function putTrialSignupRecord(env, canonical, payload, record) {
+  let pending = null;
+  try { pending = await env.LICENSES.get("trial-signup:" + canonical, "json"); } catch (e) { pending = null; }
+  const signupSrc = keptSignupSrc(pending, record);
+  const next = Object.assign({}, payload);
+  if (signupSrc) next.signup_src = signupSrc;
+  await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify(next));
+}
+
 async function handleNoCardSignup(request, env) {
   if (!env || !env.LICENSES) return signupJson({ ok: false, error: "not_configured" }, 503);
   let body = {};
@@ -3973,6 +3990,7 @@ async function handleNoCardSignup(request, env) {
     }, 429);
   }
   const name = body && body.name ? String(body.name).trim().slice(0, 200) : "";
+  const signupSrc = normalizeSignupSrc(body && body.src);
   let shared = null;
   try { shared = await ensureShared(env); } catch (e) { shared = null; }
   try { await backfillSignupCanonicalIndex(env, shared); } catch (e) { /* lookup still uses live indexes */ }
@@ -4008,18 +4026,21 @@ async function handleNoCardSignup(request, env) {
   record.signup_ip_hash = await signupIpHash(env, request);
   record.signup_ua_hash = await signupUaHash(env, request);
   record.signed_up_at = signedUpAt.toISOString();
+  if (signupSrc) record.signup_src = signupSrc;
   const indexKey = "license-email:" + email;
   const canonIndex = "license-canonical:" + canonical;
   await env.LICENSES.put(licenseStorageKey(key, false), JSON.stringify(record));
   await env.LICENSES.put(indexKey, key);
   await env.LICENSES.put(canonIndex, key);
-  await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify({
+  const pendingSignup = {
     email,
     name,
     canonical_email: canonical,
     signed_up_at: record.signed_up_at,
     key_held: true,
-  }));
+  };
+  if (signupSrc) pendingSignup.signup_src = signupSrc;
+  await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify(pendingSignup));
   try {
     if (!shared) shared = await ensureShared(env);
     if (shared) {
@@ -4125,14 +4146,14 @@ async function finishAlreadySentTrial(env, shared, key, record, sentAt) {
       const email = String(record.email || "").trim().toLowerCase();
       const canonical = record.canonical_email || canonicalizeEmail(email);
       if (canonical) {
-        await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify({
+        await putTrialSignupRecord(env, canonical, {
           email,
           name: record.name || "",
           canonical_email: canonical,
           signed_up_at: record.signed_up_at || record.created,
           key_held: false,
           key_sent_at: record.key_sent_at,
-        }));
+        }, record);
       }
       try { await env.LICENSES.delete("license-email-pending:" + key); } catch (e) { /* already gone */ }
       await syncTrialToD1(env, key, record);
@@ -4284,14 +4305,14 @@ async function sendOneHeldTrialKey(env, item, now) {
     await env.LICENSES.put(licenseStorageKey(item.key, false), JSON.stringify(afterClaim));
     const canonical = afterClaim.canonical_email || canonicalizeEmail(email);
     if (canonical) {
-      await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify({
+      await putTrialSignupRecord(env, canonical, {
         email,
         name: afterClaim.name || "",
         canonical_email: canonical,
         signed_up_at: afterClaim.signed_up_at || afterClaim.created,
         key_held: false,
         key_sent_at: afterClaim.key_sent_at,
-      }));
+      }, afterClaim);
     }
     try { await env.LICENSES.delete("license-email-pending:" + item.key); } catch (e) { /* already gone */ }
   } catch (e) {
