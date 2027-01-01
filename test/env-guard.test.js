@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import worker, { sendHeldTrialKeys } from "../worker.js";
 import { ADMIN_KEY, makeEnv } from "../v1/harness.js";
-import { isProductionEnv } from "../env-guard.js";
+import { guardedOutboundFetch, isProductionEnv } from "../env-guard.js";
+import { postWebhook } from "../v1/notify.js";
+import { sqlOf } from "../v1/harness.js";
 import {
   POST_OPEN_AUTOSEND_KV,
   TRIALS_OPEN_KV,
@@ -212,6 +214,130 @@ describe("production env guard", () => {
     await Promise.all(pending);
     const after = await env.LICENSES.get("license:" + key, "json");
     assert.equal(after.plan_status, "free");
+  });
+
+  it("no-ops license silo alarms outside production", async () => {
+    const { env, silos } = await makeEnv();
+    const key = "FL-ALARM-AAAA";
+    await env.LICENSES.put("license:" + key, JSON.stringify({
+      email: "alarm@example.com",
+      name: "Alarm",
+      status: "active",
+      plan: "membership",
+      purchased: "2026-10-08",
+      created: "2026-10-08T00:00:00.000Z",
+    }));
+    const registered = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/v1/admin/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ key }),
+    }), env);
+    const created = await registered.json();
+    assert.equal(registered.status, 200);
+    const queued = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + key },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "tasks", arguments: { action: "queue", request: "stay put", assigned_ai: "Claude" } },
+      }),
+    }), env);
+    assert.equal(queued.status, 200);
+    const sql = sqlOf(silos, created.license_id);
+    const beforeTasks = JSON.stringify(sql.all("SELECT * FROM tasks"));
+    const beforeNotify = JSON.stringify(sql.all("SELECT * FROM notify_log"));
+    const calls = [];
+    env.fetch = async (url) => {
+      calls.push(String(url));
+      return new Response("{}", { status: 200 });
+    };
+    previewEnv(env);
+    await silos.get(created.license_id).silo.alarm();
+    assert.equal(JSON.stringify(sql.all("SELECT * FROM tasks")), beforeTasks);
+    assert.equal(JSON.stringify(sql.all("SELECT * FROM notify_log")), beforeNotify);
+    assert.equal(calls.length, 0);
+  });
+
+  it("returns 503 from preview admin rotate, revoke, and create-key with no KV or D1 change", async () => {
+    const { env, shared } = await makeEnv();
+    const created = await worker.fetch(new Request("https://api.fleetlybots.com/api/admin/create-key", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+      body: JSON.stringify({ email: "rotate-preview@example.com", plan: "template" }),
+    }), env);
+    assert.equal(created.status, 200);
+    const createdBody = await created.json();
+    const key = createdBody.key;
+    assert.ok(key);
+    previewEnv(env);
+    const beforeKv = kvSnapshot(env);
+    const beforeLicenses = JSON.stringify(await shared.db.all("SELECT * FROM licenses"));
+    const beforeKeys = JSON.stringify(await shared.db.all("SELECT * FROM api_keys"));
+    for (const path of ["/api/admin/rotate-key", "/api/admin/revoke", "/api/admin/create-key"]) {
+      const res = await worker.fetch(new Request("https://api.fleetlybots.com" + path, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-admin-key": ADMIN_KEY },
+        body: JSON.stringify({ key, email: "new-preview@example.com", plan: "template" }),
+      }), env);
+      assert.equal(res.status, 503);
+      assert.deepEqual(await res.json(), { ok: false, error: "preview_disabled" });
+    }
+    assert.deepEqual(kvSnapshot(env), beforeKv);
+    assert.equal(JSON.stringify(await shared.db.all("SELECT * FROM licenses")), beforeLicenses);
+    assert.equal(JSON.stringify(await shared.db.all("SELECT * FROM api_keys")), beforeKeys);
+  });
+
+  it("makes no webhook, Notion write, or Stripe fetch outside production", async () => {
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      return new Response("{}", { status: 200 });
+    };
+    const preview = { FLEETLY_ENV: "preview", fetch: fetchImpl };
+    const hook = await postWebhook(fetchImpl, "https://hooks.example/fleetly", "{}", "", 1, preview);
+    assert.equal(hook.ok, false);
+    const notion = await guardedOutboundFetch(preview, fetchImpl, "https://api.notion.com/v1/pages", {
+      method: "POST",
+      body: "{}",
+    });
+    assert.equal(notion.status, 503);
+    const stripe = await guardedOutboundFetch(preview, fetchImpl, "https://api.stripe.com/v1/billing_portal/sessions", {
+      method: "POST",
+      body: "customer=cus_test",
+    });
+    assert.equal(stripe.status, 503);
+    assert.equal(calls.length, 0);
+
+    const production = { FLEETLY_ENV: "production", fetch: fetchImpl };
+    const liveHook = await postWebhook(fetchImpl, "https://hooks.example/fleetly", "{}", "", 1, production);
+    assert.equal(liveHook.ok, true);
+    const liveNotion = await guardedOutboundFetch(production, fetchImpl, "https://api.notion.com/v1/pages", {
+      method: "POST",
+      body: "{}",
+    });
+    assert.equal(liveNotion.status, 200);
+    const liveStripe = await guardedOutboundFetch(production, fetchImpl, "https://api.stripe.com/v1/billing_portal/sessions", {
+      method: "POST",
+      body: "customer=cus_test",
+    });
+    assert.equal(liveStripe.status, 200);
+    assert.equal(calls.length, 3);
+  });
+
+  it("allows preview health and blocks preview MCP writes", async () => {
+    const { env } = await makeEnv();
+    previewEnv(env);
+    const health = await worker.fetch(new Request("https://mcp.fleetlybots.com/api/health"), env);
+    assert.equal(health.status, 200);
+    const mcp = await worker.fetch(new Request("https://mcp.fleetlybots.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks", arguments: { action: "queue", request: "nope" } } }),
+    }), env);
+    assert.equal(mcp.status, 503);
+    assert.deepEqual(await mcp.json(), { ok: false, error: "preview_disabled" });
   });
 
   it("disables version preview URLs in wrangler.toml and keeps preview vars", async () => {

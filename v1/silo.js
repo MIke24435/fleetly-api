@@ -2555,7 +2555,7 @@ async function deliverCompletionAlert(ctx, original, updated, acting, preview) {
     if (target.channel === "webhook") {
       const payload = completionPayload(fields);
       const rawBody = JSON.stringify(payload);
-      const result = await postWebhook(ctx.fetch, target.url, rawBody, target.secret, Math.floor(Date.now() / 1000));
+      const result = await postWebhook(ctx.fetch, target.url, rawBody, target.secret, Math.floor(Date.now() / 1000), ctx.env);
       recordNotifyLog(ctx, task.task_no, "webhook", result.ok ? "sent" : "failed", result.ok ? null : (result.error || "http"));
       return;
     }

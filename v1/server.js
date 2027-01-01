@@ -3,7 +3,7 @@
 // Tool arguments never select the license.
 
 import { secretsMatch, licenseEnding, adminAuthorized } from "../licensing.js";
-import { resendAwareFetch } from "../env-guard.js";
+import { isProductionEnv, outboundAwareFetch, previewSiloAllowed } from "../env-guard.js";
 import { clearPurgeRetry, coordinatorUsedByActiveLicense, forgetUpdateLicense, getUpdateLicense, purgeUpdateSendsForLicense } from "../update-sends.js";
 import { sqlFromDurableObject, sqlFromD1 } from "./sql.js";
 import { migrateDo } from "./schema.js";
@@ -278,6 +278,9 @@ export class LicenseSilo {
   async fetch(request) {
     let body = {};
     try { body = await request.json(); } catch (e) { body = {}; }
+    if (!isProductionEnv(this.env) && !previewSiloAllowed(body)) {
+      return siloJson({ ok: false, error: "preview_disabled" }, 503);
+    }
     try {
       await this.ready;
       if (body.license_id) {
@@ -508,7 +511,7 @@ export class LicenseSilo {
       hashKey,
       ownerEmail: body.owner_email || storedOwnerEmail(this.sql) || "",
       resendApiKey: this.env && this.env.RESEND_API_KEY || "",
-      fetch: this.env && typeof this.env.fetch === "function" ? this.env.fetch : fetch,
+      fetch: outboundAwareFetch(this.env, this.env && typeof this.env.fetch === "function" ? this.env.fetch : fetch),
       waitUntil: typeof this.ctx.waitUntil === "function" ? this.ctx.waitUntil.bind(this.ctx) : null,
       env: this.env,
       scheduleAlarm: delayMs => this.scheduleAlarm(delayMs),
@@ -528,6 +531,7 @@ export class LicenseSilo {
   }
 
   async alarm() {
+    if (!isProductionEnv(this.env)) return;
     await this.ready;
     const license = storedLicense(this.sql, {});
     if (!license || license.shredded) return;
@@ -1962,7 +1966,7 @@ export async function anchorAuditChain(env) {
 async function sendAuditDigest(env, payload) {
   const to = env && env.AUDIT_DIGEST_TO;
   if (!env || !env.RESEND_API_KEY || !to) return { sent: false };
-  const http = resendAwareFetch(env, typeof env.fetch === "function" ? env.fetch : fetch);
+  const http = outboundAwareFetch(env, typeof env.fetch === "function" ? env.fetch : fetch);
   const text = [
     "Fleetly audit chain",
     "ok: " + (payload.ok ? "yes" : "no"),
