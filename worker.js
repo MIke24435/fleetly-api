@@ -125,6 +125,7 @@ import {
   canonicalizeEmail,
   isDisposableSignupEmail,
   maskEmail,
+  normalizeSignupSrc,
   signupIpHash,
   signupUaHash,
 } from "./v1/signup-abuse.js";
@@ -3973,6 +3974,7 @@ async function handleNoCardSignup(request, env) {
     }, 429);
   }
   const name = body && body.name ? String(body.name).trim().slice(0, 200) : "";
+  const signupSrc = normalizeSignupSrc(body && body.src);
   let shared = null;
   try { shared = await ensureShared(env); } catch (e) { shared = null; }
   try { await backfillSignupCanonicalIndex(env, shared); } catch (e) { /* lookup still uses live indexes */ }
@@ -4008,18 +4010,21 @@ async function handleNoCardSignup(request, env) {
   record.signup_ip_hash = await signupIpHash(env, request);
   record.signup_ua_hash = await signupUaHash(env, request);
   record.signed_up_at = signedUpAt.toISOString();
+  if (signupSrc) record.signup_src = signupSrc;
   const indexKey = "license-email:" + email;
   const canonIndex = "license-canonical:" + canonical;
   await env.LICENSES.put(licenseStorageKey(key, false), JSON.stringify(record));
   await env.LICENSES.put(indexKey, key);
   await env.LICENSES.put(canonIndex, key);
-  await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify({
+  const pendingSignup = {
     email,
     name,
     canonical_email: canonical,
     signed_up_at: record.signed_up_at,
     key_held: true,
-  }));
+  };
+  if (signupSrc) pendingSignup.signup_src = signupSrc;
+  await env.LICENSES.put("trial-signup:" + canonical, JSON.stringify(pendingSignup));
   try {
     if (!shared) shared = await ensureShared(env);
     if (shared) {

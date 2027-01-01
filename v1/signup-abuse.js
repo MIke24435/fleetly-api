@@ -6,6 +6,27 @@ import { hmacHex } from "./crypto.js";
 
 export const DISPOSABLE_SIGNUP_MESSAGE = "Please use a permanent email address to start your Fleetly trial.";
 
+// Optional trial-signup attribution. Unknown, empty, or non-string values
+// are ignored so signup still succeeds.
+export const SIGNUP_SRC_ALLOWLIST = Object.freeze([
+  "x-reply",
+  "x-post",
+  "li-page",
+  "li-group",
+  "reconnect",
+  "referral",
+  "email",
+]);
+
+const SIGNUP_SRC_SET = new Set(SIGNUP_SRC_ALLOWLIST);
+
+export function normalizeSignupSrc(value) {
+  if (typeof value !== "string") return "";
+  const src = value.trim().toLowerCase();
+  if (!src || !SIGNUP_SRC_SET.has(src)) return "";
+  return src;
+}
+
 export const DISPOSABLE_EMAIL_DOMAINS = Object.freeze([
   "mailinator.com",
   "guerrillamail.com",
