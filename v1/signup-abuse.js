@@ -13,6 +13,7 @@ export const SIGNUP_SRC_ALLOWLIST = Object.freeze([
   "x-post",
   "li-page",
   "li-group",
+  "li-post",
   "reconnect",
   "referral",
   "email",
