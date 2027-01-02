@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import worker from "../worker.js";
 import { ADMIN_KEY, makeEnv } from "../v1/harness.js";
-import { SIGNUP_SRC_ALLOWLIST } from "../v1/signup-abuse.js";
+import { normalizeSignupSrc, SIGNUP_SRC_ALLOWLIST } from "../v1/signup-abuse.js";
 import { TRIALS_OPEN_KV } from "../v1/trial-hold.js";
 
 const PUBLIC = {
@@ -69,6 +69,7 @@ describe("trial signup src", () => {
   });
 
   it("accepts every allowlisted src value", async () => {
+    assert.equal(SIGNUP_SRC_ALLOWLIST.includes("li-post"), true);
     for (const src of SIGNUP_SRC_ALLOWLIST) {
       const { env } = await makeEnv();
       const email = src + "@example.com";
@@ -81,6 +82,18 @@ describe("trial signup src", () => {
     }
   });
 
+  it("stores li-post on the license record and trial-signup JSON", async () => {
+    const { env } = await makeEnv();
+    const created = await signup(env, "li-post-src@example.com", { src: "li-post" });
+    assert.equal(created.status, 200);
+    assert.deepEqual(created.body, PUBLIC);
+    const stored = await storedSignup(env, "li-post-src@example.com");
+    assert.match(stored.key, /^FL-/);
+    assert.equal(stored.record.signup_src, "li-post");
+    assert.equal(stored.pending.signup_src, "li-post");
+    assert.equal(stored.pending.key_held, true);
+  });
+
   it("lowercases and trims src before storing", async () => {
     const { env } = await makeEnv();
     const created = await signup(env, "upper-src@example.com", { src: "  X-Post  " });
@@ -91,9 +104,22 @@ describe("trial signup src", () => {
     assert.equal(stored.pending.signup_src, "x-post");
   });
 
+  it("lowercases and trims li-post before storing", async () => {
+    const { env } = await makeEnv();
+    const created = await signup(env, "upper-li-post@example.com", { src: "  LI-POST  " });
+    assert.equal(created.status, 200);
+    assert.deepEqual(created.body, PUBLIC);
+    const stored = await storedSignup(env, "upper-li-post@example.com");
+    assert.equal(stored.record.signup_src, "li-post");
+    assert.equal(stored.pending.signup_src, "li-post");
+    assert.equal(normalizeSignupSrc("  LI-POST  "), "li-post");
+  });
+
   it("does not store invalid, empty, non-string, or over-long src and still signs up", async () => {
     const cases = [
       { email: "invalid-src@example.com", src: "twitter" },
+      { email: "li-posts-src@example.com", src: "li-posts" },
+      { email: "li-posts-upper-src@example.com", src: "LI-POSTS" },
       { email: "empty-src@example.com", src: "" },
       { email: "blank-src@example.com", src: "   " },
       { email: "number-src@example.com", src: 12 },
